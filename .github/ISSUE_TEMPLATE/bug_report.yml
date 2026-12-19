@@ -1,0 +1,69 @@
+name: Bug report / 缺陷报告
+description: Something in WT-Wingman does not work as expected.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please search existing issues first. Remove any personal paths or unrelated private details before pasting logs.
+        提交前请先搜索已有 Issue，粘贴日志前请去除个人敏感路径或无关隐私信息。
+  - type: input
+    id: version
+    attributes:
+      label: WT-Wingman version / 版本
+      placeholder: "0.1.0"
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating system / 操作系统
+      placeholder: "Windows 11 24H2 x64"
+    validations:
+      required: true
+  - type: dropdown
+    id: client
+    attributes:
+      label: War Thunder client / 客户端来源
+      options:
+        - Steam
+        - Gaijin Launcher / 官方启动器
+        - Dev Server / 开发服
+        - Other / 其他
+    validations:
+      required: true
+  - type: dropdown
+    id: module
+    attributes:
+      label: Affected area / 涉及模块
+      options:
+        - User Skins / 涂装 (UserSkins)
+        - Sound Mods / 语音包 (sound/mod)
+        - Custom Sights / 炮镜 (UserSights)
+        - Custom Localization / 自定义文本 (lang)
+        - config.blk & Game Discovery / 游戏目录与配置
+        - UI & Settings / 界面与设置
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce / 复现步骤
+      placeholder: |
+        1.
+        2.
+        3.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected and actual behavior / 预期与实际行为
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / 日志
+      description: Relevant lines from `%LOCALAPPDATA%\WT-Wingman\WT-Wingman\data\logs`, or attach the diagnostic bundle from Settings → Data & Maintenance.
+      render: text

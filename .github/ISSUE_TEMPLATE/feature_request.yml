@@ -1,0 +1,27 @@
+name: Feature request / 功能建议
+description: Suggest an improvement for everyday War Thunder mod management.
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Note: WT-Wingman strictly supports official file-level War Thunder customization (`UserSkins`, `sound/mod`, `UserSights`, `lang`, `config.blk`). Requests involving memory reading, overlays/hooks, or macros will not be accepted.
+        提示：WT-Wingman 仅支持官方文件级自定义能力，不接受涉及内存读取、画面 Hook 或脚本宏的提议。
+  - type: textarea
+    id: scenario
+    attributes:
+      label: Use case / 使用场景
+      description: What are you trying to do, and why is it hard today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal / 建议方案
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives / 替代方案
+      description: Could an existing workflow, loadout, or localization overlay cover it instead?
