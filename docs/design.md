@@ -113,48 +113,32 @@ Priority levels:
     - Empty states → borderless `EmptyView` with `SoftBurst` icon container and a clear primary CTA (plus drag-and-drop hint).
 - **Zero fake data**: Every control binds strictly to `wingman-core` domain snapshot slices and `AppCommand` dispatches.
 
-### 2. Information architecture and shell layout (6 pages)
+### 2. Information architecture and shell layout (3-item collapsible sidebar)
 
 ```mermaid
 flowchart LR
-    Shell["WT-Wingman Main Window (Top Expressive Nav Pill + Contextual Floating Action Dock)"]
-    Shell --> P1["1. Overview"]
-    Shell --> P2["2. Skins (UserSkins)"]
-    Shell --> P3["3. Sounds (sound/mod)"]
-    Shell --> P4["4. Sights (UserSights)"]
-    Shell --> P5["5. Localization (lang)"]
-    Shell --> P6["6. Settings"]
+    Shell["WT-Wingman Main Window (Minimal TitleBar + Collapsible Sidebar)"]
+    Shell --> P1["1. Home"]
+    Shell --> P2["2. Manage (Top Pill ButtonGroup: Skins / Sounds / Sights / Localization)"]
+    Shell --> P3["3. Settings (Language)"]
 ```
 
-- **Top Expressive navigation bar & Command Palette (no left sidebar)**:
-  - *Left brand area*: WT-Wingman emblem + title (collapses to icon on narrow windows).
-  - *Center floating pill nav rail*: 6 destinations (`Overview` / `Skins` / `Sounds` / `Sights` / `Localization` / `Settings`) inside a `SurfaceContainerHigh` pill with spring-driven `PrimaryContainer` active capsule and filled icons (`Ctrl+1`..`Ctrl+6`, plus `Ctrl+K` `CommandPalette`).
-  - *Right game-status `SplitButton` & native window controls*: Shows active War Thunder install status (`Ready` / `Game Running` / `Not Configured` / `Vanilla Mode`), game version tooltip, and dropdown actions (Launch Game, Open Game Folder, Toggle Vanilla Mode, Re-sync All).
-- **Global drag-and-drop overlay**: Dragging `.zip` / `.7z` / `.rar` archives, `.blk` sights, or folders anywhere onto the window opens the smart **Import Review `SideSheet`** showing detected mod type(s), target paths, and conflict checks before committing.
-- **Contextual bottom floating action dock (`ToolbarPlacement::Floating`)**: Borderless `Elevation::Level3` pill toolbar with `ToolbarScrollBehavior` on scrollable data pages (`Skins` / `Sounds` / `Sights` / `Localization`) for top-frequency actions (Search toggle `Ctrl+F`, Import, Re-sync / Recompile, Open Target Folder); `Settings` uses a spring-up dirty-save bar (`Discard` / `Save & Apply`).
+- **Minimal client-drawn TitleBar**: Displays only the sidebar collapse/expand button, app emblem + name on the left, and native OS window caption buttons on the right (no top-right status pill clutter).
+- **Collapsible 3-item sidebar (`Home` / `Manage` / `Settings`)**: Starts expanded (`196px`) with compact top spacing and animates smoothly to a `68px` icon rail with hover tooltips; no bottom version badge clutter.
+- **Zero redundant page headlines**: Because the active sidebar destination already indicates the current page, individual pages omit top-left `Headline` titles.
+- **Manage page top category switcher**: Uses a centered connected Material 3 `ButtonGroup` (`sliding_indicator(true)`) inside a rounded tonal pill track (`SurfaceContainerHigh`) switching between **Skins**, **Sounds**, **Sights**, and **Localization**, with all items rendered as minimalist 2-column `Card` grids showing only essential file-derivable metadata and a clean switch (no static "Enabled / Disabled" label beside switches; version compatibility expressed through color-coded version pills rather than verbose status text).
 
 ### 3. Per-page specifications
 
-1. **Overview**:
-   - Conditional warning banners: War Thunder currently running (`aces.exe` write-guard active), `config.blk` read-only warning, unresolved sound `.bank` conflicts, or detected War Thunder version change since last `lang/` compile.
-   - Hero status bar: active game client (`Steam` / `Gaijin`), game version, active loadout selector, and two sculptural **`HeroTogglePill`** controls for **Mod Deployment Active / Vanilla Mode** and **Quick `config.blk` Flags Summary** (`enable_mod` / `testLocalization`).
-   - Segmented summary rows: counts and disk footprint of active Skins, Sound Mods, Sights, and Localization Overlays, with one-click jump to each workspace and recent activity/sync result.
-2. **Skins (`UserSkins`)**:
-   - Filter strip (All / Enabled / Disabled / Nation / Tag) + `Collapsible` `SearchBar::inline` (`Ctrl+F`).
-   - Virtualized card grid / segmented list showing 2D preview thumbnail, skin name, target vehicle badge, missing-texture warning badge, and instant enable/disable switch.
-   - Clicking a skin opens `SkinDetailSheet` (2D texture preview gallery, `.blk` mapping summary, vehicle & tags editor, reveal in Explorer, delete with confirmation).
-3. **Sounds (`sound/mod`)**:
-   - Top conflict banner whenever two enabled packs provide the same `.bank` file, with a one-click **Inspect Effective Map** button.
-   - Segmented priority-ordered list of sound packs showing category pills (Crew / Guns / Engines / RWR / UI), `.bank` count, verified game version badge, priority up/down controls, and enable/disable switch.
-   - Clicking a pack opens `SoundDetailSheet` (per-`.bank` file list with conflict markers and individual file override toggles, priority order, reveal in Explorer).
-   - Dedicated **Effective `sound/mod/` Map `SideSheet`** showing every deployed `.bank` file and which pack currently provides it.
-4. **Sights (`UserSights`)**:
-   - Filter strip by target scope (`all_tanks` / specific vehicle / class) + `Collapsible` `SearchBar::inline`.
-   - Segmented list with compact reticle thumbnail, sight name, assigned vehicle/scope pill, and enable/disable switch.
-   - Clicking a sight opens `SightDetailSheet` featuring the live native **GPUI Canvas Reticle Preview** (with zoom/background contrast toggle), common `.blk` parameter controls, vehicle assignment selector, and raw `.blk` viewer/editor tab.
-5. **Localization (`lang`)**:
-   - Top `Connected ButtonGroup` switching between **Overlays** (ordered patch packs, enable/disable, priority, import/export, diff legacy CSV), **Kill & Hit Messages** (curated quick-edit form for battle messages), and **All Entries** (virtualized table over `menu.csv` / `units.csv` / `units_weaponry.csv` / `hud.csv` with `Ctrl+F` search by key/original/override).
-   - Post-update banner offering one-click **Refresh Base & Recompile** when the game version advances, surfacing a structured summary of cleanly re-applied vs. orphaned keys.
-6. **Settings**:
-   - Top `Connected ButtonGroup` switching between **Game & Library**, **Appearance**, and **Data & Maintenance**.
-   - Segmented `ListSection` rows (`SwitchTile` / `ChoiceTile` / `ColorPicker`), contextual dirty-save bar, backup/export drawer, sanitized diagnostic preview (`SelectableText`), and minimalist **About** section with version, update status, and GitHub link.
+1. **Home**:
+   - Hero War Thunder card showing client/version, path, and the **Vanilla Mode** switch.
+   - 4 clickable category summary cards (**Skins**, **Sounds**, **Sights**, **Localization**) jumping directly to the corresponding Manage tab.
+   - Compact `config.blk` flags (`enable_mod`, `testLocalization`) + quick loadout chips and recent sync log card.
+2. **Manage**:
+   - Centered connected pill `ButtonGroup` switching **Skins / Sounds / Sights / Localization**, paired with `All / Enabled / Disabled` filter chips and an **Import** action.
+   - **Skins Cards**: Name, target vehicle ID, disk size, and switch.
+   - **Sounds Cards**: Priority rank (`#1`, `#2`, ...) & up/down priority buttons for `.bank` conflict layering, name, author, `.bank` count + size, color-coded version pill (version number only), live conflict banner/chips when overlapping `.bank` files exist, and switch.
+   - **Sights Cards**: Name, `.blk` filename, target scope (`all_tanks` or vehicle ID), and switch.
+   - **Localization Cards**: Name, target `.csv` pills, color-coded base version pill, overridden entry count, and switch.
+3. **Settings**:
+   - Segmented `ListSection` containing the **Language** selector (`简体中文` / `English`) with immediate runtime UI switching (additional settings will be introduced only when backed by real `wingman-core` config).

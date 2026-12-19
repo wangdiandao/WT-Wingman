@@ -1,0 +1,89 @@
+_version: 1
+
+app:
+  name: "WT-Wingman"
+  window:
+    minimize: "Minimize"
+    maximize: "Maximize"
+    restore: "Restore"
+    close: "Close"
+
+nav:
+  landmark: "Primary navigation"
+  home: "Home"
+  manage: "Manage"
+  settings: "Settings"
+  collapse: "Collapse sidebar"
+  expand: "Expand sidebar"
+
+home:
+  client_badge: "Steam"
+  vanilla_label: "Vanilla"
+  flags_title: "config.blk"
+  flag_sound: "enable_mod"
+  flag_loc: "testLocalization"
+  flag_on: "On"
+  flag_off: "Off"
+  loadout_title: "Loadout"
+  loadout_historical: "Historical"
+  loadout_anime: "Voice Combo"
+  loadout_switched: "Switched: %{name}"
+  vanilla_toggled_on: "Vanilla Mode enabled"
+  vanilla_toggled_off: "Vanilla Mode disabled"
+  stats:
+    skins_title: "Skins"
+    sounds_title: "Sounds"
+    sights_title: "Sights"
+    loc_title: "Localization"
+    conflicts_count: "%{count} conflicts"
+    entries_count: "%{count} entries"
+  activity_title: "Recent Sync"
+  activity_1: "Backed up config.blk"
+  activity_2: "Synced sound/mod (6 .bank)"
+  activity_3: "Compiled lang/menu.csv · units.csv"
+
+manage:
+  tabs:
+    landmark: "Categories"
+    skins: "Skins"
+    sounds: "Sounds"
+    sights: "Sights"
+    localization: "Localization"
+  filter:
+    all: "All"
+    enabled: "Enabled"
+    disabled: "Disabled"
+  import_action: "Import"
+  import_mock_toast: "Mock: import archive"
+  empty_filtered: "No items"
+  toggled_on: "Enabled: %{name}"
+  toggled_off: "Disabled: %{name}"
+  priority_moved: "Priority updated: %{name}"
+  sounds:
+    conflict_banner: "%{count} overlapping .bank file(s) (higher priority wins)"
+    conflict_chip: "Conflict · %{bank}"
+    banks_count: "%{count} .bank"
+    priority_up: "Move up"
+    priority_down: "Move down"
+  loc:
+    entries_badge: "%{count} entries"
+
+settings:
+  language_label: "Language"
+  language_zh: "简体中文"
+  language_en: "English"
+  language_changed: "Language switched to English"
+
+material:
+  dismiss: "Dismiss"
+  dismiss_message: "Dismiss message"
+  dismiss_overlay: "Dismiss overlay"
+  close: "Close"
+  cancel: "Cancel"
+  confirm: "Confirm"
+  clear: "Clear"
+  open_options: "Open options"
+  close_options: "Close options"
+  more_actions: "More actions"
+  expand: "Expand"
+  collapse: "Collapse"

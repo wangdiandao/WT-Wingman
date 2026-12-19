@@ -1,0 +1,65 @@
+//! Bilingual localization state (`zh-CN` / `en-US`) backed by `rust-i18n` and `MaterialStrings`.
+
+use gpui::App;
+use gpui_material::{MaterialStrings, set_material_strings};
+
+/// Supported UI locales for WT-Wingman.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum AppLocale {
+    /// Simplified Chinese (`zh-CN`).
+    #[default]
+    ZhCn,
+    /// English (`en-US`).
+    EnUs,
+}
+
+impl AppLocale {
+    /// Parses a locale identifier (`"zh-CN"` / `"en-US"`).
+    pub fn from_id(raw: &str) -> Option<Self> {
+        let normalized = raw.trim().to_ascii_lowercase().replace('_', "-");
+        match normalized.as_str() {
+            "zh" | "zh-cn" => Some(Self::ZhCn),
+            "en" | "en-us" => Some(Self::EnUs),
+            _ => None,
+        }
+    }
+
+    /// Canonical BCP 47 tag.
+    pub const fn as_tag(self) -> &'static str {
+        match self {
+            Self::ZhCn => "zh-CN",
+            Self::EnUs => "en-US",
+        }
+    }
+
+    /// Picks the localized string matching this locale.
+    pub const fn pick<'a>(self, zh: &'a str, en: &'a str) -> &'a str {
+        match self {
+            Self::ZhCn => zh,
+            Self::EnUs => en,
+        }
+    }
+}
+
+/// Applies `locale` to `rust-i18n` and synchronizes `gpui-material`'s built-in strings.
+pub fn apply_locale(locale: AppLocale, cx: &mut App) {
+    let tag = locale.as_tag();
+    rust_i18n::set_locale(tag);
+    let strings = MaterialStrings::default()
+        .dismiss(rust_i18n::t!("material.dismiss", locale = tag).into_owned())
+        .dismiss_message(rust_i18n::t!("material.dismiss_message", locale = tag).into_owned())
+        .dismiss_overlay(rust_i18n::t!("material.dismiss_overlay", locale = tag).into_owned())
+        .close(rust_i18n::t!("material.close", locale = tag).into_owned())
+        .cancel(rust_i18n::t!("material.cancel", locale = tag).into_owned())
+        .confirm(rust_i18n::t!("material.confirm", locale = tag).into_owned())
+        .clear(rust_i18n::t!("material.clear", locale = tag).into_owned())
+        .open_options(rust_i18n::t!("material.open_options", locale = tag).into_owned())
+        .close_options(rust_i18n::t!("material.close_options", locale = tag).into_owned())
+        .more_actions(rust_i18n::t!("material.more_actions", locale = tag).into_owned())
+        .expand(rust_i18n::t!("material.expand", locale = tag).into_owned())
+        .collapse(rust_i18n::t!("material.collapse", locale = tag).into_owned())
+        .minimize(rust_i18n::t!("app.window.minimize", locale = tag).into_owned())
+        .maximize(rust_i18n::t!("app.window.maximize", locale = tag).into_owned())
+        .restore(rust_i18n::t!("app.window.restore", locale = tag).into_owned());
+    set_material_strings(strings, cx);
+}

@@ -1,0 +1,89 @@
+_version: 1
+
+app:
+  name: "战雷小帮手"
+  window:
+    minimize: "最小化"
+    maximize: "最大化"
+    restore: "还原"
+    close: "关闭"
+
+nav:
+  landmark: "主导航"
+  home: "首页"
+  manage: "管理"
+  settings: "设置"
+  collapse: "收起侧边栏"
+  expand: "展开侧边栏"
+
+home:
+  client_badge: "Steam"
+  vanilla_label: "纯净模式"
+  flags_title: "config.blk"
+  flag_sound: "enable_mod"
+  flag_loc: "testLocalization"
+  flag_on: "开"
+  flag_off: "关"
+  loadout_title: "方案集"
+  loadout_historical: "历史拟真"
+  loadout_anime: "二次元车组"
+  loadout_switched: "已切换：%{name}"
+  vanilla_toggled_on: "已开启纯净模式"
+  vanilla_toggled_off: "已关闭纯净模式"
+  stats:
+    skins_title: "涂装"
+    sounds_title: "语音包"
+    sights_title: "炮镜"
+    loc_title: "自定义文本"
+    conflicts_count: "%{count} 冲突"
+    entries_count: "%{count} 条"
+  activity_title: "最近同步"
+  activity_1: "备份 config.blk"
+  activity_2: "同步 sound/mod（6 .bank）"
+  activity_3: "编译 lang/menu.csv · units.csv"
+
+manage:
+  tabs:
+    landmark: "资源分类"
+    skins: "涂装"
+    sounds: "语音包"
+    sights: "炮镜"
+    localization: "自定义文本"
+  filter:
+    all: "全部"
+    enabled: "已启用"
+    disabled: "未启用"
+  import_action: "导入"
+  import_mock_toast: "Mock：导入资源"
+  empty_filtered: "暂无条目"
+  toggled_on: "已启用：%{name}"
+  toggled_off: "已停用：%{name}"
+  priority_moved: "优先级已调整：%{name}"
+  sounds:
+    conflict_banner: "%{count} 个同名 .bank 冲突（高优先级覆盖低优先级）"
+    conflict_chip: "冲突 · %{bank}"
+    banks_count: "%{count} .bank"
+    priority_up: "提高优先级"
+    priority_down: "降低优先级"
+  loc:
+    entries_badge: "%{count} 条"
+
+settings:
+  language_label: "界面语言"
+  language_zh: "简体中文"
+  language_en: "English"
+  language_changed: "语言已切换为 简体中文"
+
+material:
+  dismiss: "关闭"
+  dismiss_message: "关闭提示"
+  dismiss_overlay: "关闭浮层"
+  close: "关闭"
+  cancel: "取消"
+  confirm: "确定"
+  clear: "清除"
+  open_options: "展开选项"
+  close_options: "收起选项"
+  more_actions: "更多操作"
+  expand: "展开"
+  collapse: "收起"

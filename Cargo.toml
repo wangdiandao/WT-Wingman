@@ -1,0 +1,60 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/wingman-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.0"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/wangdiandao/WT-Wingman"
+readme = "README.md"
+publish = false
+
+[workspace.lints.rustdoc]
+broken_intra_doc_links = "deny"
+
+[workspace.dependencies]
+gpui = "=0.3.0"
+gpui-base = "=1.0.0"
+gpui-material = { version = "=0.7.0", features = ["disclosure", "dynamic-color", "expressive-groups", "search", "window-chrome"] }
+gpui-material-symbols = { version = "0.3.0", default-features = false, features = ["embed-assets"] }
+gpui_platform = { version = "=0.3.0", default-features = false, features = ["font-kit", "x11", "wayland", "runtime_shaders"] }
+rust-i18n = "4.2"
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = "debuginfo"
+
+[profile.dev]
+debug = 0
+
+[profile.dev.package]
+gpui = { opt-level = 3 }
+gpui-base = { opt-level = 3 }
+gpui_platform = { opt-level = 3 }
+gpui_platform_linux = { opt-level = 3 }
+gpui_platform_macos = { opt-level = 3 }
+gpui_platform_windows = { opt-level = 3 }
+gpui_renderer_d3d11 = { opt-level = 3 }
+gpui_renderer_wgpu = { opt-level = 3 }
+gpui_sum_tree = { opt-level = 3 }
+harfrust = { opt-level = 3 }
+image = { opt-level = 3 }
+kurbo = { opt-level = 3 }
+lyon_geom = { opt-level = 3 }
+lyon_path = { opt-level = 3 }
+material-color-utils = { opt-level = 3 }
+read-fonts = { opt-level = 3 }
+resvg = { opt-level = 3 }
+ropey = { opt-level = 3 }
+skrifa = { opt-level = 3 }
+smol = { opt-level = 3 }
+taffy = { opt-level = 3 }
+tiny-skia = { opt-level = 3 }
+ttf-parser = { opt-level = 3 }
+usvg = { opt-level = 3 }
+zune-inflate = { opt-level = 3 }
