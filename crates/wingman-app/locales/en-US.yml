@@ -62,7 +62,6 @@ home:
     loc_title: "Localization"
     hangars_title: "Hangars"
     missions_title: "Missions"
-    conflicts_count: "%{count} conflicts"
     entries_count: "%{count} entries"
 
 manage:
@@ -97,14 +96,9 @@ manage:
   delete_mod_confirm: "Delete"
   deleted_mod_toast: "Deleted: %{name}"
   skins:
-    missing_textures: "%{count} missing textures"
     blk_count: "%{count} .blk"
   sounds:
-    conflict_banner: "%{count} overlapping .bank file(s) (higher priority wins)"
-    conflict_chip: "Conflict · %{bank}"
     banks_count: "%{count} .bank"
-    priority_up: "Move up"
-    priority_down: "Move down"
     domain:
       crew: "Crew"
       radio: "Radio"

@@ -687,16 +687,20 @@ impl<P: ProcessChecker> WingmanCore<P> {
         self.set_sound_bank_disabled_in_playset(&active_id, sound_mod_id, bank_name, disabled)
     }
 
-    /// Moves an enabled sound mod up (`delta < 0`) or down (`delta > 0`) in priority inside
+    /// Reorders an enabled sound mod to `target_index` (clamped to valid bounds) inside
     /// `playset_id`.
     ///
-    /// Mutates only `settings.toml` (without touching `<WT_ROOT>` or blocking on `aces.exe`) when
-    /// `playset_id` is not the active playset.
-    pub fn move_sound_priority_in_playset(
+    /// - Returns `CoreError::ModNotFound` if `mod_id` is not currently enabled in `playset_id`
+    ///   (disabled sounds cannot be reordered).
+    /// - Mutates only `settings.toml` (without touching `<WT_ROOT>` or blocking on `aces.exe`)
+    ///   when `playset_id` is not the active playset.
+    /// - Reconciles `<WT_ROOT>` only when `playset_id` is the active playset, War Thunder is idle,
+    ///   and a game directory is configured.
+    pub fn reorder_sound_in_playset(
         &mut self,
         playset_id: &str,
         mod_id: &str,
-        delta: isize,
+        target_index: usize,
     ) -> Result<Option<ReconcileReport>, CoreError> {
         if self.store.syncable.get_playset(playset_id).is_none() {
             return Err(
@@ -718,7 +722,10 @@ impl<P: ProcessChecker> WingmanCore<P> {
         let Some(pos) = ps.enabled_sounds.iter().position(|id| id == mod_id) else {
             return Err(CoreError::ModNotFound(mod_id.to_string()));
         };
-        let target = compute_clamped_index(pos, delta, ps.enabled_sounds.len());
+        let target = target_index.min(ps.enabled_sounds.len().saturating_sub(1));
+        if pos == target {
+            return Ok(None);
+        }
         ps.move_sound_priority(mod_id, target);
         self.store.save_settings()?;
         if is_active {
@@ -727,6 +734,29 @@ impl<P: ProcessChecker> WingmanCore<P> {
             self.rebuild_snapshot();
             Ok(None)
         }
+    }
+
+    /// Moves an enabled sound mod up (`delta < 0`) or down (`delta > 0`) in priority inside
+    /// `playset_id`.
+    ///
+    /// Mutates only `settings.toml` (without touching `<WT_ROOT>` or blocking on `aces.exe`) when
+    /// `playset_id` is not the active playset.
+    pub fn move_sound_priority_in_playset(
+        &mut self,
+        playset_id: &str,
+        mod_id: &str,
+        delta: isize,
+    ) -> Result<Option<ReconcileReport>, CoreError> {
+        let Some(ps) = self.store.syncable.get_playset(playset_id) else {
+            return Err(
+                wingman_config::ConfigError::PlaysetNotFound(playset_id.to_string()).into(),
+            );
+        };
+        let Some(pos) = ps.enabled_sounds.iter().position(|id| id == mod_id) else {
+            return Err(CoreError::ModNotFound(mod_id.to_string()));
+        };
+        let target = compute_clamped_index(pos, delta, ps.enabled_sounds.len());
+        self.reorder_sound_in_playset(playset_id, mod_id, target)
     }
 
     /// Moves an enabled sound mod up (`delta < 0`) or down (`delta > 0`) in priority inside the
@@ -1140,8 +1170,9 @@ fn build_snapshot(
         .collect();
     let enabled_sights_count = sight_items.iter().filter(|i| i.enabled).count();
 
-    // Localization slice (projected for viewed_ps)
-    let mut loc_items: Vec<LocViewItem> = store
+    // Localization slice (projected for viewed_ps): keep deterministic library order so toggling
+    // a localization mod on/off leaves it in place while `Playset.enabled_locs` retains overlay order.
+    let loc_items: Vec<LocViewItem> = store
         .library
         .locs
         .iter()
@@ -1155,12 +1186,6 @@ fn build_snapshot(
             }
         })
         .collect();
-    loc_items.sort_by(|a, b| match (a.priority_index, b.priority_index) {
-        (Some(pa), Some(pb)) => pa.cmp(&pb),
-        (Some(_), None) => std::cmp::Ordering::Less,
-        (None, Some(_)) => std::cmp::Ordering::Greater,
-        (None, None) => a.record.display_name.cmp(&b.record.display_name),
-    });
     let enabled_locs_count = loc_items.iter().filter(|i| i.enabled).count();
 
     let (has_lang_dir, has_localization_blk) = store

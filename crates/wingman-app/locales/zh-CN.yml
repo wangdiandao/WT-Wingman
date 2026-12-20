@@ -62,7 +62,6 @@ home:
     loc_title: "自定义文本"
     hangars_title: "机库"
     missions_title: "任务"
-    conflicts_count: "%{count} 冲突"
     entries_count: "%{count} 条"
 
 manage:
@@ -97,14 +96,9 @@ manage:
   delete_mod_confirm: "删除"
   deleted_mod_toast: "已删除：%{name}"
   skins:
-    missing_textures: "缺失 %{count} 贴图"
     blk_count: "%{count} .blk"
   sounds:
-    conflict_banner: "%{count} 个同名 .bank 冲突（高优先级覆盖低优先级）"
-    conflict_chip: "冲突 · %{bank}"
     banks_count: "%{count} .bank"
-    priority_up: "提高优先级"
-    priority_down: "降低优先级"
     domain:
       crew: "车组语音"
       radio: "无线电"

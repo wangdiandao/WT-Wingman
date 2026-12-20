@@ -52,6 +52,9 @@ const MIN_HEIGHT_PX: f32 = 520.0;
 const SIDEBAR_EXPANDED_PX: f32 = 196.0;
 const SIDEBAR_COLLAPSED_PX: f32 = 79.0;
 const SIDEBAR_PAD_X_PX: f32 = 10.0;
+const SNACKBAR_WIDTH_PX: f32 = 360.0;
+const SNACKBAR_BOTTOM_OFFSET_PX: f32 = 20.0;
+const SNACKBAR_RIGHT_OFFSET_PX: f32 = 24.0;
 const GAME_STATUS_POLL_INTERVAL: Duration = Duration::from_secs(3);
 
 /// Returns default desktop [`WindowOptions`] configured for WT-Wingman's custom title bar.
@@ -117,6 +120,9 @@ pub struct AppShell {
     // Import error/rejected/unsupported alert dialog
     import_error_dialog: Entity<DialogState>,
     import_error_message: SharedString,
+
+    // Tracks whether the active GPUI drag is an OS ExternalPaths file drop (never internal DnD)
+    dragging_external_paths: bool,
 
     _subscriptions: Vec<Subscription>,
     _game_status_poll_task: Task<()>,
@@ -268,11 +274,11 @@ impl AppShell {
                     });
                 })
             },
-            on_move_sound_priority: {
+            on_reorder_sound: {
                 let weak = weak_shell.clone();
-                Rc::new(move |id, name, delta, window, cx| {
+                Rc::new(move |id, name, target_index, window, cx| {
                     let _ = weak.update(cx, |shell, cx| {
-                        shell.move_sound_priority(id, name, delta, window, cx);
+                        shell.reorder_sound(id, name, target_index, window, cx);
                     });
                 })
             },
@@ -410,6 +416,7 @@ impl AppShell {
             import_in_flight: false,
             import_error_dialog,
             import_error_message: SharedString::default(),
+            dragging_external_paths: false,
             _subscriptions: subscriptions,
             _game_status_poll_task: game_status_poll_task,
         }
@@ -701,11 +708,11 @@ impl AppShell {
         .detach();
     }
 
-    fn move_sound_priority(
+    fn reorder_sound(
         &mut self,
         mod_id: String,
         display_name: String,
-        delta: isize,
+        target_index: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -724,7 +731,7 @@ impl AppShell {
                 .background_executor()
                 .spawn(async move {
                     lock_and_run(&core, |c| {
-                        c.move_sound_priority_in_playset(&playset_id, &mod_id, delta)
+                        c.reorder_sound_in_playset(&playset_id, &mod_id, target_index)
                             .map_err(Box::new)
                     })
                 })
@@ -1612,7 +1619,10 @@ impl Render for AppShell {
 
         let weak_drop = cx.entity().downgrade();
         let primary_border = role_color(ColorRole::Primary, window, cx);
-        let dragging_external = cx.has_active_drag();
+        if !cx.has_active_drag() {
+            self.dragging_external_paths = false;
+        }
+        let dragging_external = cx.has_active_drag() && self.dragging_external_paths;
 
         let weak_sheet = cx.entity().downgrade();
         let sheet_callbacks = ImportSheetCallbacks {
@@ -1721,16 +1731,24 @@ impl Render for AppShell {
             .flex_col()
             .bg(role_color(ColorRole::Surface, window, cx))
             .can_drop(|any, _, _| any.is::<ExternalPaths>())
+            .on_drag_move::<ExternalPaths>(cx.listener(|shell, _, _, cx| {
+                if !shell.dragging_external_paths {
+                    shell.dragging_external_paths = true;
+                    cx.notify();
+                }
+            }))
             .drag_over::<ExternalPaths>(move |style, _, _, _| {
                 style.border_2().border_color(primary_border)
             })
             .on_drop::<ExternalPaths>(move |paths, window, cx| {
                 let dropped = paths.paths().to_vec();
-                if !dropped.is_empty() {
-                    let _ = weak_drop.update(cx, |shell, cx| {
+                let _ = weak_drop.update(cx, |shell, cx| {
+                    shell.dragging_external_paths = false;
+                    if !dropped.is_empty() {
                         shell.enqueue_import_paths(dropped, window, cx);
-                    });
-                }
+                    }
+                    cx.notify();
+                });
             })
             .child(self.render_title_bar(window, cx))
             .when_some(busy_msg, |root, msg| {
@@ -1762,6 +1780,14 @@ impl Render for AppShell {
             .child(self.render_delete_mod_dialog(cx))
             .child(self.render_import_error_dialog(cx))
             .child(import_sheet)
-            .child(self.snackbar.clone())
+            .child(
+                div()
+                    .id("wingman-snackbar-overlay")
+                    .absolute()
+                    .bottom(px(SNACKBAR_BOTTOM_OFFSET_PX))
+                    .right(px(SNACKBAR_RIGHT_OFFSET_PX))
+                    .w(px(SNACKBAR_WIDTH_PX))
+                    .child(self.snackbar.clone()),
+            )
     }
 }

@@ -1129,3 +1129,185 @@ fn switch_playset_keeps_shared_mods_and_skips_config_rewrite() {
     );
     assert!(!rep_b.config_blk_updated);
 }
+
+#[test]
+fn localization_slice_keeps_stable_in_place_order_when_toggled() {
+    let tmp = TempDir::new().unwrap();
+    let data_paths = DataPaths::from_root(tmp.path().join("WT-Wingman-Data"));
+    let proc_checker = ToggleProcessChecker::default();
+    let mut core = WingmanCore::open_with_process_checker(data_paths, proc_checker).unwrap();
+
+    let make_loc = |name: &str, subdir: &str, key: &str, val: &str| {
+        let path = tmp.path().join(format!("{name}.zip"));
+        let blk = format!(
+            "locTable{{\r\n file:t=\"%lang/menu.csv\"\r\n file:t=\"%lang/{subdir}/{subdir}_menu.csv\"\r\n}}\r\n"
+        );
+        let csv = format!("<ID|readonly|noverify>;<Chinese>\r\n{key};{val}\r\n");
+        make_synthetic_zip(
+            &path,
+            &[
+                ("localization.blk", blk.as_bytes()),
+                (&format!("{subdir}/{subdir}_menu.csv"), csv.as_bytes()),
+            ],
+        );
+        path
+    };
+
+    let loc_a_zip = make_loc("LocAlpha", "LocA", "mainmenu/a", "甲");
+    let loc_b_zip = make_loc("LocBeta", "LocB", "mainmenu/b", "乙");
+    let loc_c_zip = make_loc("LocGamma", "LocC", "mainmenu/c", "丙");
+
+    let mut import_loc = |zip_path: &Path| {
+        let plan = core.sniff_path(zip_path).unwrap();
+        core.commit_import(&plan, vec![], CommitImportOptions::default())
+            .unwrap()
+            .import_report
+            .imported[0]
+            .id()
+            .to_string()
+    };
+
+    let id_a = import_loc(&loc_a_zip);
+    let id_b = import_loc(&loc_b_zip);
+    let id_c = import_loc(&loc_c_zip);
+
+    let ps = core.create_playset("LocStableOrder").unwrap();
+    core.switch_playset(Some(ps.id.clone())).unwrap();
+
+    let expected_order = vec![id_a.clone(), id_b.clone(), id_c.clone()];
+    let item_ids = |c: &WingmanCore<ToggleProcessChecker>| -> Vec<String> {
+        c.snapshot()
+            .localization
+            .items
+            .iter()
+            .map(|i| i.record.id.clone())
+            .collect()
+    };
+    assert_eq!(item_ids(&core), expected_order);
+
+    // Enable the LAST localization mod (id_c) -> must NOT jump ahead of disabled items!
+    core.toggle_mod_in_playset(&ps.id, ModKind::Localization, &id_c, true)
+        .unwrap();
+    assert_eq!(item_ids(&core), expected_order);
+    let snap1 = core.snapshot();
+    assert!(!snap1.localization.items[0].enabled);
+    assert!(!snap1.localization.items[1].enabled);
+    assert!(snap1.localization.items[2].enabled);
+    assert_eq!(snap1.localization.items[2].priority_index, Some(0));
+
+    // Enable id_a next -> order stays identical while enabled_locs preserves [id_c, id_a] overlay order!
+    core.toggle_mod_in_playset(&ps.id, ModKind::Localization, &id_a, true)
+        .unwrap();
+    assert_eq!(item_ids(&core), expected_order);
+    assert_eq!(
+        core.store()
+            .syncable
+            .get_playset(&ps.id)
+            .unwrap()
+            .enabled_locs,
+        vec![id_c.clone(), id_a.clone()]
+    );
+
+    // Disable id_c -> still stays in exact same spot!
+    core.toggle_mod_in_playset(&ps.id, ModKind::Localization, &id_c, false)
+        .unwrap();
+    assert_eq!(item_ids(&core), expected_order);
+}
+
+#[test]
+fn reorder_sound_in_playset_handles_active_inactive_disabled_and_running_lock() {
+    let tmp = TempDir::new().unwrap();
+    let wt_root = tmp.path().join("War Thunder");
+    setup_simulated_wt_dir(&wt_root);
+
+    let data_paths = DataPaths::from_root(tmp.path().join("WT-Wingman-Data"));
+    let proc_checker = ToggleProcessChecker::default();
+    let mut core =
+        WingmanCore::open_with_process_checker(data_paths, proc_checker.clone()).unwrap();
+    core.set_game_dir(wt_root.clone()).unwrap();
+    core.set_deploy_strategy(DeployStrategy::AlwaysCopy)
+        .unwrap();
+
+    let snd_a_zip = tmp.path().join("SndAlpha.zip");
+    make_synthetic_zip(&snd_a_zip, &[("aircraft_gui.bank", b"ALPHA_BANK")]);
+    let snd_b_zip = tmp.path().join("SndBeta.zip");
+    make_synthetic_zip(&snd_b_zip, &[("aircraft_gui.bank", b"BETA_BANK_LONGER")]);
+    let snd_c_zip = tmp.path().join("SndGamma.zip");
+    make_synthetic_zip(&snd_c_zip, &[("_crew_dialogs_ground_zh.bank", b"GAMMA")]);
+
+    let mut import_snd = |zip_path: &Path| {
+        let plan = core.sniff_path(zip_path).unwrap();
+        core.commit_import(&plan, vec![], CommitImportOptions::default())
+            .unwrap()
+            .import_report
+            .imported[0]
+            .id()
+            .to_string()
+    };
+    let snd_a = import_snd(&snd_a_zip);
+    let snd_b = import_snd(&snd_b_zip);
+    let snd_c = import_snd(&snd_c_zip);
+
+    let ps_active = core.create_playset("Active").unwrap();
+    let ps_other = core.create_playset("Other").unwrap();
+    core.switch_playset(Some(ps_active.id.clone())).unwrap();
+
+    // Enable snd_a (#1) and snd_b (#2), keep snd_c disabled in both playsets
+    for ps_id in [&ps_active.id, &ps_other.id] {
+        core.toggle_mod_in_playset(ps_id, ModKind::Sound, &snd_a, true)
+            .unwrap();
+        core.toggle_mod_in_playset(ps_id, ModKind::Sound, &snd_b, true)
+            .unwrap();
+    }
+    assert_eq!(
+        fs::read(wt_root.join("sound/mod/aircraft_gui.bank")).unwrap(),
+        b"ALPHA_BANK"
+    );
+
+    // 1. Reordering a disabled sound is rejected!
+    let err_disabled = core
+        .reorder_sound_in_playset(&ps_active.id, &snd_c, 0)
+        .unwrap_err();
+    assert!(matches!(err_disabled, CoreError::ModNotFound(_)));
+
+    // 2. Active playset + game idle: moving snd_b to target_index 0 reconciles <WT_ROOT>!
+    let rep = core
+        .reorder_sound_in_playset(&ps_active.id, &snd_b, 0)
+        .unwrap();
+    assert!(rep.is_some());
+    assert_eq!(
+        fs::read(wt_root.join("sound/mod/aircraft_gui.bank")).unwrap(),
+        b"BETA_BANK_LONGER"
+    );
+    let snap = core.snapshot();
+    assert_eq!(snap.sounds.items[0].record.id, snd_b);
+    assert_eq!(snap.sounds.items[0].priority_index, Some(0));
+    assert_eq!(snap.sounds.items[1].record.id, snd_a);
+    assert_eq!(snap.sounds.items[1].priority_index, Some(1));
+    assert_eq!(snap.sounds.items[2].record.id, snd_c);
+    assert_eq!(snap.sounds.items[2].priority_index, None);
+
+    // 3. Game running: active playset reorder is refused with GameRunning,
+    //    while inactive playset reorder saves settings.toml only (Ok(None)) without touching <WT_ROOT>!
+    proc_checker.set_running(&["aces.exe"]);
+    let err_running = core
+        .reorder_sound_in_playset(&ps_active.id, &snd_a, 0)
+        .unwrap_err();
+    assert!(matches!(
+        err_running,
+        CoreError::Mods(ModsError::GameRunning { .. })
+    ));
+
+    let inactive_rep = core
+        .reorder_sound_in_playset(&ps_other.id, &snd_b, 0)
+        .unwrap();
+    assert!(inactive_rep.is_none());
+    let other_snap = core.snapshot_for_playset(Some(&ps_other.id));
+    assert_eq!(other_snap.sounds.items[0].record.id, snd_b);
+    assert_eq!(other_snap.sounds.items[1].record.id, snd_a);
+    // Active deployed file untouched
+    assert_eq!(
+        fs::read(wt_root.join("sound/mod/aircraft_gui.bank")).unwrap(),
+        b"BETA_BANK_LONGER"
+    );
+}

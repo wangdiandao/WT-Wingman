@@ -505,6 +505,28 @@ impl AppStore {
         Ok(report)
     }
 
+    /// Reorders an enabled sound mod to `target_index` inside the playset currently viewed on the
+    /// Manage page (`manage_playset_id`).
+    pub fn reorder_sound_in_manage_playset(
+        &mut self,
+        mod_id: &str,
+        target_index: usize,
+        cx: &mut Context<Self>,
+    ) -> StoreResult<Option<ReconcileReport>> {
+        let Some(playset_id) = self.manage_playset_id.clone() else {
+            return Err(Box::new(CoreError::NoActivePlayset));
+        };
+        let (report, snap) = {
+            let mut guard = self.core.lock().expect("WingmanCore mutex poisoned");
+            let report = guard
+                .reorder_sound_in_playset(&playset_id, mod_id, target_index)
+                .map_err(Box::new)?;
+            (report, guard.snapshot())
+        };
+        self.apply_snapshot(snap, cx);
+        Ok(report)
+    }
+
     /// Opens the configured game directory in the OS file manager.
     pub fn open_game_dir(&self) -> StoreResult<()> {
         let guard = self.core.lock().expect("WingmanCore mutex poisoned");

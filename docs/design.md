@@ -127,8 +127,8 @@ Priority levels:
   - Never place paragraphs of small pale-gray tutorial or helper text beneath headers, switches, dropdowns, or cards. Guide users through clear UI/UX affordances: direct verb-first labels (`Import Files`, `Import Folder`, `New Playset`, `Rescan`), tonal containers, icon weight, inline badges, drag-and-drop overlays, and structured variant-selection sheets.
   - **Clear feedback hierarchy (no modal-on-modal)**:
     - Paths, deployment strategy, and language options → inline segmented rows (`ListSection`, `SwitchTile`, `ChoiceTile`).
-    - `.bank` conflicts, missing textures, startup recovery, or stale `lang/` base → native `Banner` (game-running status is reflected cleanly by the Home Hero Card's tonal color rather than a warning banner, while blocked write attempts surface a bottom `Snackbar`).
-    - Instant confirmations and peripheral errors → bottom `Snackbar`.
+    - Startup recovery or stale `lang/` base → native `Banner` (game-running status is reflected cleanly by the Home Hero Card's tonal color rather than a warning banner, while blocked write attempts surface a bottom-right floating `Snackbar`).
+    - Instant confirmations and peripheral errors → bottom-right absolute-positioned floating `Snackbar` (outside normal flex flow so showing/hiding causes zero layout shift to the sidebar or page content).
     - Mod details, `.blk`/reticle previews, kill-message/CSV editors, conflict resolvers, and multi-variant import review → floating rounded modal `SideSheet` (`SheetPlacement::Floating`).
     - Destructive confirmations (remove from library, delete Playset, restore `config.blk`) → `ConfirmDialog`.
     - Empty states → borderless `EmptyView` with `SoftBurst` icon container, primary CTA, and drag-and-drop target.
@@ -161,13 +161,14 @@ flowchart LR
 2. **Manage**:
    - **Top bar**: **Left-aligned** 6-tab connected pill `ButtonGroup` switching **Skins / Audio / Sights / Text / Hangars / Missions**; **right-aligned** **fixed-width edge-aligned Playset dropdown** (`Vanilla` + user playsets with **name on the left** and **delete button on the right**, plus **"New Playset"** at the bottom). **Decoupled editing target**: switching playsets in Manage ONLY changes the playset being edited (instant 0ms switch, never modifies Home's `active_playset_id` or deploys to `<WT_ROOT>`, and stays independent across game-exit transitions). Editing the currently deployed playset reconciles `<WT_ROOT>` when idle and is greyed-out/disabled (no lock icon) while War Thunder runs; editing any non-active playset mutates only `settings.toml` identically whether the game is running or idle.
    - **Filter & import row**: `All / Enabled / Disabled` filter chips paired with a multi-action **Import** control (file/archive picker + folder picker) and global window drag-and-drop for archives, folders, and standalone `.blk`/`.csv`/`.bank` files.
-   - **Real-data-only minimalist 2-column cards** (clean switches with no redundant "Enabled / Disabled" labels and zero fabricated fields):
-     - **Skins Cards**: Name, `.blk`-extracted vehicle ID(s), disk size, missing-texture warning badge (only when referenced textures are missing), and switch.
-     - **Audio Cards**: Covers voice packs, VWS, weapon/engine/kill SFX, and music; priority rank (`#1`, `#2`, ...) & up/down priority buttons for `.bank` conflict layering, name, `.bank` count + domain tags + disk size, live `.bank` conflict banner/badge when overlapping, and switch.
-     - **Sights Cards**: Name, `.blk` filename(s), target scope (`all_tanks` or vehicle IDs), and switch.
-     - **Text Cards**: Name, detected paradigm & target `.csv` pills, overridden entry count, and switch.
-     - **Hangars Cards**: Name, entry `<hangar>.blk` filename, optional custom `content/` & bundled mission `.blk` badges, disk size, and **single-active (mutually exclusive) switch** (enabling switches the active hangar and patches `config.blk` root `hangarBlk`; disabling reverts to default hangar).
-     - **Missions Cards**: Name, mission `.blk` count / entry name(s), optional `usr_*.csv` & custom `content/` badges, disk size, and **multi-enable switch**.
+   - **Real-data-only uniform fixed-height 2-column grid cards & compact single-column Audio list** (clean switches with no redundant "Enabled / Disabled" labels and zero fabricated fields):
+     - **Uniform fixed-height grid cards (Skins, Sights, Text, Hangars, Missions)**: Every grid card enforces an exact uniform height (`136px`) with single-line truncated title/subtitle and a non-wrapping clipped pill row so all cards align flush across the 2-column grid:
+       - **Skins Cards**: Name, `.blk`-extracted vehicle ID(s), disk size, and switch (no missing-texture warning badge).
+       - **Sights Cards**: Name, `.blk` filename(s), target scope (`all_tanks` or vehicle IDs), disk size, and switch.
+       - **Text Cards**: Name, detected paradigm & `.csv` count pills, overridden entry count, disk size, and switch; keeps stable in-place library order when toggled (while `Playset.enabled_locs` retains deterministic overlay order internally).
+       - **Hangars Cards**: Name, entry `<hangar>.blk` filename, optional custom `content/` & file-count badges, disk size, and **single-active (mutually exclusive) switch** (enabling switches the active hangar and patches `config.blk` root `hangarBlk`; disabling reverts to default hangar).
+       - **Missions Cards**: Name, mission `.blk` count / entry name(s), optional `usr_*.csv` badge, disk size, and **multi-enable switch**.
+     - **Audio compact single-column draggable priority list (`Audio`)**: Compact 1-per-row vertical list (`64px` fixed row height) with no `.bank` conflict banner or red conflict chips (Home's Audio summary card likewise displays library byte size consistently). Enabled audio packs appear at the top in priority order (`#1`, `#2`, ...) with a left drag handle (`DRAG_INDICATOR`) supporting **drag-and-drop priority reordering among enabled rows only** (muted/disabled while the active playset is locked); disabled audio packs appear below a subtle divider with no drag handle or priority badge and cannot be dragged or dropped onto.
 3. **Settings**:
    - Consolidated into **3** clean segmented `ListSection::segmented` groups backed by real config with zero small tutorial text:
      1. **Directories**: Merges **War Thunder Directory** (multi-source Auto-Detect, Browse, Open Folder, plus multi-install `ChoiceTile`), **UserSights Directory** `ChoiceTile`, and **Library Directory** (Browse with migration, Open Folder).

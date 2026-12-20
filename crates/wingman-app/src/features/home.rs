@@ -47,7 +47,6 @@ struct CategoryCardSpec {
     dir_label: &'static str,
     ratio_text: String,
     meta_text: Option<String>,
-    has_warning: bool,
 }
 
 impl HomeView {
@@ -77,21 +76,8 @@ impl HomeView {
         cx: &App,
     ) -> impl IntoElement {
         let on_open = Rc::clone(&self.on_open_manage);
-        let accent_bg = if spec.has_warning {
-            role_color(ColorRole::ErrorContainer, window, cx)
-        } else {
-            role_color(ColorRole::PrimaryContainer, window, cx)
-        };
-        let accent_fg = if spec.has_warning {
-            role_color(ColorRole::OnErrorContainer, window, cx)
-        } else {
-            role_color(ColorRole::OnPrimaryContainer, window, cx)
-        };
-        let meta_color = if spec.has_warning {
-            ColorRole::Error
-        } else {
-            ColorRole::OnSurfaceVariant
-        };
+        let accent_bg = role_color(ColorRole::PrimaryContainer, window, cx);
+        let accent_fg = role_color(ColorRole::OnPrimaryContainer, window, cx);
         let category = spec.category;
 
         let mut footer = div()
@@ -109,9 +95,11 @@ impl HomeView {
             );
         if let Some(meta) = spec.meta_text {
             footer = footer.child(
-                div()
-                    .flex_shrink_0()
-                    .child(Text::label_medium(meta).color(meta_color)),
+                div().flex_shrink_0().child(
+                    Text::label_medium(meta)
+                        .id(gpui::SharedString::from(format!("{}-meta", spec.id)))
+                        .color(ColorRole::OnSurfaceVariant),
+                ),
             );
         }
 
@@ -364,18 +352,6 @@ impl Render for HomeView {
         );
 
         // 6 Category Summary Cards (3x2 balanced grid)
-        let sounds_meta = if ov.sound_conflict_count > 0 {
-            Some(
-                rust_i18n::t!(
-                    "home.stats.conflicts_count",
-                    count = ov.sound_conflict_count
-                )
-                .into_owned(),
-            )
-        } else {
-            (sounds_bytes > 0).then(|| format_bytes(sounds_bytes))
-        };
-
         col = col.child(
             div()
                 .flex()
@@ -395,7 +371,6 @@ impl Render for HomeView {
                                 dir_label: "UserSkins/",
                                 ratio_text: format!("{} / {}", ov.enabled_skins, ov.total_skins),
                                 meta_text: (skins_bytes > 0).then(|| format_bytes(skins_bytes)),
-                                has_warning: false,
                             },
                             window,
                             cx,
@@ -408,8 +383,7 @@ impl Render for HomeView {
                                 title: rust_i18n::t!("home.stats.sounds_title").into_owned(),
                                 dir_label: "sound/mod/",
                                 ratio_text: format!("{} / {}", ov.enabled_sounds, ov.total_sounds),
-                                meta_text: sounds_meta,
-                                has_warning: ov.sound_conflict_count > 0,
+                                meta_text: (sounds_bytes > 0).then(|| format_bytes(sounds_bytes)),
                             },
                             window,
                             cx,
@@ -423,7 +397,6 @@ impl Render for HomeView {
                                 dir_label: "UserSights/",
                                 ratio_text: format!("{} / {}", ov.enabled_sights, ov.total_sights),
                                 meta_text: (sights_bytes > 0).then(|| format_bytes(sights_bytes)),
-                                has_warning: false,
                             },
                             window,
                             cx,
@@ -449,7 +422,6 @@ impl Render for HomeView {
                                     )
                                     .into_owned()
                                 }),
-                                has_warning: false,
                             },
                             window,
                             cx,
@@ -466,7 +438,6 @@ impl Render for HomeView {
                                     ov.hangars_enabled, ov.hangars_total
                                 ),
                                 meta_text: (hangars_bytes > 0).then(|| format_bytes(hangars_bytes)),
-                                has_warning: false,
                             },
                             window,
                             cx,
@@ -484,7 +455,6 @@ impl Render for HomeView {
                                 ),
                                 meta_text:
                                     (missions_bytes > 0).then(|| format_bytes(missions_bytes)),
-                                has_warning: false,
                             },
                             window,
                             cx,
