@@ -1,5 +1,5 @@
 //! Manage feature view with:
-//! - Left-aligned connected pill `ButtonGroup` category switcher (`Skins` / `Sounds` / `Sights` / `Localization`)
+//! - Left-aligned connected pill `ButtonGroup` category switcher (`Skins` / `Audio` / `Sights` / `Text` / `Hangars` / `Missions`)
 //! - Right-aligned Playset Dropdown Menu (`Vanilla`, user playsets with trailing delete button, divider, `New Playset`)
 //! - Filter chips (`All` / `Enabled` / `Disabled`) and `SplitButton` Import controls (Archives / Folder / Adopt UserSkins)
 //! - Strictly real-data-only 2-column Material 3 `Card` grids (ZERO fabricated fields).
@@ -18,7 +18,10 @@ use gpui_material::{
     SemanticTone, SplitButton, Switch, Text, Tooltip,
 };
 use gpui_material_symbols::Symbol;
-use wingman_core::{LocViewItem, ModKind, SightScope, SightViewItem, SkinViewItem, SoundViewItem};
+use wingman_core::{
+    HangarViewItem, LocViewItem, MissionViewItem, ModKind, SightScope, SightViewItem, SkinViewItem,
+    SoundViewItem,
+};
 
 use crate::components::import_sheet::{loc_paradigm_label, sound_domain_label};
 use crate::components::playset_menu::{PlaysetMenuActions, render_playset_menu};
@@ -121,6 +124,14 @@ impl ManageView {
             ButtonGroupItem::new(
                 ManageCategory::Localization.as_id(),
                 rust_i18n::t!("manage.tabs.localization").into_owned(),
+            ),
+            ButtonGroupItem::new(
+                ManageCategory::Hangars.as_id(),
+                rust_i18n::t!("manage.tabs.hangars").into_owned(),
+            ),
+            ButtonGroupItem::new(
+                ManageCategory::Missions.as_id(),
+                rust_i18n::t!("manage.tabs.missions").into_owned(),
             ),
         ];
 
@@ -714,6 +725,190 @@ impl ManageView {
             .into_any_element()
     }
 
+    /// Hangars Card: ONLY real fields (display name, entry `.blk` filename, byte size,
+    /// optional custom-assets pill when `has_custom_content`, optional file count if >1,
+    /// reveal, delete, switch — backend enforces single-active hangar per playset).
+    fn render_hangar_card(
+        &self,
+        item: &HangarViewItem,
+        is_vanilla: bool,
+        window: &Window,
+        cx: &App,
+    ) -> AnyElement {
+        let rec = &item.record;
+        let card_bg = card_container_color(item.enabled, window, cx);
+
+        let mut badges = div()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap(px(6.))
+            .child(tonal_pill(
+                &format_bytes(rec.byte_size),
+                ColorRole::SurfaceContainerHigh,
+                ColorRole::OnSurfaceVariant,
+                true,
+                window,
+                cx,
+            ));
+
+        if rec.has_custom_content {
+            badges = badges.child(tonal_pill(
+                &rust_i18n::t!("manage.hangars.custom_assets"),
+                ColorRole::SecondaryContainer,
+                ColorRole::OnSecondaryContainer,
+                false,
+                window,
+                cx,
+            ));
+        }
+
+        if rec.file_count > 1 {
+            badges = badges.child(tonal_pill(
+                &rust_i18n::t!("manage.hangars.files_count", count = rec.file_count),
+                ColorRole::SurfaceContainerHigh,
+                ColorRole::OnSurfaceVariant,
+                true,
+                window,
+                cx,
+            ));
+        }
+
+        let controls = self.render_card_controls(
+            ModKind::Hangar,
+            &rec.id,
+            &rec.display_name,
+            item.enabled,
+            is_vanilla,
+        );
+
+        Card::elevated(SharedString::from(format!("hangar-card-{}", rec.id)))
+            .shape(CornerRole::Large.shape())
+            .content_padding(LogicalEdges::all(16.))
+            .gap(px(12.))
+            .colors(CardColors {
+                container: Some(card_bg),
+                ..CardColors::default()
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .min_w_0()
+                    .child(
+                        Text::title_small(rec.display_name.clone())
+                            .color(ColorRole::OnSurface)
+                            .truncate_to_container(),
+                    )
+                    .child(
+                        Text::label_medium(rec.entry_blk.clone())
+                            .monospace(true)
+                            .color(ColorRole::OnSurfaceVariant)
+                            .truncate_to_container(),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(badges)
+                    .child(controls),
+            )
+            .into_any_element()
+    }
+
+    /// Missions Card: ONLY real fields (display name, `.blk` count or single `.blk` filename,
+    /// byte size, optional localization badge when `has_loc_csv`, reveal, delete, switch).
+    fn render_mission_card(
+        &self,
+        item: &MissionViewItem,
+        is_vanilla: bool,
+        window: &Window,
+        cx: &App,
+    ) -> AnyElement {
+        let rec = &item.record;
+        let card_bg = card_container_color(item.enabled, window, cx);
+
+        let blk_subtitle = if rec.mission_blks.len() == 1 {
+            rec.mission_blks[0].clone()
+        } else {
+            rust_i18n::t!("manage.missions.blk_count", count = rec.mission_blks.len()).into_owned()
+        };
+
+        let mut badges = div()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap(px(6.))
+            .child(tonal_pill(
+                &format_bytes(rec.byte_size),
+                ColorRole::SurfaceContainerHigh,
+                ColorRole::OnSurfaceVariant,
+                true,
+                window,
+                cx,
+            ));
+
+        if rec.has_loc_csv {
+            badges = badges.child(tonal_pill(
+                &rust_i18n::t!("manage.missions.has_loc"),
+                ColorRole::SecondaryContainer,
+                ColorRole::OnSecondaryContainer,
+                false,
+                window,
+                cx,
+            ));
+        }
+
+        let controls = self.render_card_controls(
+            ModKind::Mission,
+            &rec.id,
+            &rec.display_name,
+            item.enabled,
+            is_vanilla,
+        );
+
+        Card::elevated(SharedString::from(format!("mission-card-{}", rec.id)))
+            .shape(CornerRole::Large.shape())
+            .content_padding(LogicalEdges::all(16.))
+            .gap(px(12.))
+            .colors(CardColors {
+                container: Some(card_bg),
+                ..CardColors::default()
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .min_w_0()
+                    .child(
+                        Text::title_small(rec.display_name.clone())
+                            .color(ColorRole::OnSurface)
+                            .truncate_to_container(),
+                    )
+                    .child(
+                        Text::label_medium(blk_subtitle)
+                            .monospace(true)
+                            .color(ColorRole::OnSurfaceVariant)
+                            .truncate_to_container(),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(badges)
+                    .child(controls),
+            )
+            .into_any_element()
+    }
+
     fn render_card_controls(
         &self,
         kind: ModKind,
@@ -840,6 +1035,24 @@ impl Render for ManageView {
                     .iter()
                     .filter(|item| filter.matches(item.enabled))
                     .map(|item| self.render_loc_card(item, is_vanilla, window, cx))
+                    .collect(),
+            ),
+            ManageCategory::Hangars => (
+                snap.hangars.total_count,
+                snap.hangars
+                    .items
+                    .iter()
+                    .filter(|item| filter.matches(item.enabled))
+                    .map(|item| self.render_hangar_card(item, is_vanilla, window, cx))
+                    .collect(),
+            ),
+            ManageCategory::Missions => (
+                snap.missions.total_count,
+                snap.missions
+                    .items
+                    .iter()
+                    .filter(|item| filter.matches(item.enabled))
+                    .map(|item| self.render_mission_card(item, is_vanilla, window, cx))
                     .collect(),
             ),
         };

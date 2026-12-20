@@ -46,16 +46,13 @@ home:
   game_running_title: "War Thunder 正在运行"
   game_running_msg: "检测到游戏进程（%{procs}），关闭游戏后方可切换播放集或应用更改。"
   refresh_env: "刷新状态"
-  source:
-    steam: "Steam"
-    gaijin: "Gaijin"
-    epic: "Epic"
-    manual: "手动"
   flags_title: "config.blk"
   flag_sound: "enable_mod"
   flag_loc: "testLocalization"
+  flag_hangar: "hangarBlk"
   flag_on: "开"
   flag_off: "关"
+  flag_default: "默认"
   flag_missing: "未找到"
   flag_readonly: "只读"
   library_title: "资源库"
@@ -63,9 +60,11 @@ home:
   deployed_entries: "已部署条目"
   stats:
     skins_title: "涂装"
-    sounds_title: "语音包"
+    sounds_title: "音效"
     sights_title: "炮镜"
     loc_title: "自定义文本"
+    hangars_title: "机库"
+    missions_title: "任务"
     conflicts_count: "%{count} 冲突"
     entries_count: "%{count} 条"
 
@@ -73,9 +72,11 @@ manage:
   tabs:
     landmark: "资源分类"
     skins: "涂装"
-    sounds: "语音包"
+    sounds: "音效"
     sights: "炮镜"
-    localization: "自定义文本"
+    localization: "文本"
+    hangars: "机库"
+    missions: "任务"
   filter:
     all: "全部"
     enabled: "已启用"
@@ -129,6 +130,12 @@ manage:
       multi_variant: "CSV"
       pack_json: "pack.json"
       custom: "覆盖层"
+  hangars:
+    custom_assets: "自定义地图"
+    files_count: "%{count} 文件"
+  missions:
+    blk_count: "%{count} .blk"
+    has_loc: "含本地化"
 
 import:
   drop_title: "松开以导入 Mod"

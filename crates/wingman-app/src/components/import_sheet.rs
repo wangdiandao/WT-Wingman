@@ -597,10 +597,12 @@ fn render_sheet_body(
 /// Human-readable localized label for a [`ModKind`].
 pub fn mod_kind_label(kind: ModKind) -> String {
     match kind {
-        ModKind::Skin => rust_i18n::t!("manage.tabs.skins").into_owned(),
-        ModKind::Sound => rust_i18n::t!("manage.tabs.sounds").into_owned(),
-        ModKind::Sight => rust_i18n::t!("manage.tabs.sights").into_owned(),
-        ModKind::Localization => rust_i18n::t!("manage.tabs.localization").into_owned(),
+        ModKind::Skin => rust_i18n::t!("home.stats.skins_title").into_owned(),
+        ModKind::Sound => rust_i18n::t!("home.stats.sounds_title").into_owned(),
+        ModKind::Sight => rust_i18n::t!("home.stats.sights_title").into_owned(),
+        ModKind::Localization => rust_i18n::t!("home.stats.loc_title").into_owned(),
+        ModKind::Hangar => rust_i18n::t!("home.stats.hangars_title").into_owned(),
+        ModKind::Mission => rust_i18n::t!("home.stats.missions_title").into_owned(),
     }
 }
 
@@ -703,6 +705,39 @@ fn format_variant_metadata(meta: &VariantMetadata) -> String {
                 rust_i18n::t!("manage.loc.csv_count", count = csv_count),
                 rust_i18n::t!("manage.loc.entries_badge", count = entry_count)
             )
+        }
+        VariantMetadata::Hangar {
+            entry_blk,
+            has_custom_content,
+            file_count,
+            ..
+        } => {
+            let mut parts = vec![entry_blk.clone()];
+            if *has_custom_content {
+                parts.push(rust_i18n::t!("manage.hangars.custom_assets").into_owned());
+            }
+            if *file_count > 1 {
+                parts.push(
+                    rust_i18n::t!("manage.hangars.files_count", count = file_count).into_owned(),
+                );
+            }
+            parts.join(" · ")
+        }
+        VariantMetadata::Mission {
+            mission_blks,
+            has_loc_csv,
+            ..
+        } => {
+            let blks = if mission_blks.len() == 1 {
+                mission_blks[0].clone()
+            } else {
+                rust_i18n::t!("manage.missions.blk_count", count = mission_blks.len()).into_owned()
+            };
+            if *has_loc_csv {
+                format!("{blks} · {}", rust_i18n::t!("manage.missions.has_loc"))
+            } else {
+                blks
+            }
         }
     }
 }

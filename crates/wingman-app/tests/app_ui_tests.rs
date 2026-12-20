@@ -1,17 +1,29 @@
 //! Unit and GPUI integration tests for `wingman-app`.
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 
-use gpui::{AppContext as _, Role, TestAppContext, WindowAppearance, WindowOptions, px};
-use gpui_material::test::{TestAppContextExt as _, TestWindowExt as _};
+use gpui::{
+    AppContext as _, ElementId, Role, SharedString, TestAppContext, WindowAppearance,
+    WindowOptions, px,
+};
+use gpui_material::test::{TestAppContextExt as _, TestQueryExt as _, TestWindowExt as _};
+use gpui_material_symbols::Symbol;
 use tempfile::TempDir;
-use wingman_app::components::import_sheet::{ImportSession, needs_confirmation_sheet};
-use wingman_app::store::format_bytes;
-use wingman_app::{AppLocale, AppShell, AppStore, apply_locale, build_theme, parse_cli_data_dir};
+use wingman_app::components::import_sheet::{
+    ImportSession, mod_kind_label, needs_confirmation_sheet,
+};
+use wingman_app::features::home::format_version_badge;
+use wingman_app::icons::{symbol_icon, symbol_icon_filled};
+use wingman_app::store::{commit_import_on_core, format_bytes, sniff_on_core};
+use wingman_app::{
+    AppLocale, AppShell, AppStore, ManageCategory, ManageTab, apply_locale, build_theme,
+    parse_cli_data_dir,
+};
 use wingman_core::{
-    ArchiveFormat, DataPaths, DeployStrategy, ImportVariant, Language, ModKind, SightScope,
-    SniffOutcome, SniffResult, SniffWarning, SoundDomainTag, VariantMetadata,
+    ArchiveFormat, CommitImportOptions, DataPaths, DeployStrategy, ImportVariant, Language,
+    ModKind, SightScope, SniffOutcome, SniffResult, SniffWarning, SoundDomainTag, VariantMetadata,
 };
 
 #[test]
@@ -450,6 +462,505 @@ fn interactive_playset_trigger_width_delete_a11y_and_settings_language(cx: &mut 
             store.read(cx).snapshot().settings.settings.language,
             Language::ZhCn
         );
+    })
+    .unwrap();
+}
+
+#[test]
+fn version_badge_omits_source_prefix_and_empty_versions() {
+    assert_eq!(format_version_badge(None), None);
+    assert_eq!(format_version_badge(Some("")), None);
+    assert_eq!(format_version_badge(Some("   ")), None);
+    assert_eq!(
+        format_version_badge(Some("2.63.0.21")),
+        Some("v2.63.0.21".to_owned())
+    );
+    assert_eq!(
+        format_version_badge(Some("v2.63.0.21")),
+        Some("v2.63.0.21".to_owned())
+    );
+    let badge = format_version_badge(Some("2.63.0.21")).unwrap();
+    assert!(!badge.contains("Steam"));
+    assert!(!badge.contains("Gaijin"));
+    assert!(!badge.contains("Epic"));
+    assert!(!badge.contains("手动"));
+}
+
+#[test]
+fn six_manage_tabs_roundtrip_icons_and_hangar_mission_import_sessions() {
+    let all_tabs: [ManageTab; 6] = [
+        ManageCategory::Skins,
+        ManageCategory::Sounds,
+        ManageCategory::Sights,
+        ManageCategory::Localization,
+        ManageCategory::Hangars,
+        ManageCategory::Missions,
+    ];
+    for tab in all_tabs {
+        assert_eq!(ManageCategory::from_id(tab.as_id()), Some(tab));
+        assert_eq!(ManageCategory::from_mod_kind(tab.to_mod_kind()), tab);
+    }
+
+    // Verify new Material Symbols render cleanly (outlined & filled)
+    let _ = symbol_icon(Symbol::WAREHOUSE);
+    let _ = symbol_icon_filled(Symbol::WAREHOUSE);
+    let _ = symbol_icon(Symbol::FLAG);
+    let _ = symbol_icon_filled(Symbol::FLAG);
+
+    // Verify localized labels for all 6 kinds directly from locale YAML without mutating global locale
+    let zh_raw = include_str!("../locales/zh-CN.yml");
+    let en_raw = include_str!("../locales/en-US.yml");
+    for expected in [
+        "sounds_title: \"音效\"",
+        "hangars_title: \"机库\"",
+        "missions_title: \"任务\"",
+        "sounds: \"音效\"",
+        "localization: \"文本\"",
+        "hangars: \"机库\"",
+        "missions: \"任务\"",
+    ] {
+        assert!(
+            zh_raw.contains(expected),
+            "expected `{expected}` in zh-CN.yml"
+        );
+    }
+    for expected in [
+        "sounds_title: \"Audio\"",
+        "hangars_title: \"Hangars\"",
+        "missions_title: \"Missions\"",
+        "sounds: \"Audio\"",
+        "localization: \"Text\"",
+        "hangars: \"Hangars\"",
+        "missions: \"Missions\"",
+    ] {
+        assert!(
+            en_raw.contains(expected),
+            "expected `{expected}` in en-US.yml"
+        );
+    }
+
+    assert!(matches!(
+        mod_kind_label(ModKind::Sound).as_str(),
+        "音效" | "Audio"
+    ));
+    assert!(matches!(
+        mod_kind_label(ModKind::Hangar).as_str(),
+        "机库" | "Hangars"
+    ));
+    assert!(matches!(
+        mod_kind_label(ModKind::Mission).as_str(),
+        "任务" | "Missions"
+    ));
+
+    // Verify ImportSession handles Hangar & Mission variants cleanly
+    let hangar_plan = SniffResult {
+        source_path: PathBuf::from("block_island.zip"),
+        display_name: "Block Island".into(),
+        format: ArchiveFormat::Zip,
+        outcome: SniffOutcome::Ready {
+            kind: ModKind::Hangar,
+            variants: vec![ImportVariant {
+                id: "h1".into(),
+                label: "Block Island".into(),
+                kind: ModKind::Hangar,
+                relative_root: PathBuf::new(),
+                byte_size: 2048,
+                file_count: 5,
+                selected_by_default: true,
+                metadata: VariantMetadata::Hangar {
+                    entry_blk: "island_block_v2.blk".into(),
+                    mission_blk: None,
+                    has_custom_content: true,
+                    file_count: 5,
+                },
+            }],
+            mutually_exclusive: false,
+        },
+        warnings: vec![],
+        total_files: 5,
+        total_bytes: 2048,
+    };
+    assert!(!needs_confirmation_sheet(&hangar_plan));
+    let hangar_sess = ImportSession::from_ready(hangar_plan, true).unwrap();
+    assert_eq!(hangar_sess.kind, ModKind::Hangar);
+    assert_eq!(hangar_sess.ordered_selected_ids(), vec!["h1"]);
+
+    let mission_plan = SniffResult {
+        source_path: PathBuf::from("TankPolygon.zip"),
+        display_name: "Tank Polygon".into(),
+        format: ArchiveFormat::Zip,
+        outcome: SniffOutcome::Ready {
+            kind: ModKind::Mission,
+            variants: vec![ImportVariant {
+                id: "m1".into(),
+                label: "Tank Polygon".into(),
+                kind: ModKind::Mission,
+                relative_root: PathBuf::new(),
+                byte_size: 8192,
+                file_count: 4,
+                selected_by_default: true,
+                metadata: VariantMetadata::Mission {
+                    mission_blks: vec!["a.blk".into(), "b.blk".into(), "c.blk".into()],
+                    has_loc_csv: true,
+                    has_custom_content: false,
+                    file_count: 4,
+                },
+            }],
+            mutually_exclusive: false,
+        },
+        warnings: vec![],
+        total_files: 4,
+        total_bytes: 8192,
+    };
+    assert!(!needs_confirmation_sheet(&mission_plan));
+    let mission_sess = ImportSession::from_ready(mission_plan, true).unwrap();
+    assert_eq!(mission_sess.kind, ModKind::Mission);
+    assert_eq!(mission_sess.ordered_selected_ids(), vec!["m1"]);
+}
+
+fn setup_mock_wt_dir(wt_root: &Path, version: Option<&str>) {
+    fs::create_dir_all(wt_root.join("win64")).unwrap();
+    fs::create_dir_all(wt_root.join("content")).unwrap();
+    fs::write(wt_root.join("win64/aces.exe"), b"MOCK_ACES").unwrap();
+    fs::write(
+        wt_root.join("config.blk"),
+        "sound{\n  enable_mod:b=no\n}\ndebug{\n  testLocalization:b=no\n}\n",
+    )
+    .unwrap();
+    if let Some(ver) = version {
+        fs::write(wt_root.join("content/pkg_main.ver"), ver).unwrap();
+    }
+}
+
+fn write_file(path: &Path, contents: &[u8]) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(path, contents).unwrap();
+}
+
+#[gpui::test]
+fn home_hero_omits_path_shows_version_only_and_renders_3x2_grid(cx: &mut TestAppContext) {
+    let temp = TempDir::new().unwrap();
+    let wt_with_ver = temp.path().join("SteamLibrary/common/War Thunder");
+    setup_mock_wt_dir(&wt_with_ver, Some("2.63.0.21"));
+
+    let wt_no_ver = temp.path().join("NoVersionWT");
+    setup_mock_wt_dir(&wt_no_ver, None);
+
+    let paths = DataPaths::from_root(temp.path().join("WT-Wingman-Data"));
+    let initial_store = AppStore::open_paths(paths).unwrap();
+
+    let store = cx.update(|cx| {
+        gpui_material::init(build_theme(WindowAppearance::Light), cx);
+        apply_locale(AppLocale::ZhCn, cx);
+        let entity = cx.new(|_| initial_store);
+        entity
+            .update(cx, |s, cx| s.set_game_dir(wt_with_ver.clone(), cx))
+            .unwrap();
+        entity
+    });
+
+    let store_for_window = store.clone();
+    let (handle, _) = cx.open_material_window(WindowOptions::default(), move |window, cx| {
+        cx.new(|cx| AppShell::new(store_for_window, window, cx))
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+
+        // 1. Version pill renders ONLY "v2.63.0.21" (no Steam / Gaijin / Epic / 手动 prefix)
+        let ver_node = window.find("home-hero-version-text");
+        assert_eq!(ver_node.value(), Some("v2.63.0.21"));
+        assert_eq!(ver_node.label(), Some("v2.63.0.21"));
+
+        // 2. Auto-detect / settings buttons hidden once game_dir is set, and NO path shown on Home
+        assert!(window.try_find("home-auto-detect-btn").is_none());
+        assert!(window.try_find("home-open-settings-btn").is_none());
+        for el in window.elements() {
+            for txt in [el.label(), el.value()].into_iter().flatten() {
+                for forbidden in ["SteamLibrary", "Steam ·", "Gaijin ·", "Epic ·", "手动 ·"] {
+                    assert!(
+                        !txt.contains(forbidden),
+                        "Home view must not display `{forbidden}`; found `{txt}`"
+                    );
+                }
+            }
+        }
+
+        // 3. All 6 category summary cards exist in a 3x2 grid
+        let skins = window.find("home-cat-skins").bounds();
+        let sounds = window.find("home-cat-sounds").bounds();
+        let sights = window.find("home-cat-sights").bounds();
+        let loc = window.find("home-cat-loc").bounds();
+        let hangars = window.find("home-cat-hangars").bounds();
+        let missions = window.find("home-cat-missions").bounds();
+
+        assert_eq!(skins.origin.y, sounds.origin.y);
+        assert_eq!(sounds.origin.y, sights.origin.y);
+        assert_eq!(loc.origin.y, hangars.origin.y);
+        assert_eq!(hangars.origin.y, missions.origin.y);
+        assert!(loc.origin.y > skins.origin.y);
+
+        // 4. config.blk card includes hangarBlk row (Default when unset, filename when set)
+        assert_eq!(
+            window.find("home-flag-hangar-label").value(),
+            Some("hangarBlk")
+        );
+        assert!(
+            matches!(
+                window.find("home-flag-hangar-value").value(),
+                Some("默认" | "Default")
+            ),
+            "expected muted Default/默认 pill when hangarBlk is unset, got {:?}",
+            window.find("home-flag-hangar-value").value()
+        );
+
+        // Update config.blk with an active hangarBlk -> Home card renders the exact .blk filename
+        fs::write(
+            wt_with_ver.join("config.blk"),
+            "hangarBlk:t=\"island_block_v2.blk\"\nsound{\n  enable_mod:b=no\n}\ndebug{\n  testLocalization:b=no\n}\n",
+        )
+        .unwrap();
+        store.update(cx, |s, cx| s.refresh_environment(cx));
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("home-flag-hangar-value").value(),
+            Some("island_block_v2.blk")
+        );
+
+        // 5. Clicking Hangars card navigates to Manage on Hangars tab
+        window.click("home-cat-hangars", cx);
+        window.render_frame(cx);
+        let hangar_tab = window.find((ElementId::from("manage-category-group"), "hangars"));
+        assert!(
+            hangar_tab.checked() == Some(true) || hangar_tab.selected() == Some(true),
+            "expected Hangars tab to be active after clicking home-cat-hangars"
+        );
+
+        // Switch back to Home and point to a game dir without a version -> pill omitted cleanly
+        window.click("sidebar-item-home", cx);
+        store
+            .update(cx, |s, cx| s.set_game_dir(wt_no_ver.clone(), cx))
+            .unwrap();
+        window.render_frame(cx);
+        assert!(
+            window.try_find("home-hero-version-text").is_none(),
+            "version pill must be omitted cleanly when version is None"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui::test]
+fn manage_six_tabs_hangar_and_mission_cards_and_toggling(cx: &mut TestAppContext) {
+    let temp = TempDir::new().unwrap();
+
+    // Build two real Hangar source folders (one basic, one with custom content/pkg_local assets)
+    let hangar1_dir = temp.path().join("Testsite");
+    write_file(
+        &hangar1_dir.join("testsite_hangar.blk"),
+        b"hangarMission:t=\"testsite_hangar_mission.blk\"\ncameraPlanes:p2=1,13000\n",
+    );
+    write_file(
+        &hangar1_dir.join("testsite_hangar_mission.blk"),
+        b"selected_tag:t=\"\"\nmission_settings{\n  mission{\n    type:t=\"singleMission\"\n  }\n}\n",
+    );
+
+    let hangar2_dir = temp.path().join("BlockIsland");
+    write_file(
+        &hangar2_dir.join("island_block_v2.blk"),
+        b"objectSphereDefaultScreenAspectRatio:r=1.77\nadditionalHangarCameraBias:r=0.13\n",
+    );
+    write_file(
+        &hangar2_dir.join("content/pkg_local/levels/island.blk"),
+        b"customLevelMap:t=\"levels\\island.jpg\"\n",
+    );
+    write_file(
+        &hangar2_dir.join("content/pkg_local/levels/island.bin"),
+        b"LEVELBIN",
+    );
+
+    // Build two real Mission source folders (one single .blk, one multi .blk + usr_*.csv loc)
+    let mission1_dir = temp.path().join("SoloMission");
+    write_file(
+        &mission1_dir.join("UserMissions/solo_test.blk"),
+        b"selected_tag:t=\"\"\nmission_settings{\n  mission{\n    type:t=\"singleMission\"\n  }\n}\n",
+    );
+
+    let mission2_dir = temp.path().join("TankPolygon");
+    write_file(
+        &mission2_dir.join("TankPolygon/tp_a.blk"),
+        b"selected_tag:t=\"\"\nmission_settings{\n  mission{\n    type:t=\"singleMission\"\n  }\n}\n",
+    );
+    write_file(
+        &mission2_dir.join("TankPolygon/tp_b.blk"),
+        b"selected_tag:t=\"\"\nmission_settings{\n  mission{\n    type:t=\"singleMission\"\n  }\n}\n",
+    );
+    write_file(
+        &mission2_dir.join("TankPolygon/usr_tp.csv"),
+        b"\"<ID|readonly|noverify>\";\"<English>\"\r\n\"missions/tp\";\"Tank Polygon\"\r\n",
+    );
+
+    let paths = DataPaths::from_root(temp.path().join("WT-Wingman-Data"));
+    let initial_store = AppStore::open_paths(paths).unwrap();
+
+    let (store, h1_id, h2_id, m1_id, m2_id) = cx.update(|cx| {
+        gpui_material::init(build_theme(WindowAppearance::Dark), cx);
+        apply_locale(AppLocale::ZhCn, cx);
+        let entity = cx.new(|_| initial_store);
+
+        let ps = entity
+            .update(cx, |s, cx| s.create_playset("陆战机库方案", cx))
+            .unwrap();
+        entity
+            .update(cx, |s, cx| s.switch_playset_sync(Some(ps.id.clone()), cx))
+            .unwrap();
+
+        let core = entity.read(cx).core_handle();
+        let opts = CommitImportOptions {
+            enable_in_active_playset: false,
+            ..Default::default()
+        };
+
+        let p_h1 = sniff_on_core(&core, &hangar1_dir).unwrap();
+        let (r_h1, _) = commit_import_on_core(&core, &p_h1, vec![], opts.clone());
+        let h1_id = r_h1.unwrap().import_report.imported[0].id().to_owned();
+
+        let p_h2 = sniff_on_core(&core, &hangar2_dir).unwrap();
+        let (r_h2, _) = commit_import_on_core(&core, &p_h2, vec![], opts.clone());
+        let h2_id = r_h2.unwrap().import_report.imported[0].id().to_owned();
+
+        let p_m1 = sniff_on_core(&core, &mission1_dir).unwrap();
+        let (r_m1, _) = commit_import_on_core(&core, &p_m1, vec![], opts.clone());
+        let m1_id = r_m1.unwrap().import_report.imported[0].id().to_owned();
+
+        let p_m2 = sniff_on_core(&core, &mission2_dir).unwrap();
+        let (r_m2, snap) = commit_import_on_core(&core, &p_m2, vec![], opts);
+        let m2_id = r_m2.unwrap().import_report.imported[0].id().to_owned();
+
+        entity.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+        (entity, h1_id, h2_id, m1_id, m2_id)
+    });
+
+    let store_for_window = store.clone();
+    let (handle, _) = cx.open_material_window(WindowOptions::default(), move |window, cx| {
+        cx.new(|cx| AppShell::new(store_for_window, window, cx))
+    });
+
+    // 1. Navigate to Manage and verify all 6 tabs exist
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("sidebar-item-manage", cx);
+        window.render_frame(cx);
+
+        for tab_id in [
+            "skins",
+            "sounds",
+            "sights",
+            "localization",
+            "hangars",
+            "missions",
+        ] {
+            assert!(
+                window
+                    .try_find((ElementId::from("manage-category-group"), tab_id))
+                    .is_some(),
+                "expected Manage tab `{tab_id}` to exist"
+            );
+        }
+
+        // Switch to Hangars tab & verify both Hangar cards exist
+        window.click((ElementId::from("manage-category-group"), "hangars"), cx);
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find(SharedString::from(format!("hangar-card-{h1_id}")))
+                .is_some()
+        );
+        assert!(
+            window
+                .try_find(SharedString::from(format!("hangar-card-{h2_id}")))
+                .is_some()
+        );
+
+        // Toggle Hangar 1 ON via its Switch
+        window.click(SharedString::from(format!("mod-switch-{h1_id}")), cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let snap = store.read(cx).snapshot().clone();
+        assert_eq!(snap.hangars.enabled_count, 1);
+        assert_eq!(
+            snap.hangars.active_hangar_id.as_deref(),
+            Some(h1_id.as_str())
+        );
+
+        // Toggle Hangar 2 ON -> single-active hangar switches cleanly from h1 to h2
+        window.click(SharedString::from(format!("mod-switch-{h2_id}")), cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let snap = store.read(cx).snapshot().clone();
+        assert_eq!(snap.hangars.enabled_count, 1);
+        assert_eq!(
+            snap.hangars.active_hangar_id.as_deref(),
+            Some(h2_id.as_str())
+        );
+
+        // Navigate back to Home and click Missions category card -> lands on Missions tab
+        window.click("sidebar-item-home", cx);
+        window.render_frame(cx);
+        window.click("home-cat-missions", cx);
+        window.render_frame(cx);
+        let mission_tab = window.find((ElementId::from("manage-category-group"), "missions"));
+        assert!(
+            mission_tab.checked() == Some(true) || mission_tab.selected() == Some(true),
+            "expected Missions tab to be active after clicking home-cat-missions"
+        );
+        assert!(
+            window
+                .try_find(SharedString::from(format!("mission-card-{m1_id}")))
+                .is_some()
+        );
+        assert!(
+            window
+                .try_find(SharedString::from(format!("mission-card-{m2_id}")))
+                .is_some()
+        );
+
+        // Toggle Mission 1 ON
+        window.click(SharedString::from(format!("mod-switch-{m1_id}")), cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(store.read(cx).snapshot().missions.enabled_count, 1);
+
+        // Toggle Mission 2 ON (multi-select: both missions enabled simultaneously)
+        window.click(SharedString::from(format!("mod-switch-{m2_id}")), cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let snap = store.read(cx).snapshot().clone();
+        assert_eq!(snap.missions.enabled_count, 2);
+        assert_eq!(snap.overview.missions_enabled, 2);
+        assert_eq!(snap.overview.missions_total, 2);
     })
     .unwrap();
 }

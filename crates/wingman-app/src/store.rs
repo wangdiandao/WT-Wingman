@@ -39,19 +39,26 @@ impl SidebarRoute {
     }
 }
 
-/// Resource categories shown in the Manage page's top pill switcher.
+/// Resource categories (tabs) shown in the Manage page's top pill switcher.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ManageCategory {
     /// `UserSkins/` custom skins.
     #[default]
     Skins,
-    /// `sound/mod/` FMOD sound banks.
+    /// `sound/mod/` FMOD audio / sound banks.
     Sounds,
     /// `UserSights/` custom gun sights.
     Sights,
-    /// `lang/` custom localization mods.
+    /// `lang/` custom localization text mods.
     Localization,
+    /// Custom hangars (`hangarBlk` + `content/pkg_local/`).
+    Hangars,
+    /// Custom user missions & test drives (`UserMissions/`).
+    Missions,
 }
+
+/// Alias matching tab-oriented terminology for [`ManageCategory`].
+pub type ManageTab = ManageCategory;
 
 impl ManageCategory {
     /// Stable identifier for GPUI elements.
@@ -61,6 +68,8 @@ impl ManageCategory {
             Self::Sounds => "sounds",
             Self::Sights => "sights",
             Self::Localization => "localization",
+            Self::Hangars => "hangars",
+            Self::Missions => "missions",
         }
     }
 
@@ -71,6 +80,8 @@ impl ManageCategory {
             "sounds" => Some(Self::Sounds),
             "sights" => Some(Self::Sights),
             "localization" => Some(Self::Localization),
+            "hangars" => Some(Self::Hangars),
+            "missions" => Some(Self::Missions),
             _ => None,
         }
     }
@@ -82,6 +93,8 @@ impl ManageCategory {
             ModKind::Sound => Self::Sounds,
             ModKind::Sight => Self::Sights,
             ModKind::Localization => Self::Localization,
+            ModKind::Hangar => Self::Hangars,
+            ModKind::Mission => Self::Missions,
         }
     }
 
@@ -92,6 +105,8 @@ impl ManageCategory {
             Self::Sounds => ModKind::Sound,
             Self::Sights => ModKind::Sight,
             Self::Localization => ModKind::Localization,
+            Self::Hangars => ModKind::Hangar,
+            Self::Missions => ModKind::Mission,
         }
     }
 }

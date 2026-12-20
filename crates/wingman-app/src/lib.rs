@@ -14,5 +14,7 @@ pub mod theme;
 
 pub use i18n::{AppLocale, apply_locale};
 pub use shell::{AppShell, main_window_options};
-pub use store::{AppStore, ManageCategory, SidebarRoute, StatusFilter, parse_cli_data_dir};
+pub use store::{
+    AppStore, ManageCategory, ManageTab, SidebarRoute, StatusFilter, parse_cli_data_dir,
+};
 pub use theme::build_theme;

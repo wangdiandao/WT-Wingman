@@ -1,5 +1,5 @@
 //! Home dashboard view displaying live War Thunder environment status, Playset dropdown switcher,
-//! 2x2 real category summary cards, and real `config.blk` + library status.
+//! 3x2 real category summary cards (all 6 managed resource types), and real `config.blk` + library status.
 
 use std::path::Path;
 use std::rc::Rc;
@@ -14,7 +14,7 @@ use gpui_material::{
     Banner, Button, Card, CardColors, ControlSize, Divider, Scrollbar, SemanticTone, Text,
 };
 use gpui_material_symbols::Symbol;
-use wingman_core::{AppSnapshot, SettingsSlice};
+use wingman_core::AppSnapshot;
 
 use crate::components::playset_menu::{PlaysetMenuActions, render_playset_menu};
 use crate::components::tonal_pill;
@@ -115,8 +115,8 @@ impl HomeView {
 
         Card::elevated(spec.id)
             .shape(CornerRole::Large.shape())
-            .content_padding(LogicalEdges::all(18.))
-            .gap(px(12.))
+            .content_padding(LogicalEdges::all(16.))
+            .gap(px(10.))
             .accessible_label(spec.title.clone())
             .on_activate(move |window, cx| {
                 on_open(Some(category), window, cx);
@@ -125,12 +125,12 @@ impl HomeView {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(12.))
+                    .gap(px(10.))
                     .min_w_0()
                     .child(
                         div()
-                            .size(px(38.))
-                            .rounded(px(12.))
+                            .size(px(36.))
+                            .rounded(px(10.))
                             .bg(accent_bg)
                             .flex()
                             .items_center()
@@ -138,7 +138,7 @@ impl HomeView {
                             .flex_shrink_0()
                             .child(
                                 symbol_icon_filled(spec.symbol)
-                                    .size(px(19.))
+                                    .size(px(18.))
                                     .color_override(accent_fg),
                             ),
                     )
@@ -156,7 +156,8 @@ impl HomeView {
                             .child(
                                 Text::label_medium(spec.dir_label)
                                     .monospace(true)
-                                    .color(ColorRole::OnSurfaceVariant),
+                                    .color(ColorRole::OnSurfaceVariant)
+                                    .truncate_to_container(),
                             ),
                     ),
             )
@@ -173,7 +174,10 @@ impl Render for HomeView {
         let ov = &snap.overview;
 
         let skins_bytes: u64 = snap.skins.items.iter().map(|i| i.record.byte_size).sum();
+        let sounds_bytes: u64 = snap.sounds.items.iter().map(|i| i.record.byte_size).sum();
         let sights_bytes: u64 = snap.sights.items.iter().map(|i| i.record.byte_size).sum();
+        let hangars_bytes: u64 = snap.hangars.items.iter().map(|i| i.record.byte_size).sum();
+        let missions_bytes: u64 = snap.missions.items.iter().map(|i| i.record.byte_size).sum();
         let enabled_loc_entries: usize = snap
             .localization
             .items
@@ -221,10 +225,7 @@ impl Render for HomeView {
             cx,
         );
 
-        let badge_text = ov
-            .game_dir
-            .as_deref()
-            .map(|dir| format_client_badge(dir, ov.game_version.as_deref(), &snap.settings));
+        let version_badge = format_version_badge(ov.game_version.as_deref());
 
         let on_detect = Rc::clone(&self.on_auto_detect);
         let on_settings = Rc::clone(&self.on_open_settings);
@@ -240,6 +241,10 @@ impl Render for HomeView {
             ),
             None => (false, false, false, false),
         };
+        let hangar_blk_value = ov
+            .hangar_blk
+            .as_deref()
+            .or_else(|| ov.config_blk.as_ref().and_then(|s| s.hangar_blk.as_deref()));
 
         let mut col = div()
             .w_full()
@@ -288,11 +293,12 @@ impl Render for HomeView {
             );
         }
 
-        // Hero War Thunder status card with Playset Dropdown Menu
-        let hero_left = div()
+        // Hero War Thunder status card with version-only pill (no install path, no source prefix)
+        // and right-aligned Playset Dropdown Menu
+        let mut hero_left = div()
             .flex()
             .flex_col()
-            .gap(px(8.))
+            .gap(px(10.))
             .flex_1()
             .min_w_0()
             .child(
@@ -302,34 +308,31 @@ impl Render for HomeView {
                     .flex_wrap()
                     .gap(px(10.))
                     .child(Text::headline_small("War Thunder").color_override(hero_fg))
-                    .when_some(badge_text, |row, badge| {
+                    .when_some(version_badge, |row, badge| {
                         row.child(
                             div()
+                                .id("home-hero-version-pill")
                                 .px(px(10.))
                                 .py(px(3.))
                                 .rounded_full()
                                 .bg(role_color(ColorRole::Surface, window, cx).opacity(0.78))
                                 .child(
                                     Text::label_medium(badge)
+                                        .id("home-hero-version-text")
                                         .monospace(true)
                                         .color(ColorRole::OnSurface),
                                 ),
                         )
                     }),
-            )
-            .child(if let Some(game_dir) = &ov.game_dir {
-                Text::body_medium(game_dir.display().to_string())
-                    .monospace(true)
-                    .color_override(hero_fg.opacity(0.86))
-                    .truncate_to_container()
-                    .into_any_element()
-            } else {
+            );
+
+        if ov.game_dir.is_none() {
+            hero_left = hero_left.child(
                 div()
                     .flex()
                     .items_center()
                     .flex_wrap()
                     .gap(px(10.))
-                    .pt(px(2.))
                     .child(
                         Button::filled(
                             "home-auto-detect-btn",
@@ -347,9 +350,9 @@ impl Render for HomeView {
                         .size(ControlSize::Small)
                         .leading_icon(symbol_icon(Symbol::SETTINGS))
                         .on_activate(move |window, cx| on_settings(window, cx)),
-                    )
-                    .into_any_element()
-            });
+                    ),
+            );
+        }
 
         col = col.child(
             Card::filled("home-hero-card")
@@ -372,17 +375,29 @@ impl Render for HomeView {
                 ),
         );
 
-        // 4 Category Summary Cards (2x2 grid)
+        // 6 Category Summary Cards (3x2 balanced grid)
+        let sounds_meta = if ov.sound_conflict_count > 0 {
+            Some(
+                rust_i18n::t!(
+                    "home.stats.conflicts_count",
+                    count = ov.sound_conflict_count
+                )
+                .into_owned(),
+            )
+        } else {
+            (sounds_bytes > 0).then(|| format_bytes(sounds_bytes))
+        };
+
         col = col.child(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(14.))
+                .gap(px(12.))
                 .child(
                     div()
                         .w_full()
                         .flex()
-                        .gap(px(14.))
+                        .gap(px(12.))
                         .child(div().flex_1().min_w_0().child(self.render_category_card(
                             CategoryCardSpec {
                                 id: "home-cat-skins",
@@ -405,24 +420,12 @@ impl Render for HomeView {
                                 title: rust_i18n::t!("home.stats.sounds_title").into_owned(),
                                 dir_label: "sound/mod/",
                                 ratio_text: format!("{} / {}", ov.enabled_sounds, ov.total_sounds),
-                                meta_text: (ov.sound_conflict_count > 0).then(|| {
-                                    rust_i18n::t!(
-                                        "home.stats.conflicts_count",
-                                        count = ov.sound_conflict_count
-                                    )
-                                    .into_owned()
-                                }),
+                                meta_text: sounds_meta,
                                 has_warning: ov.sound_conflict_count > 0,
                             },
                             window,
                             cx,
-                        ))),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .gap(px(14.))
+                        )))
                         .child(div().flex_1().min_w_0().child(self.render_category_card(
                             CategoryCardSpec {
                                 id: "home-cat-sights",
@@ -436,7 +439,13 @@ impl Render for HomeView {
                             },
                             window,
                             cx,
-                        )))
+                        ))),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .gap(px(12.))
                         .child(div().flex_1().min_w_0().child(self.render_category_card(
                             CategoryCardSpec {
                                 id: "home-cat-loc",
@@ -456,6 +465,41 @@ impl Render for HomeView {
                             },
                             window,
                             cx,
+                        )))
+                        .child(div().flex_1().min_w_0().child(self.render_category_card(
+                            CategoryCardSpec {
+                                id: "home-cat-hangars",
+                                category: ManageCategory::Hangars,
+                                symbol: Symbol::WAREHOUSE,
+                                title: rust_i18n::t!("home.stats.hangars_title").into_owned(),
+                                dir_label: "hangarBlk",
+                                ratio_text: format!(
+                                    "{} / {}",
+                                    ov.hangars_enabled, ov.hangars_total
+                                ),
+                                meta_text: (hangars_bytes > 0).then(|| format_bytes(hangars_bytes)),
+                                has_warning: false,
+                            },
+                            window,
+                            cx,
+                        )))
+                        .child(div().flex_1().min_w_0().child(self.render_category_card(
+                            CategoryCardSpec {
+                                id: "home-cat-missions",
+                                category: ManageCategory::Missions,
+                                symbol: Symbol::FLAG,
+                                title: rust_i18n::t!("home.stats.missions_title").into_owned(),
+                                dir_label: "UserMissions/",
+                                ratio_text: format!(
+                                    "{} / {}",
+                                    ov.missions_enabled, ov.missions_total
+                                ),
+                                meta_text:
+                                    (missions_bytes > 0).then(|| format_bytes(missions_bytes)),
+                                has_warning: false,
+                            },
+                            window,
+                            cx,
                         ))),
                 ),
         );
@@ -465,6 +509,7 @@ impl Render for HomeView {
             div()
                 .w_full()
                 .flex()
+                .items_stretch()
                 .gap(px(14.))
                 .child(
                     div().flex_1().min_w_0().child(
@@ -515,6 +560,13 @@ impl Render for HomeView {
                                 rust_i18n::t!("home.flag_loc").into_owned(),
                                 blk_exists,
                                 loc_flag,
+                                window,
+                                cx,
+                            ))
+                            .child(flag_hangar_row(
+                                rust_i18n::t!("home.flag_hangar").into_owned(),
+                                blk_exists,
+                                hangar_blk_value,
                                 window,
                                 cx,
                             )),
@@ -652,30 +704,87 @@ fn flag_row(
         .child(pill)
 }
 
-fn format_client_badge(game_dir: &Path, version: Option<&str>, settings: &SettingsSlice) -> String {
-    let source_label = settings
-        .discovered_installations
-        .iter()
-        .find(|inst| inst.root == game_dir)
-        .map(|inst| format!("{:?}", inst.source))
-        .or_else(|| {
-            settings
-                .settings
-                .known_game_dirs
-                .iter()
-                .find(|rec| rec.path == game_dir)
-                .map(|rec| format!("{:?}", rec.source))
+fn flag_hangar_row(
+    name: String,
+    exists: bool,
+    hangar_blk: Option<&str>,
+    window: &Window,
+    cx: &App,
+) -> impl IntoElement {
+    let active_name = hangar_blk
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|raw| {
+            Path::new(raw)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| raw.to_owned())
         });
 
-    let localized_source = match source_label.as_deref() {
-        Some("Steam") => rust_i18n::t!("home.source.steam").into_owned(),
-        Some("Gaijin") | Some("GaijinLauncher") => rust_i18n::t!("home.source.gaijin").into_owned(),
-        Some("Epic") => rust_i18n::t!("home.source.epic").into_owned(),
-        _ => rust_i18n::t!("home.source.manual").into_owned(),
+    let (pill_label, bg_role, fg_role, monospace) = if !exists {
+        (
+            rust_i18n::t!("home.flag_missing").into_owned(),
+            ColorRole::SurfaceContainerHigh,
+            ColorRole::OnSurfaceVariant,
+            false,
+        )
+    } else if let Some(filename) = active_name {
+        (
+            filename,
+            ColorRole::SecondaryContainer,
+            ColorRole::OnSecondaryContainer,
+            true,
+        )
+    } else {
+        (
+            rust_i18n::t!("home.flag_default").into_owned(),
+            ColorRole::SurfaceContainerHigh,
+            ColorRole::OnSurfaceVariant,
+            false,
+        )
     };
 
-    match version {
-        Some(ver) if !ver.trim().is_empty() => format!("{localized_source} · v{ver}"),
-        _ => localized_source,
+    let pill = div()
+        .id("home-flag-hangar-pill")
+        .px(px(10.))
+        .py(px(3.))
+        .rounded_full()
+        .bg(role_color(bg_role, window, cx))
+        .flex_shrink_0()
+        .child(
+            Text::label_medium(pill_label)
+                .id("home-flag-hangar-value")
+                .monospace(monospace)
+                .color(fg_role)
+                .truncate(px(200.)),
+        );
+
+    div()
+        .id("home-flag-hangar-row")
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(12.))
+        .child(
+            Text::body_medium(name)
+                .id("home-flag-hangar-label")
+                .monospace(true)
+                .color(ColorRole::OnSurfaceVariant),
+        )
+        .child(pill)
+}
+
+/// Formats the Home hero version pill with **only** the game version (e.g. `v2.63.0.21`),
+/// never prefixing client source labels (`Steam`, `Gaijin`, `Epic`, `Manual`).
+/// Returns `None` when no version string is available.
+pub fn format_version_badge(version: Option<&str>) -> Option<String> {
+    let trimmed = version?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with('v') || trimmed.starts_with('V') {
+        Some(trimmed.to_owned())
+    } else {
+        Some(format!("v{trimmed}"))
     }
 }
