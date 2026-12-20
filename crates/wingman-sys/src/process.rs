@@ -43,6 +43,42 @@ pub trait ProcessChecker: Send + Sync {
     }
 }
 
+impl<T: ProcessChecker + ?Sized> ProcessChecker for std::sync::Arc<T> {
+    fn running_processes_matching(&self, names: &[&str]) -> Vec<RunningProcess> {
+        (**self).running_processes_matching(names)
+    }
+
+    fn is_any_running(&self, names: &[&str]) -> bool {
+        (**self).is_any_running(names)
+    }
+
+    fn running_war_thunder_processes(&self) -> Vec<RunningProcess> {
+        (**self).running_war_thunder_processes()
+    }
+
+    fn is_war_thunder_running(&self) -> bool {
+        (**self).is_war_thunder_running()
+    }
+}
+
+impl<T: ProcessChecker + ?Sized> ProcessChecker for Box<T> {
+    fn running_processes_matching(&self, names: &[&str]) -> Vec<RunningProcess> {
+        (**self).running_processes_matching(names)
+    }
+
+    fn is_any_running(&self, names: &[&str]) -> bool {
+        (**self).is_any_running(names)
+    }
+
+    fn running_war_thunder_processes(&self) -> Vec<RunningProcess> {
+        (**self).running_war_thunder_processes()
+    }
+
+    fn is_war_thunder_running(&self) -> bool {
+        (**self).is_war_thunder_running()
+    }
+}
+
 /// Production [`ProcessChecker`] backed by native OS APIs.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SystemProcessChecker;

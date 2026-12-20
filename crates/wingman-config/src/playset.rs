@@ -169,6 +169,18 @@ impl Playset {
         }
     }
 
+    /// Returns `true` if `mod_id` of `kind` is currently enabled in this playset.
+    pub fn is_mod_enabled(&self, kind: ModKind, mod_id: &str) -> bool {
+        match kind {
+            ModKind::Skin => self.enabled_skins.iter().any(|id| id == mod_id),
+            ModKind::Sound => self.enabled_sounds.iter().any(|id| id == mod_id),
+            ModKind::Sight => self.enabled_sights.iter().any(|id| id == mod_id),
+            ModKind::Localization => self.enabled_locs.iter().any(|id| id == mod_id),
+            ModKind::Hangar => self.enabled_hangar.as_deref() == Some(mod_id),
+            ModKind::Mission => self.enabled_missions.iter().any(|id| id == mod_id),
+        }
+    }
+
     /// Removes references to mod IDs that no longer exist in the library.
     pub fn prune_missing_mods(
         &mut self,

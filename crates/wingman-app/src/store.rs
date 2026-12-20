@@ -13,6 +13,7 @@ use wingman_core::{
     DetectedInstallation, Language, ModKind, Playset, ReconcileReport, SkinRecord, SniffResult,
     StoreNotice, WingmanCore,
 };
+use wingman_sys::{ProcessChecker, SystemProcessChecker};
 
 use crate::i18n::AppLocale;
 
@@ -137,10 +138,15 @@ impl StatusFilter {
 /// Result type for [`AppStore`] operations with boxed [`CoreError`] to keep stack frames lean.
 pub type StoreResult<T> = Result<T, Box<CoreError>>;
 
+/// Concrete [`WingmanCore`] handle used by [`AppStore`] with a pluggable [`ProcessChecker`].
+pub type AppCore = WingmanCore<Arc<dyn ProcessChecker>>;
+
 /// Shared reactive GPUI store wrapping [`WingmanCore`] and projecting live [`AppSnapshot`]s.
 pub struct AppStore {
-    core: Arc<Mutex<WingmanCore>>,
+    core: Arc<Mutex<AppCore>>,
     snapshot: AppSnapshot,
+    manage_playset_id: Option<String>,
+    manage_snapshot: AppSnapshot,
     startup_notices: Vec<StoreNotice>,
     busy_message: Option<String>,
 }
@@ -149,37 +155,99 @@ impl AppStore {
     /// Opens or initializes the store using default data directory resolution
     /// (`--data-dir` > `WT_WINGMAN_DATA_DIR` > `.portable` > `<exe_dir>/WT-Wingman-Data`).
     pub fn open_default(cli_data_dir: Option<&Path>) -> StoreResult<Self> {
-        let mut core = WingmanCore::open_default(cli_data_dir).map_err(Box::new)?;
-        let startup_notices = core.take_store_notices();
-        let snapshot = core.snapshot();
-        Ok(Self {
-            core: Arc::new(Mutex::new(core)),
-            snapshot,
-            startup_notices,
-            busy_message: None,
-        })
+        let data_paths = DataPaths::resolve_default(cli_data_dir);
+        Self::open_paths(data_paths)
     }
 
-    /// Opens or initializes the store in an explicit [`DataPaths`] root (ideal for tests).
+    /// Opens or initializes the store in an explicit [`DataPaths`] root using the live OS process
+    /// checker.
     pub fn open_paths(paths: DataPaths) -> StoreResult<Self> {
-        let mut core = WingmanCore::open(paths).map_err(Box::new)?;
+        Self::open_paths_with_process_checker(paths, Arc::new(SystemProcessChecker))
+    }
+
+    /// Opens or initializes the store in an explicit [`DataPaths`] root with a custom
+    /// [`ProcessChecker`] (ideal for deterministic running-state UI integration tests).
+    pub fn open_paths_with_process_checker(
+        paths: DataPaths,
+        process_checker: Arc<dyn ProcessChecker>,
+    ) -> StoreResult<Self> {
+        let mut core =
+            WingmanCore::open_with_process_checker(paths, process_checker).map_err(Box::new)?;
         let startup_notices = core.take_store_notices();
         let snapshot = core.snapshot();
+        let manage_playset_id = snapshot.overview.active_playset_id.clone();
+        let manage_snapshot = snapshot.clone();
         Ok(Self {
             core: Arc::new(Mutex::new(core)),
             snapshot,
+            manage_playset_id,
+            manage_snapshot,
             startup_notices,
             busy_message: None,
         })
     }
 
-    /// Latest immutable domain-sliced application snapshot.
+    /// Latest immutable domain-sliced application snapshot for the active (deployed) playset.
     pub fn snapshot(&self) -> &AppSnapshot {
         &self.snapshot
     }
 
+    /// Latest immutable domain-sliced snapshot projected for [`Self::manage_playset_id`].
+    ///
+    /// Its `overview` slice always reflects the real deployed `active_playset_id`, while its
+    /// category slices (`skins`, `sounds`, `sights`, `localization`, `hangars`, `missions`) reflect
+    /// the playset currently viewed/edited on the Manage page.
+    pub fn manage_snapshot(&self) -> &AppSnapshot {
+        &self.manage_snapshot
+    }
+
+    /// Playset ID currently selected on the Manage page (`None` = Vanilla).
+    ///
+    /// While War Thunder is idle this always equals `active_playset_id`; while War Thunder is
+    /// running, the user may switch this to any other playset to edit it without touching the
+    /// deployed game state.
+    pub fn manage_playset_id(&self) -> Option<&str> {
+        self.manage_playset_id.as_deref()
+    }
+
+    /// Display name of the playset currently selected on the Manage page, or `None` for Vanilla.
+    pub fn manage_playset_name(&self) -> Option<&str> {
+        let id = self.manage_playset_id.as_deref()?;
+        self.snapshot
+            .overview
+            .playsets
+            .iter()
+            .find(|ps| ps.id == id)
+            .map(|ps| ps.name.as_str())
+    }
+
+    /// Returns `true` when the Manage page is currently viewing the locked deployed playset while
+    /// War Thunder is running (including Vanilla when launched in Vanilla mode).
+    pub fn is_manage_playset_locked(&self) -> bool {
+        self.snapshot.overview.game_running
+            && self.manage_playset_id == self.snapshot.overview.active_playset_id
+    }
+
+    /// Switches only the Manage page's viewed/edited playset without deploying or touching
+    /// `<WT_ROOT>` (used when War Thunder is running).
+    pub fn set_manage_playset_id(&mut self, playset_id: Option<String>, cx: &mut Context<Self>) {
+        let validated = playset_id.filter(|id| {
+            self.snapshot
+                .overview
+                .playsets
+                .iter()
+                .any(|ps| ps.id == *id)
+        });
+        if self.manage_playset_id == validated {
+            return;
+        }
+        self.manage_playset_id = validated;
+        self.rebuild_manage_snapshot();
+        cx.notify();
+    }
+
     /// Shared handle to the headless [`WingmanCore`] for background executor operations.
-    pub fn core_handle(&self) -> Arc<Mutex<WingmanCore>> {
+    pub fn core_handle(&self) -> Arc<Mutex<AppCore>> {
         Arc::clone(&self.core)
     }
 
@@ -212,10 +280,45 @@ impl AppStore {
         cx.notify();
     }
 
-    /// Replaces the cached snapshot after a background [`WingmanCore`] operation finishes.
+    /// Replaces the cached snapshot after a background [`WingmanCore`] operation finishes and
+    /// synchronizes [`Self::manage_playset_id`] + [`Self::manage_snapshot`].
     pub fn apply_snapshot(&mut self, snapshot: AppSnapshot, cx: &mut Context<Self>) {
+        let next_running = snapshot.overview.game_running;
+        let next_active = snapshot.overview.active_playset_id.clone();
+
+        if !next_running {
+            // While idle (including on running -> idle transition), always keep Manage synced to
+            // the deployed active playset so the user immediately sees what is deployed.
+            self.manage_playset_id = next_active;
+        } else if let Some(ref viewed_id) = self.manage_playset_id
+            && !snapshot
+                .overview
+                .playsets
+                .iter()
+                .any(|ps| ps.id == *viewed_id)
+        {
+            // Viewed inactive playset was deleted while running -> fall back to active playset.
+            self.manage_playset_id = next_active;
+        }
+
         self.snapshot = snapshot;
+        self.rebuild_manage_snapshot();
         cx.notify();
+    }
+
+    fn rebuild_manage_snapshot(&mut self) {
+        if self.manage_playset_id == self.snapshot.overview.active_playset_id {
+            self.manage_snapshot = self.snapshot.clone();
+        } else {
+            let mut m_snap = {
+                let guard = self.core.lock().expect("WingmanCore mutex poisoned");
+                guard.snapshot_for_playset(self.manage_playset_id.as_deref())
+            };
+            // Keep overview strictly identical to `self.snapshot.overview`.
+            m_snap.overview = Arc::clone(&self.snapshot.overview);
+            m_snap.revision = self.snapshot.revision;
+            self.manage_snapshot = m_snap;
+        }
     }
 
     /// Refreshes live OS / `config.blk` / `UserSights` environment signals synchronously.
@@ -359,8 +462,8 @@ impl AppStore {
 
 /// Runs a [`WingmanCore`] mutation on a background thread and returns `(StoreResult<T>, AppSnapshot)`.
 pub fn lock_and_run<T>(
-    core: &Arc<Mutex<WingmanCore>>,
-    op: impl FnOnce(&mut WingmanCore) -> StoreResult<T>,
+    core: &Arc<Mutex<AppCore>>,
+    op: impl FnOnce(&mut AppCore) -> StoreResult<T>,
 ) -> (StoreResult<T>, AppSnapshot) {
     let mut guard = core.lock().expect("WingmanCore mutex poisoned");
     let result = op(&mut guard);
@@ -369,14 +472,14 @@ pub fn lock_and_run<T>(
 }
 
 /// Runs [`WingmanCore::sniff_path`] against a shared core handle (safe for background threads).
-pub fn sniff_on_core(core: &Arc<Mutex<WingmanCore>>, path: &Path) -> StoreResult<SniffResult> {
+pub fn sniff_on_core(core: &Arc<Mutex<AppCore>>, path: &Path) -> StoreResult<SniffResult> {
     let guard = core.lock().expect("WingmanCore mutex poisoned");
     guard.sniff_path(path).map_err(Box::new)
 }
 
 /// Runs [`WingmanCore::commit_import`] against a shared core handle.
 pub fn commit_import_on_core(
-    core: &Arc<Mutex<WingmanCore>>,
+    core: &Arc<Mutex<AppCore>>,
     plan: &SniffResult,
     selected_variants: Vec<String>,
     options: CommitImportOptions,
@@ -389,7 +492,7 @@ pub fn commit_import_on_core(
 
 /// Runs [`WingmanCore::adopt_existing_user_skins`] against a shared core handle.
 pub fn adopt_skins_on_core(
-    core: &Arc<Mutex<WingmanCore>>,
+    core: &Arc<Mutex<AppCore>>,
 ) -> (StoreResult<Vec<SkinRecord>>, AppSnapshot) {
     lock_and_run(core, |c| c.adopt_existing_user_skins().map_err(Box::new))
 }

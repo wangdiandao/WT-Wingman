@@ -16,7 +16,9 @@ use gpui_material::{
 use gpui_material_symbols::Symbol;
 use wingman_core::AppSnapshot;
 
-use crate::components::playset_menu::{PlaysetMenuActions, render_playset_menu};
+use crate::components::playset_menu::{
+    PlaysetMenuActions, PlaysetMenuOptions, render_playset_menu,
+};
 use crate::components::tonal_pill;
 use crate::icons::{symbol_icon, symbol_icon_filled};
 use crate::store::{AppStore, ManageCategory, format_bytes, format_store_notice};
@@ -200,20 +202,35 @@ impl Render for HomeView {
         let hero_palette = hero_card_palette(ov.game_running, ov.game_dir.is_some(), window, cx);
         let hero_bg = hero_palette.container;
         let hero_fg = hero_palette.content;
+        let version_pill_bg = hero_palette.version_pill_bg;
+        let version_pill_fg = hero_palette.version_pill_fg;
 
+        if ov.game_running && self.playset_menu_open {
+            self.playset_menu_open = false;
+        }
+        let game_running = ov.game_running;
         let weak_menu = cx.entity().downgrade();
         let playset_menu = render_playset_menu(
             "home-playset-menu",
             ov,
-            self.playset_menu_open,
+            self.playset_menu_open && !game_running,
             move |next, _, cx| {
+                if game_running {
+                    return;
+                }
                 let _ = weak_menu.update(cx, |view, cx| {
                     view.playset_menu_open = next;
                     cx.notify();
                 });
             },
             self.playset_actions.clone(),
-            true,
+            PlaysetMenuOptions {
+                selected_playset_id: ov.active_playset_id.as_deref(),
+                on_hero_surface: true,
+                disabled: game_running,
+                trigger_locked: false,
+                lock_active_playset: false,
+            },
             window,
             cx,
         );
@@ -287,12 +304,12 @@ impl Render for HomeView {
                                 .px(px(10.))
                                 .py(px(3.))
                                 .rounded_full()
-                                .bg(role_color(ColorRole::Surface, window, cx).opacity(0.84))
+                                .bg(version_pill_bg)
                                 .child(
                                     Text::label_medium(badge)
                                         .id("home-hero-version-text")
                                         .monospace(true)
-                                        .color(ColorRole::OnSurface),
+                                        .color_override(version_pill_fg),
                                 ),
                         )
                     }),

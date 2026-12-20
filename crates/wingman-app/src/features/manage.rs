@@ -4,6 +4,7 @@
 //! - Filter chips (`All` / `Enabled` / `Disabled`) and `SplitButton` Import controls (Archives / Folder / Adopt UserSkins)
 //! - Strictly real-data-only 2-column Material 3 `Card` grids (ZERO fabricated fields).
 
+use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
@@ -24,7 +25,9 @@ use wingman_core::{
 };
 
 use crate::components::import_sheet::{loc_paradigm_label, sound_domain_label};
-use crate::components::playset_menu::{PlaysetMenuActions, render_playset_menu};
+use crate::components::playset_menu::{
+    PlaysetMenuActions, PlaysetMenuOptions, render_playset_menu,
+};
 use crate::components::tonal_pill;
 use crate::icons::symbol_icon;
 use crate::store::{AppStore, ManageCategory, StatusFilter, format_bytes};
@@ -60,6 +63,13 @@ pub struct ManageCallbacks {
     pub on_delete_mod: DeleteModFn,
     /// Invoked when clicking a mod switch while in Vanilla mode.
     pub on_vanilla_guard: ManageActionFn,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CardInteractionState {
+    is_vanilla: bool,
+    is_locked: bool,
+    delete_disabled: bool,
 }
 
 /// Mod management workspace backed by [`AppStore`].
@@ -287,7 +297,7 @@ impl ManageView {
     fn render_skin_card(
         &self,
         item: &SkinViewItem,
-        is_vanilla: bool,
+        state: CardInteractionState,
         window: &Window,
         cx: &App,
     ) -> AnyElement {
@@ -332,7 +342,7 @@ impl ManageView {
             &rec.id,
             &rec.display_name,
             item.enabled,
-            is_vanilla,
+            state,
         );
 
         Card::elevated(SharedString::from(format!("skin-card-{}", rec.id)))
@@ -379,7 +389,7 @@ impl ManageView {
         &self,
         item: &SoundViewItem,
         enabled_total: usize,
-        is_vanilla: bool,
+        state: CardInteractionState,
         window: &Window,
         cx: &App,
     ) -> AnyElement {
@@ -467,7 +477,7 @@ impl ManageView {
                         symbol_icon(Symbol::ARROW_UPWARD),
                     )
                     .size(ControlSize::ExtraSmall)
-                    .disabled(rank == 0)
+                    .disabled(state.is_locked || rank == 0)
                     .on_activate(move |window, cx| {
                         on_up(id_up.clone(), name_up.clone(), -1, window, cx);
                     }),
@@ -479,7 +489,7 @@ impl ManageView {
                         symbol_icon(Symbol::ARROW_DOWNWARD),
                     )
                     .size(ControlSize::ExtraSmall)
-                    .disabled(rank + 1 >= enabled_total)
+                    .disabled(state.is_locked || rank + 1 >= enabled_total)
                     .on_activate(move |window, cx| {
                         on_down(id_down.clone(), name_down.clone(), 1, window, cx);
                     }),
@@ -494,7 +504,7 @@ impl ManageView {
             &rec.id,
             &rec.display_name,
             item.enabled,
-            is_vanilla,
+            state,
         );
 
         Card::elevated(SharedString::from(format!("sound-card-{}", rec.id)))
@@ -528,7 +538,7 @@ impl ManageView {
     fn render_sight_card(
         &self,
         item: &SightViewItem,
-        is_vanilla: bool,
+        state: CardInteractionState,
         window: &Window,
         cx: &App,
     ) -> AnyElement {
@@ -561,7 +571,7 @@ impl ManageView {
             &rec.id,
             &rec.display_name,
             item.enabled,
-            is_vanilla,
+            state,
         );
 
         Card::elevated(SharedString::from(format!("sight-card-{}", rec.id)))
@@ -637,7 +647,7 @@ impl ManageView {
     fn render_loc_card(
         &self,
         item: &LocViewItem,
-        is_vanilla: bool,
+        state: CardInteractionState,
         window: &Window,
         cx: &App,
     ) -> AnyElement {
@@ -655,7 +665,7 @@ impl ManageView {
             &rec.id,
             &rec.display_name,
             item.enabled,
-            is_vanilla,
+            state,
         );
 
         let mut badges = div()
@@ -731,7 +741,7 @@ impl ManageView {
     fn render_hangar_card(
         &self,
         item: &HangarViewItem,
-        is_vanilla: bool,
+        state: CardInteractionState,
         window: &Window,
         cx: &App,
     ) -> AnyElement {
@@ -779,7 +789,7 @@ impl ManageView {
             &rec.id,
             &rec.display_name,
             item.enabled,
-            is_vanilla,
+            state,
         );
 
         Card::elevated(SharedString::from(format!("hangar-card-{}", rec.id)))
@@ -825,7 +835,7 @@ impl ManageView {
     fn render_mission_card(
         &self,
         item: &MissionViewItem,
-        is_vanilla: bool,
+        state: CardInteractionState,
         window: &Window,
         cx: &App,
     ) -> AnyElement {
@@ -868,7 +878,7 @@ impl ManageView {
             &rec.id,
             &rec.display_name,
             item.enabled,
-            is_vanilla,
+            state,
         );
 
         Card::elevated(SharedString::from(format!("mission-card-{}", rec.id)))
@@ -915,7 +925,7 @@ impl ManageView {
         mod_id: &str,
         display_name: &str,
         enabled: bool,
-        is_vanilla: bool,
+        state: CardInteractionState,
     ) -> impl IntoElement {
         let on_reveal = Rc::clone(&self.callbacks.on_reveal_mod);
         let on_delete = Rc::clone(&self.callbacks.on_delete_mod);
@@ -957,6 +967,7 @@ impl ManageView {
                     symbol_icon(Symbol::DELETE),
                 )
                 .size(ControlSize::ExtraSmall)
+                .disabled(state.delete_disabled)
                 .on_activate(move |window, cx| {
                     on_delete(kind, id_delete.clone(), name_delete.clone(), window, cx);
                 }),
@@ -969,8 +980,9 @@ impl ManageView {
                     enabled,
                 )
                 .show_label(false)
+                .disabled(state.is_locked)
                 .on_change(move |checked, window, cx| {
-                    if is_vanilla {
+                    if state.is_vanilla {
                         on_vanilla(window, cx);
                     } else {
                         on_toggle(
@@ -989,24 +1001,66 @@ impl ManageView {
 
 impl Render for ManageView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let snap = self.store.read(cx).snapshot().clone();
+        let (snap, manage_playset_id, is_locked, active_snap) = {
+            let s = self.store.read(cx);
+            (
+                s.manage_snapshot().clone(),
+                s.manage_playset_id().map(str::to_owned),
+                s.is_manage_playset_locked(),
+                s.snapshot().clone(),
+            )
+        };
         let ov = &snap.overview;
-        let is_vanilla = ov.is_vanilla;
+        let is_viewing_vanilla = manage_playset_id.is_none();
         let has_game_dir = ov.game_dir.is_some();
+        let game_running = ov.game_running;
         let filter = self.filter;
 
         let (total_in_cat, cards): (usize, Vec<AnyElement>) = match self.category {
-            ManageCategory::Skins => (
-                snap.skins.total_count,
-                snap.skins
-                    .items
-                    .iter()
-                    .filter(|item| filter.matches(item.enabled))
-                    .map(|item| self.render_skin_card(item, is_vanilla, window, cx))
-                    .collect(),
-            ),
+            ManageCategory::Skins => {
+                let active_ids: BTreeSet<&str> = if game_running && !is_locked {
+                    active_snap
+                        .skins
+                        .items
+                        .iter()
+                        .filter(|i| i.enabled)
+                        .map(|i| i.record.id.as_str())
+                        .collect()
+                } else {
+                    BTreeSet::new()
+                };
+                (
+                    snap.skins.total_count,
+                    snap.skins
+                        .items
+                        .iter()
+                        .filter(|item| filter.matches(item.enabled))
+                        .map(|item| {
+                            let state = CardInteractionState {
+                                is_vanilla: is_viewing_vanilla,
+                                is_locked,
+                                delete_disabled: is_locked
+                                    || (game_running
+                                        && active_ids.contains(item.record.id.as_str())),
+                            };
+                            self.render_skin_card(item, state, window, cx)
+                        })
+                        .collect(),
+                )
+            }
             ManageCategory::Sounds => {
                 let enabled_total = snap.sounds.enabled_count;
+                let active_ids: BTreeSet<&str> = if game_running && !is_locked {
+                    active_snap
+                        .sounds
+                        .items
+                        .iter()
+                        .filter(|i| i.enabled)
+                        .map(|i| i.record.id.as_str())
+                        .collect()
+                } else {
+                    BTreeSet::new()
+                };
                 (
                     snap.sounds.total_count,
                     snap.sounds
@@ -1014,47 +1068,136 @@ impl Render for ManageView {
                         .iter()
                         .filter(|item| filter.matches(item.enabled))
                         .map(|item| {
-                            self.render_sound_card(item, enabled_total, is_vanilla, window, cx)
+                            let state = CardInteractionState {
+                                is_vanilla: is_viewing_vanilla,
+                                is_locked,
+                                delete_disabled: is_locked
+                                    || (game_running
+                                        && active_ids.contains(item.record.id.as_str())),
+                            };
+                            self.render_sound_card(item, enabled_total, state, window, cx)
                         })
                         .collect(),
                 )
             }
-            ManageCategory::Sights => (
-                snap.sights.total_count,
-                snap.sights
-                    .items
-                    .iter()
-                    .filter(|item| filter.matches(item.enabled))
-                    .map(|item| self.render_sight_card(item, is_vanilla, window, cx))
-                    .collect(),
-            ),
-            ManageCategory::Localization => (
-                snap.localization.total_count,
-                snap.localization
-                    .items
-                    .iter()
-                    .filter(|item| filter.matches(item.enabled))
-                    .map(|item| self.render_loc_card(item, is_vanilla, window, cx))
-                    .collect(),
-            ),
-            ManageCategory::Hangars => (
-                snap.hangars.total_count,
-                snap.hangars
-                    .items
-                    .iter()
-                    .filter(|item| filter.matches(item.enabled))
-                    .map(|item| self.render_hangar_card(item, is_vanilla, window, cx))
-                    .collect(),
-            ),
-            ManageCategory::Missions => (
-                snap.missions.total_count,
-                snap.missions
-                    .items
-                    .iter()
-                    .filter(|item| filter.matches(item.enabled))
-                    .map(|item| self.render_mission_card(item, is_vanilla, window, cx))
-                    .collect(),
-            ),
+            ManageCategory::Sights => {
+                let active_ids: BTreeSet<&str> = if game_running && !is_locked {
+                    active_snap
+                        .sights
+                        .items
+                        .iter()
+                        .filter(|i| i.enabled)
+                        .map(|i| i.record.id.as_str())
+                        .collect()
+                } else {
+                    BTreeSet::new()
+                };
+                (
+                    snap.sights.total_count,
+                    snap.sights
+                        .items
+                        .iter()
+                        .filter(|item| filter.matches(item.enabled))
+                        .map(|item| {
+                            let state = CardInteractionState {
+                                is_vanilla: is_viewing_vanilla,
+                                is_locked,
+                                delete_disabled: is_locked
+                                    || (game_running
+                                        && active_ids.contains(item.record.id.as_str())),
+                            };
+                            self.render_sight_card(item, state, window, cx)
+                        })
+                        .collect(),
+                )
+            }
+            ManageCategory::Localization => {
+                let active_ids: BTreeSet<&str> = if game_running && !is_locked {
+                    active_snap
+                        .localization
+                        .items
+                        .iter()
+                        .filter(|i| i.enabled)
+                        .map(|i| i.record.id.as_str())
+                        .collect()
+                } else {
+                    BTreeSet::new()
+                };
+                (
+                    snap.localization.total_count,
+                    snap.localization
+                        .items
+                        .iter()
+                        .filter(|item| filter.matches(item.enabled))
+                        .map(|item| {
+                            let state = CardInteractionState {
+                                is_vanilla: is_viewing_vanilla,
+                                is_locked,
+                                delete_disabled: is_locked
+                                    || (game_running
+                                        && active_ids.contains(item.record.id.as_str())),
+                            };
+                            self.render_loc_card(item, state, window, cx)
+                        })
+                        .collect(),
+                )
+            }
+            ManageCategory::Hangars => {
+                let active_hangar_id = if game_running && !is_locked {
+                    active_snap.hangars.active_hangar_id.as_deref()
+                } else {
+                    None
+                };
+                (
+                    snap.hangars.total_count,
+                    snap.hangars
+                        .items
+                        .iter()
+                        .filter(|item| filter.matches(item.enabled))
+                        .map(|item| {
+                            let state = CardInteractionState {
+                                is_vanilla: is_viewing_vanilla,
+                                is_locked,
+                                delete_disabled: is_locked
+                                    || (game_running
+                                        && active_hangar_id == Some(item.record.id.as_str())),
+                            };
+                            self.render_hangar_card(item, state, window, cx)
+                        })
+                        .collect(),
+                )
+            }
+            ManageCategory::Missions => {
+                let active_ids: BTreeSet<&str> = if game_running && !is_locked {
+                    active_snap
+                        .missions
+                        .items
+                        .iter()
+                        .filter(|i| i.enabled)
+                        .map(|i| i.record.id.as_str())
+                        .collect()
+                } else {
+                    BTreeSet::new()
+                };
+                (
+                    snap.missions.total_count,
+                    snap.missions
+                        .items
+                        .iter()
+                        .filter(|item| filter.matches(item.enabled))
+                        .map(|item| {
+                            let state = CardInteractionState {
+                                is_vanilla: is_viewing_vanilla,
+                                is_locked,
+                                delete_disabled: is_locked
+                                    || (game_running
+                                        && active_ids.contains(item.record.id.as_str())),
+                            };
+                            self.render_mission_card(item, state, window, cx)
+                        })
+                        .collect(),
+                )
+            }
         };
 
         let distinct_conflicts = snap.sounds.conflicts.len();
@@ -1132,7 +1275,13 @@ impl Render for ManageView {
                 });
             },
             self.playset_actions.clone(),
-            false,
+            PlaysetMenuOptions {
+                selected_playset_id: manage_playset_id.as_deref(),
+                on_hero_surface: false,
+                disabled: false,
+                trigger_locked: is_locked,
+                lock_active_playset: game_running,
+            },
             window,
             cx,
         );

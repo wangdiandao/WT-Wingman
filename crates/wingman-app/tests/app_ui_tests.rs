@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use gpui::{
     AppContext as _, ElementId, Role, SharedString, TestAppContext, WindowAppearance,
@@ -21,7 +21,10 @@ use wingman_app::components::import_sheet::{
 use wingman_app::features::home::format_version_badge;
 use wingman_app::icons::{symbol_icon, symbol_icon_filled};
 use wingman_app::store::{commit_import_on_core, format_bytes, sniff_on_core};
-use wingman_app::theme::{hero_card_color_roles, hero_card_palette};
+use wingman_app::theme::{
+    RUNNING_HERO_CONTAINER_DARK_ARGB, RUNNING_HERO_CONTAINER_LIGHT_ARGB, RUNNING_HERO_CONTENT_ARGB,
+    argb_hsla, hero_card_idle_color_roles, hero_card_palette, hero_card_palette_for_theme,
+};
 use wingman_app::{
     AppLocale, AppShell, AppStore, ManageCategory, ManageTab, apply_locale, build_theme,
     parse_cli_data_dir,
@@ -239,11 +242,19 @@ fn import_session_handles_single_exclusive_multi_and_sight_scope() {
     );
 }
 
+fn open_idle_store(paths: DataPaths) -> AppStore {
+    AppStore::open_paths_with_process_checker(
+        paths,
+        Arc::new(wingman_sys::MockProcessChecker::idle()),
+    )
+    .unwrap()
+}
+
 #[gpui::test]
 fn app_shell_renders_real_store_and_playset_transitions(cx: &mut TestAppContext) {
     let temp = TempDir::new().unwrap();
     let paths = DataPaths::from_root(temp.path().join("WT-Wingman-Data"));
-    let initial_store = AppStore::open_paths(paths).unwrap();
+    let initial_store = open_idle_store(paths);
 
     // Verify zero mock data at startup
     assert!(initial_store.snapshot().overview.is_vanilla);
@@ -327,7 +338,7 @@ fn app_shell_renders_real_store_and_playset_transitions(cx: &mut TestAppContext)
 fn interactive_playset_trigger_width_delete_a11y_and_settings_language(cx: &mut TestAppContext) {
     let temp = TempDir::new().unwrap();
     let paths = DataPaths::from_root(temp.path().join("WT-Wingman-Data"));
-    let initial_store = AppStore::open_paths(paths).unwrap();
+    let initial_store = open_idle_store(paths);
 
     let store = cx.update(|cx| {
         gpui_material::init(build_theme(WindowAppearance::Dark), cx);
@@ -654,7 +665,7 @@ fn home_hero_omits_path_shows_version_only_and_renders_3x2_grid(cx: &mut TestApp
     setup_mock_wt_dir(&wt_no_ver, None);
 
     let paths = DataPaths::from_root(temp.path().join("WT-Wingman-Data"));
-    let initial_store = AppStore::open_paths(paths).unwrap();
+    let initial_store = open_idle_store(paths);
 
     let store = cx.update(|cx| {
         gpui_material::init(build_theme(WindowAppearance::Light), cx);
@@ -808,7 +819,7 @@ fn manage_six_tabs_hangar_and_mission_cards_and_toggling(cx: &mut TestAppContext
     );
 
     let paths = DataPaths::from_root(temp.path().join("WT-Wingman-Data"));
-    let initial_store = AppStore::open_paths(paths).unwrap();
+    let initial_store = open_idle_store(paths);
 
     let (store, h1_id, h2_id, m1_id, m2_id) = cx.update(|cx| {
         gpui_material::init(build_theme(WindowAppearance::Dark), cx);
@@ -971,49 +982,54 @@ fn manage_six_tabs_hangar_and_mission_cards_and_toggling(cx: &mut TestAppContext
 }
 
 #[test]
-fn hero_card_color_roles_and_theme_tokens_distinguish_running_and_idle_states() {
+fn hero_card_palette_distinguishes_light_green_running_and_idle_states() {
     assert_eq!(
-        hero_card_color_roles(true, true),
-        (ColorRole::SuccessContainer, ColorRole::OnSuccessContainer)
-    );
-    assert_eq!(
-        hero_card_color_roles(true, false),
-        (ColorRole::SuccessContainer, ColorRole::OnSuccessContainer)
-    );
-    assert_eq!(
-        hero_card_color_roles(false, true),
+        hero_card_idle_color_roles(true),
         (ColorRole::PrimaryContainer, ColorRole::OnPrimaryContainer)
     );
     assert_eq!(
-        hero_card_color_roles(false, false),
+        hero_card_idle_color_roles(false),
         (ColorRole::SurfaceContainerHigh, ColorRole::OnSurface)
     );
 
-    for appearance in [WindowAppearance::Light, WindowAppearance::Dark] {
+    let expected_content = argb_hsla(RUNNING_HERO_CONTENT_ARGB);
+    for (appearance, expected_bg_argb) in [
+        (WindowAppearance::Light, RUNNING_HERO_CONTAINER_LIGHT_ARGB),
+        (WindowAppearance::Dark, RUNNING_HERO_CONTAINER_DARK_ARGB),
+    ] {
         let theme = build_theme(appearance);
-        let running_bg = theme.colors.color(ColorRole::SuccessContainer);
-        let idle_bg = theme.colors.color(ColorRole::PrimaryContainer);
-        let unconfigured_bg = theme.colors.color(ColorRole::SurfaceContainerHigh);
-        let warning_bg = theme.colors.color(ColorRole::WarningContainer);
-        let error_bg = theme.colors.color(ColorRole::ErrorContainer);
+        let running = hero_card_palette_for_theme(true, true, &theme);
+        let idle_configured = hero_card_palette_for_theme(false, true, &theme);
+        let idle_unconfigured = hero_card_palette_for_theme(false, false, &theme);
 
-        assert_ne!(running_bg, idle_bg, "running hero must differ from idle");
-        assert_ne!(
-            running_bg, unconfigured_bg,
-            "running hero must differ from unconfigured"
+        let expected_bg = argb_hsla(expected_bg_argb);
+        assert_eq!(
+            running.container, expected_bg,
+            "running hero in {appearance:?} must use the crisp light-green container"
         );
-        assert_ne!(
-            running_bg, warning_bg,
-            "running hero must use tonal green, not warning orange"
+        assert_eq!(
+            running.content, expected_content,
+            "running hero in {appearance:?} must use deep forest-green foreground"
         );
-        assert_ne!(
-            running_bg, error_bg,
-            "running hero must use tonal green, not error red"
-        );
+        assert_eq!(running.version_pill_fg, expected_content);
         assert!(
-            running_bg.green() > running_bg.red(),
-            "SuccessContainer in {appearance:?} should be green-tinted, got {}",
-            running_bg.format_hex()
+            running.container.l > 0.70,
+            "running hero in {appearance:?} must be unmistakably light green (l > 0.70), got l={}",
+            running.container.l
+        );
+
+        let [_, r, g, b] = expected_bg_argb.to_be_bytes();
+        assert!(
+            g > r && g > b,
+            "running hero color in {appearance:?} must be green-dominant, got rgb({r},{g},{b})"
+        );
+        assert_ne!(
+            running.container, idle_configured.container,
+            "running hero must differ from idle configured"
+        );
+        assert_ne!(
+            running.container, idle_unconfigured.container,
+            "running hero must differ from idle unconfigured"
         );
     }
 }
@@ -1024,7 +1040,7 @@ fn assert_home_hero_running_state_rendering(cx: &mut TestAppContext, appearance:
     setup_mock_wt_dir(&wt_dir, Some("2.63.0.21"));
 
     let paths = DataPaths::from_root(temp.path().join("WT-Wingman-Data"));
-    let initial_store = AppStore::open_paths(paths).unwrap();
+    let initial_store = open_idle_store(paths);
 
     let store = cx.update(|cx| {
         gpui_material::init(build_theme(appearance), cx);
@@ -1074,13 +1090,19 @@ fn assert_home_hero_running_state_rendering(cx: &mut TestAppContext, appearance:
             !idle_quads
                 .iter()
                 .any(|q| q.background == running_expected.into()),
-            "idle Home must not paint SuccessContainer hero background in {appearance:?}"
+            "idle Home must not paint light-green running hero background in {appearance:?}"
+        );
+        assert_ne!(
+            window.find("home-playset-menu-trigger").disabled(),
+            Some(true),
+            "idle Home playset trigger must be enabled"
         );
 
         // 2. Flip to running state (`game_running == true`) and verify:
         //    - NO warning banner is rendered
-        //    - Hero Card switches to tonal green (`SuccessContainer`)
-        //    - Version pill & playset trigger remain visible inside the Hero Card
+        //    - Hero Card switches to fresh light green
+        //    - Home Playset dropdown trigger is greyed out / disabled and cannot be opened
+        //    - Version pill remains crisp & visible inside the Hero Card
         store.update(cx, |s, cx| {
             let mut snap = s.snapshot().clone();
             let mut ov = (*snap.overview).clone();
@@ -1110,7 +1132,18 @@ fn assert_home_hero_running_state_rendering(cx: &mut TestAppContext, appearance:
             running_quads
                 .iter()
                 .any(|q| q.background == running_expected.into()),
-            "expected running Hero Card to paint tonal green SuccessContainer in {appearance:?}"
+            "expected running Hero Card to paint light-green running background in {appearance:?}"
+        );
+
+        let home_trigger = window.find("home-playset-menu-trigger");
+        assert_eq!(
+            home_trigger.disabled(),
+            Some(true),
+            "Home playset dropdown trigger must be disabled while War Thunder is running"
+        );
+        assert!(
+            window.try_find("home-playset-menu-vanilla").is_none(),
+            "disabled Home playset menu must stay closed"
         );
 
         assert_eq!(window.find("home-hero-version-text").value(), Some("v2.63.0.21"));
@@ -1134,4 +1167,367 @@ fn home_hero_reflects_game_running_color_without_warning_banner_light(cx: &mut T
 #[gpui::test]
 fn home_hero_reflects_game_running_color_without_warning_banner_dark(cx: &mut TestAppContext) {
     assert_home_hero_running_state_rendering(cx, WindowAppearance::Dark);
+}
+
+#[derive(Clone, Default)]
+struct TestToggleProcessChecker {
+    running: Arc<Mutex<Vec<String>>>,
+}
+
+impl TestToggleProcessChecker {
+    fn set_running(&self, procs: &[&str]) {
+        *self.running.lock().unwrap() = procs.iter().map(|s| (*s).to_owned()).collect();
+    }
+}
+
+impl wingman_sys::ProcessChecker for TestToggleProcessChecker {
+    fn running_processes_matching(&self, names: &[&str]) -> Vec<wingman_sys::RunningProcess> {
+        self.running
+            .lock()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| names.iter().any(|n| n.eq_ignore_ascii_case(p)))
+            .map(|(idx, p)| wingman_sys::RunningProcess {
+                pid: 2000 + idx as u32,
+                name: p.clone(),
+            })
+            .collect()
+    }
+}
+
+#[gpui::test]
+fn manage_locks_active_playset_and_unlocks_other_playsets_while_game_running(
+    cx: &mut TestAppContext,
+) {
+    let temp = TempDir::new().unwrap();
+    let wt_dir = temp.path().join("War Thunder");
+    setup_mock_wt_dir(&wt_dir, Some("2.63.0.21"));
+
+    // Prepare two skins and two conflicting sound mods
+    let skin1_dir = temp.path().join("SkinAlpha");
+    write_file(
+        &skin1_dir.join("j_35d.blk"),
+        b"name:t=\"user\"\nreplace_tex{\n from:t=\"a*\"\n to:t=\"a.dds\"\n}\n",
+    );
+    write_file(&skin1_dir.join("a.dds"), b"SKIN1");
+
+    let skin2_dir = temp.path().join("SkinBeta");
+    write_file(
+        &skin2_dir.join("f_16a.blk"),
+        b"name:t=\"user\"\nreplace_tex{\n from:t=\"b*\"\n to:t=\"b.dds\"\n}\n",
+    );
+    write_file(&skin2_dir.join("b.dds"), b"SKIN2");
+
+    let snd1_dir = temp.path().join("SoundOne");
+    write_file(&snd1_dir.join("aircraft_gui.bank"), b"SND1_BYTES");
+    let snd2_dir = temp.path().join("SoundTwo");
+    write_file(&snd2_dir.join("aircraft_gui.bank"), b"SND2_BYTES_LONGER");
+
+    let checker = TestToggleProcessChecker::default();
+    let paths = DataPaths::from_root(temp.path().join("WT-Wingman-Data"));
+    let initial_store =
+        AppStore::open_paths_with_process_checker(paths, Arc::new(checker.clone())).unwrap();
+
+    let (store, ps_active_id, ps_other_id, skin1_id, skin2_id, snd1_id, snd2_id) =
+        cx.update(|cx| {
+            gpui_material::init(build_theme(WindowAppearance::Dark), cx);
+            apply_locale(AppLocale::ZhCn, cx);
+            let entity = cx.new(|_| initial_store);
+            entity
+                .update(cx, |s, cx| s.set_game_dir(wt_dir.clone(), cx))
+                .unwrap();
+            entity
+                .update(cx, |s, cx| {
+                    s.set_deploy_strategy(DeployStrategy::AlwaysCopy, cx)
+                })
+                .unwrap();
+
+            let p1 = entity
+                .update(cx, |s, cx| s.create_playset("陆战主力", cx))
+                .unwrap();
+            let p2 = entity
+                .update(cx, |s, cx| s.create_playset("空战备用", cx))
+                .unwrap();
+            entity
+                .update(cx, |s, cx| s.switch_playset_sync(Some(p1.id.clone()), cx))
+                .unwrap();
+
+            let core = entity.read(cx).core_handle();
+            let enable_opts = CommitImportOptions {
+                enable_in_active_playset: true,
+                ..Default::default()
+            };
+            let lib_only_opts = CommitImportOptions {
+                enable_in_active_playset: false,
+                ..Default::default()
+            };
+
+            let p_s1 = sniff_on_core(&core, &skin1_dir).unwrap();
+            let (r_s1, _) = commit_import_on_core(&core, &p_s1, vec![], enable_opts.clone());
+            let skin1_id = r_s1.unwrap().import_report.imported[0].id().to_owned();
+
+            let p_s2 = sniff_on_core(&core, &skin2_dir).unwrap();
+            let (r_s2, _) = commit_import_on_core(&core, &p_s2, vec![], lib_only_opts);
+            let skin2_id = r_s2.unwrap().import_report.imported[0].id().to_owned();
+
+            let p_a1 = sniff_on_core(&core, &snd1_dir).unwrap();
+            let (r_a1, _) = commit_import_on_core(&core, &p_a1, vec![], enable_opts.clone());
+            let snd1_id = r_a1.unwrap().import_report.imported[0].id().to_owned();
+
+            let p_a2 = sniff_on_core(&core, &snd2_dir).unwrap();
+            let (r_a2, snap) = commit_import_on_core(&core, &p_a2, vec![], enable_opts);
+            let snd2_id = r_a2.unwrap().import_report.imported[0].id().to_owned();
+
+            entity.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+            (entity, p1.id, p2.id, skin1_id, skin2_id, snd1_id, snd2_id)
+        });
+
+    let store_for_window = store.clone();
+    let (handle, _) = cx.open_material_window(WindowOptions::default(), move |window, cx| {
+        cx.new(|cx| AppShell::new(store_for_window, window, cx))
+    });
+
+    // Simulate War Thunder starting up!
+    checker.set_running(&["aces.exe"]);
+    cx.update(|cx| {
+        store.update(cx, |s, cx| s.refresh_environment(cx));
+    });
+
+    // 1. Verify Home playset trigger is disabled, then go to Manage and verify active playset is LOCKED
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("home-playset-menu-trigger").disabled(),
+            Some(true),
+            "Home playset dropdown must be disabled while running"
+        );
+
+        // Navigate to Manage (currently viewing active playset `陆战主力`)
+        window.click("sidebar-item-manage", cx);
+        window.render_frame(cx);
+
+        assert!(
+            window
+                .try_find("manage-playset-menu-trigger-lock")
+                .is_some(),
+            "Manage playset trigger must show lock icon when viewing running active playset"
+        );
+        assert_ne!(
+            window.find("manage-playset-menu-trigger").disabled(),
+            Some(true),
+            "Manage playset dropdown must remain selectable while running"
+        );
+
+        // All Skins controls on locked active playset are disabled
+        assert_eq!(
+            window
+                .find(SharedString::from(format!("mod-switch-{skin1_id}")))
+                .disabled(),
+            Some(true)
+        );
+        assert_eq!(
+            window
+                .find(SharedString::from(format!("mod-switch-{skin2_id}")))
+                .disabled(),
+            Some(true)
+        );
+        assert_eq!(
+            window
+                .find(SharedString::from(format!("mod-del-{skin1_id}")))
+                .disabled(),
+            Some(true)
+        );
+        assert_eq!(
+            window
+                .find(SharedString::from(format!("mod-del-{skin2_id}")))
+                .disabled(),
+            Some(true)
+        );
+
+        // Sounds tab: switches, priority arrows, and delete buttons are all disabled on locked playset
+        window.click((ElementId::from("manage-category-group"), "sounds"), cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window
+                .find(SharedString::from(format!("mod-switch-{snd1_id}")))
+                .disabled(),
+            Some(true)
+        );
+        assert_eq!(
+            window
+                .find(SharedString::from(format!("sound-down-{snd1_id}")))
+                .disabled(),
+            Some(true)
+        );
+        assert_eq!(
+            window
+                .find(SharedString::from(format!("sound-up-{snd2_id}")))
+                .disabled(),
+            Some(true)
+        );
+
+        // Open Manage playset dropdown: active playset shows lock icon + disabled delete button,
+        // while non-active playset remains deletable and selectable!
+        window.click("manage-playset-menu-trigger", cx);
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find(SharedString::from(format!(
+                    "manage-playset-menu-lock-{ps_active_id}"
+                )))
+                .is_some(),
+            "running active playset row must show lock icon in Manage dropdown"
+        );
+        assert_eq!(
+            window
+                .find(SharedString::from(format!(
+                    "manage-playset-menu-del-{ps_active_id}"
+                )))
+                .disabled(),
+            Some(true),
+            "running active playset delete button must be disabled"
+        );
+        assert_ne!(
+            window
+                .find(SharedString::from(format!(
+                    "manage-playset-menu-del-{ps_other_id}"
+                )))
+                .disabled(),
+            Some(true),
+            "non-active playset delete button must remain enabled"
+        );
+
+        // Select non-active playset `空战备用` in Manage -> unlocks all editing controls without deploying!
+        window.click(
+            SharedString::from(format!("manage-playset-menu-ps-{ps_other_id}")),
+            cx,
+        );
+        window.render_frame(cx);
+
+        assert!(
+            window
+                .try_find("manage-playset-menu-trigger-lock")
+                .is_none(),
+            "lock icon must disappear when viewing a non-active playset"
+        );
+        assert_eq!(
+            store.read(cx).manage_playset_id(),
+            Some(ps_other_id.as_str())
+        );
+        assert_eq!(
+            store
+                .read(cx)
+                .snapshot()
+                .overview
+                .active_playset_id
+                .as_deref(),
+            Some(ps_active_id.as_str()),
+            "deployed active_playset_id must remain unchanged"
+        );
+        assert_ne!(
+            window
+                .find(SharedString::from(format!("mod-switch-{snd1_id}")))
+                .disabled(),
+            Some(true),
+            "sound switches must unlock on non-active playset"
+        );
+
+        // Enable snd1 in non-active playset `空战备用`
+        window.click(SharedString::from(format!("mod-switch-{snd1_id}")), cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    // Enable snd2 in non-active playset `空战备用`
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(store.read(cx).manage_snapshot().sounds.enabled_count, 1);
+        window.click(SharedString::from(format!("mod-switch-{snd2_id}")), cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    // Reorder snd2 up above snd1 in non-active playset `空战备用` -> succeeds while game runs!
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(store.read(cx).manage_snapshot().sounds.enabled_count, 2);
+        assert_ne!(
+            window
+                .find(SharedString::from(format!("sound-up-{snd2_id}")))
+                .disabled(),
+            Some(true)
+        );
+        window.click(SharedString::from(format!("sound-up-{snd2_id}")), cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let m_snap = store.read(cx).manage_snapshot().clone();
+        assert_eq!(m_snap.sounds.items[0].record.id, snd2_id);
+        assert_eq!(m_snap.sounds.items[0].priority_index, Some(0));
+
+        // Verify <WT_ROOT>/sound/mod/aircraft_gui.bank STILL belongs to active playset's snd1!
+        assert_eq!(
+            fs::read(wt_dir.join("sound/mod/aircraft_gui.bank")).unwrap(),
+            b"SND1_BYTES"
+        );
+
+        // Check Skins tab on non-active playset: skin2 (inactive in running playset) has enabled
+        // delete button, whereas skin1 (currently deployed in running playset) has disabled delete.
+        window.click((ElementId::from("manage-category-group"), "skins"), cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window
+                .find(SharedString::from(format!("mod-del-{skin1_id}")))
+                .disabled(),
+            Some(true)
+        );
+        assert_ne!(
+            window
+                .find(SharedString::from(format!("mod-del-{skin2_id}")))
+                .disabled(),
+            Some(true)
+        );
+    })
+    .unwrap();
+
+    // Game exits (`true -> false`): Manage syncs back to active playset & everything unlocks!
+    checker.set_running(&[]);
+    cx.update(|cx| {
+        store.update(cx, |s, cx| s.refresh_environment(cx));
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            store.read(cx).manage_playset_id(),
+            Some(ps_active_id.as_str()),
+            "exiting the game must sync Manage back to the deployed active playset"
+        );
+        assert!(
+            window
+                .try_find("manage-playset-menu-trigger-lock")
+                .is_none()
+        );
+        assert_ne!(
+            window
+                .find(SharedString::from(format!("mod-switch-{skin1_id}")))
+                .disabled(),
+            Some(true)
+        );
+
+        // Return to Home: playset dropdown is enabled again!
+        window.click("sidebar-item-home", cx);
+        window.render_frame(cx);
+        assert_ne!(
+            window.find("home-playset-menu-trigger").disabled(),
+            Some(true)
+        );
+    })
+    .unwrap();
 }

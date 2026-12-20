@@ -729,3 +729,261 @@ fn e2e_hangars_and_missions_real_samples_deploy_switch_and_vanilla_rollback() {
     assert_eq!(final_snap.overview.hangars_total, 0);
     assert_eq!(final_snap.overview.missions_total, 0);
 }
+
+#[test]
+fn running_game_locks_active_playset_while_allowing_inactive_playset_edits_without_touching_game_dir()
+ {
+    let tmp = TempDir::new().unwrap();
+    let wt_root = tmp.path().join("War Thunder");
+    setup_simulated_wt_dir(&wt_root);
+
+    let data_paths = DataPaths::from_root(tmp.path().join("WT-Wingman-Data"));
+    let proc_checker = ToggleProcessChecker::default();
+    let mut core =
+        WingmanCore::open_with_process_checker(data_paths, proc_checker.clone()).unwrap();
+
+    core.set_game_dir(wt_root.clone()).unwrap();
+    core.set_deploy_strategy(DeployStrategy::AlwaysCopy)
+        .unwrap();
+
+    // Prepare synthetic mods (two skins + two conflicting sound mods)
+    let skin1_zip = tmp.path().join("skin1.zip");
+    make_synthetic_zip(
+        &skin1_zip,
+        &[
+            (
+                "j_35d.blk",
+                b"name:t=\"user\"\nreplace_tex{\n from:t=\"a*\"\n to:t=\"a.dds\"\n}\n",
+            ),
+            ("a.dds", b"SKIN1_BYTES"),
+        ],
+    );
+    let skin2_zip = tmp.path().join("skin2.zip");
+    make_synthetic_zip(
+        &skin2_zip,
+        &[
+            (
+                "f_16a.blk",
+                b"name:t=\"user\"\nreplace_tex{\n from:t=\"b*\"\n to:t=\"b.dds\"\n}\n",
+            ),
+            ("b.dds", b"SKIN2_BYTES"),
+        ],
+    );
+    let skin3_zip = tmp.path().join("skin3.zip");
+    make_synthetic_zip(
+        &skin3_zip,
+        &[
+            (
+                "mig_29.blk",
+                b"name:t=\"user\"\nreplace_tex{\n from:t=\"c*\"\n to:t=\"c.dds\"\n}\n",
+            ),
+            ("c.dds", b"SKIN3_BYTES"),
+        ],
+    );
+    let snd1_zip = tmp.path().join("snd1.zip");
+    make_synthetic_zip(&snd1_zip, &[("aircraft_gui.bank", b"SOUND1_GUI_DATA")]);
+    let snd2_zip = tmp.path().join("snd2.zip");
+    make_synthetic_zip(&snd2_zip, &[("aircraft_gui.bank", b"SOUND2_GUI_LONGER")]);
+
+    // Create two playsets and activate ps_active while idle
+    let ps_active = core.create_playset("陆战主力").unwrap();
+    let ps_other = core.create_playset("空战备用").unwrap();
+    core.switch_playset(Some(ps_active.id.clone())).unwrap();
+
+    let enable_active = CommitImportOptions {
+        enable_in_active_playset: true,
+        ..Default::default()
+    };
+    let p_skin1 = core.sniff_path(&skin1_zip).unwrap();
+    let skin1_id = core
+        .commit_import(&p_skin1, vec![], enable_active.clone())
+        .unwrap()
+        .import_report
+        .imported[0]
+        .id()
+        .to_string();
+    let p_snd1 = core.sniff_path(&snd1_zip).unwrap();
+    let snd1_id = core
+        .commit_import(&p_snd1, vec![], enable_active.clone())
+        .unwrap()
+        .import_report
+        .imported[0]
+        .id()
+        .to_string();
+    let p_snd2 = core.sniff_path(&snd2_zip).unwrap();
+    let snd2_id = core
+        .commit_import(&p_snd2, vec![], enable_active)
+        .unwrap()
+        .import_report
+        .imported[0]
+        .id()
+        .to_string();
+
+    // Confirm initial deployed state in <WT_ROOT>
+    assert!(wt_root.join("UserSkins").join(&skin1_id).is_dir());
+    assert_eq!(
+        fs::read(wt_root.join("sound/mod/aircraft_gui.bank")).unwrap(),
+        b"SOUND1_GUI_DATA"
+    );
+
+    // Start War Thunder!
+    proc_checker.set_running(&["aces.exe"]);
+    let running_snap = core.refresh_environment();
+    assert!(running_snap.overview.game_running);
+    assert!(core.is_war_thunder_running());
+
+    // 1. ALL mutations targeting the active playset (or switching/deleting active playset, or
+    //    deleting an active mod) MUST be refused with GameRunning!
+    assert!(matches!(
+        core.switch_playset(None),
+        Err(CoreError::Mods(ModsError::GameRunning { .. }))
+    ));
+    assert!(matches!(
+        core.switch_playset(Some(ps_other.id.clone())),
+        Err(CoreError::Mods(ModsError::GameRunning { .. }))
+    ));
+    assert!(matches!(
+        core.toggle_mod_in_playset(&ps_active.id, ModKind::Skin, &skin1_id, false),
+        Err(CoreError::Mods(ModsError::GameRunning { .. }))
+    ));
+    assert!(matches!(
+        core.move_sound_priority_in_playset(&ps_active.id, &snd2_id, -1),
+        Err(CoreError::Mods(ModsError::GameRunning { .. }))
+    ));
+    assert!(matches!(
+        core.set_sound_bank_disabled_in_playset(&ps_active.id, &snd2_id, "aircraft_gui.bank", true),
+        Err(CoreError::Mods(ModsError::GameRunning { .. }))
+    ));
+    assert!(matches!(
+        core.delete_playset(&ps_active.id),
+        Err(CoreError::Mods(ModsError::GameRunning { .. }))
+    ));
+    assert!(matches!(
+        core.remove_mod_from_library(ModKind::Skin, &skin1_id),
+        Err(CoreError::Mods(ModsError::GameRunning { .. }))
+    ));
+
+    // 2. Creating a new playset, editing an INACTIVE playset (toggle, reorder, bank disable),
+    //    and deleting a non-active playset MUST all succeed cleanly without touching <WT_ROOT>!
+    let ps_temp = core.create_playset("临时方案").unwrap();
+    assert_eq!(
+        core.toggle_mod_in_playset(&ps_other.id, ModKind::Skin, &skin1_id, true)
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        core.toggle_mod_in_playset(&ps_other.id, ModKind::Sound, &snd1_id, true)
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        core.toggle_mod_in_playset(&ps_other.id, ModKind::Sound, &snd2_id, true)
+            .unwrap(),
+        None
+    );
+    // Reorder snd2 above snd1 in inactive ps_other
+    assert_eq!(
+        core.move_sound_priority_in_playset(&ps_other.id, &snd2_id, -1)
+            .unwrap(),
+        None
+    );
+    let other_snap = core.snapshot_for_playset(Some(&ps_other.id));
+    assert_eq!(
+        other_snap.overview.active_playset_id.as_deref(),
+        Some(ps_active.id.as_str()),
+        "overview must always reflect the real deployed active playset"
+    );
+    assert!(other_snap.overview.game_running);
+    assert_eq!(other_snap.skins.enabled_count, 1);
+    assert_eq!(other_snap.sounds.enabled_count, 2);
+    assert_eq!(other_snap.sounds.items[0].record.id, snd2_id);
+    assert_eq!(other_snap.sounds.items[0].priority_index, Some(0));
+    assert_eq!(other_snap.sounds.conflicts.len(), 1);
+
+    // Disable conflicting bank on snd2 inside inactive ps_other -> conflict resolves in ps_other
+    assert_eq!(
+        core.set_sound_bank_disabled_in_playset(&ps_other.id, &snd2_id, "aircraft_gui.bank", true)
+            .unwrap(),
+        None
+    );
+    assert!(
+        core.snapshot_for_playset(Some(&ps_other.id))
+            .sounds
+            .conflicts
+            .is_empty()
+    );
+    // Active playset's conflict graph is completely untouched!
+    assert_eq!(core.snapshot().sounds.conflicts.len(), 1);
+
+    // 3. Importing while running:
+    //    - Targeting inactive ps_other enables in ps_other with no <WT_ROOT> write
+    let p_skin2 = core.sniff_path(&skin2_zip).unwrap();
+    let imp_other = core
+        .commit_import(
+            &p_skin2,
+            vec![],
+            CommitImportOptions {
+                enable_in_active_playset: true,
+                target_playset_id: Some(ps_other.id.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let skin2_id = imp_other.import_report.imported[0].id().to_string();
+    assert_eq!(
+        imp_other.enabled_in_playset_id.as_deref(),
+        Some(ps_other.id.as_str())
+    );
+    assert!(imp_other.reconcile_report.is_none());
+    assert!(!wt_root.join("UserSkins").join(&skin2_id).exists());
+    assert_eq!(
+        core.snapshot_for_playset(Some(&ps_other.id))
+            .skins
+            .enabled_count,
+        2
+    );
+
+    //    - Targeting active ps_active while running still imports to library without enabling or
+    //      deploying!
+    let p_skin3 = core.sniff_path(&skin3_zip).unwrap();
+    let imp_active = core
+        .commit_import(
+            &p_skin3,
+            vec![],
+            CommitImportOptions {
+                enable_in_active_playset: true,
+                target_playset_id: None,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let skin3_id = imp_active.import_report.imported[0].id().to_string();
+    assert_eq!(imp_active.enabled_in_playset_id, None);
+    assert!(imp_active.reconcile_report.is_none());
+    assert!(!wt_root.join("UserSkins").join(&skin3_id).exists());
+    assert_eq!(core.snapshot().skins.enabled_count, 1);
+
+    // 4. Removing a mod NOT enabled in the active playset succeeds cleanly while running!
+    assert_eq!(
+        core.remove_mod_from_library(ModKind::Skin, &skin2_id)
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        core.snapshot_for_playset(Some(&ps_other.id))
+            .skins
+            .enabled_count,
+        1
+    );
+
+    // 5. Deleting a non-active playset succeeds cleanly while running!
+    assert_eq!(core.delete_playset(&ps_temp.id).unwrap(), None);
+    assert_eq!(core.snapshot().overview.playsets.len(), 2);
+
+    // 6. Verify <WT_ROOT> remained 100% untouched throughout all inactive playset operations!
+    assert!(wt_root.join("UserSkins").join(&skin1_id).is_dir());
+    assert_eq!(
+        fs::read(wt_root.join("sound/mod/aircraft_gui.bank")).unwrap(),
+        b"SOUND1_GUI_DATA"
+    );
+}

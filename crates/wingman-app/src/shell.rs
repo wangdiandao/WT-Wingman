@@ -140,7 +140,7 @@ impl AppShell {
         };
 
         let weak_shell = cx.entity().downgrade();
-        let playset_actions = PlaysetMenuActions {
+        let home_playset_actions = PlaysetMenuActions {
             on_select: {
                 let weak = weak_shell.clone();
                 Rc::new(move |id, window, cx| {
@@ -166,10 +166,22 @@ impl AppShell {
                 })
             },
         };
+        let manage_playset_actions = PlaysetMenuActions {
+            on_select: {
+                let weak = weak_shell.clone();
+                Rc::new(move |id, window, cx| {
+                    let _ = weak.update(cx, |shell, cx| {
+                        shell.select_manage_playset(id, window, cx);
+                    });
+                })
+            },
+            on_create: Rc::clone(&home_playset_actions.on_create),
+            on_delete: Rc::clone(&home_playset_actions.on_delete),
+        };
 
         let home = cx.new({
             let store = store.clone();
-            let ps_actions = playset_actions.clone();
+            let ps_actions = home_playset_actions;
             let weak_manage = weak_shell.clone();
             let weak_settings = weak_shell.clone();
             let weak_detect = weak_shell.clone();
@@ -260,7 +272,7 @@ impl AppShell {
 
         let manage = cx.new({
             let store = store.clone();
-            let ps_actions = playset_actions;
+            let ps_actions = manage_playset_actions;
             move |_| ManageView::new(store, ManageCategory::Skins, ps_actions, manage_callbacks)
         });
 
@@ -377,11 +389,11 @@ impl AppShell {
         let refreshed_snapshot = cx
             .background_executor()
             .spawn(async move {
-                let running_now = wingman_sys::is_war_thunder_running();
+                let mut guard = core.lock().expect("WingmanCore mutex poisoned");
+                let running_now = guard.is_war_thunder_running();
                 if running_now == prev_running {
                     return None;
                 }
-                let mut guard = core.lock().expect("WingmanCore mutex poisoned");
                 Some(guard.refresh_environment())
             })
             .await;
@@ -462,12 +474,18 @@ impl AppShell {
             return false;
         }
 
+        let game_running = self.store.read(cx).snapshot().overview.game_running;
         match self.store.update(cx, |s, cx| s.create_playset(trimmed, cx)) {
             Ok(created) => {
                 self.create_playset_error = None;
                 let msg = rust_i18n::t!("playset.created_toast", name = created.name).into_owned();
                 self.show_toast(msg, window, cx);
-                if self.create_playset_activate {
+                if game_running {
+                    // While War Thunder is running, never attempt to deploy; switch Manage's
+                    // editing view straight to the new playset so the user can edit it right away.
+                    self.store
+                        .update(cx, |s, cx| s.set_manage_playset_id(Some(created.id), cx));
+                } else if self.create_playset_activate {
                     self.switch_playset(Some(created.id), window, cx);
                 }
                 true
@@ -521,6 +539,23 @@ impl AppShell {
             });
         })
         .detach();
+    }
+
+    fn select_manage_playset(
+        &mut self,
+        playset_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let game_running = self.store.read(cx).snapshot().overview.game_running;
+        if game_running {
+            // While War Thunder is running, selecting a playset in Manage switches only the
+            // editing view without touching the running game or deploying anything.
+            self.store
+                .update(cx, |s, cx| s.set_manage_playset_id(playset_id, cx));
+        } else {
+            self.switch_playset(playset_id, window, cx);
+        }
     }
 
     fn switch_playset(
@@ -583,7 +618,14 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let core = self.store.read(cx).core_handle();
+        let (core, target_playset_id) = {
+            let s = self.store.read(cx);
+            (s.core_handle(), s.manage_playset_id().map(str::to_owned))
+        };
+        let Some(playset_id) = target_playset_id else {
+            self.show_vanilla_guard(window, cx);
+            return;
+        };
         let store = self.store.clone();
         let snackbar = self.snackbar.clone();
 
@@ -592,7 +634,7 @@ impl AppShell {
                 .background_executor()
                 .spawn(async move {
                     lock_and_run(&core, |c| {
-                        c.toggle_mod_in_active_playset(kind, &mod_id, enabled)
+                        c.toggle_mod_in_playset(&playset_id, kind, &mod_id, enabled)
                             .map_err(Box::new)
                     })
                 })
@@ -626,7 +668,13 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let core = self.store.read(cx).core_handle();
+        let (core, target_playset_id) = {
+            let s = self.store.read(cx);
+            (s.core_handle(), s.manage_playset_id().map(str::to_owned))
+        };
+        let Some(playset_id) = target_playset_id else {
+            return;
+        };
         let store = self.store.clone();
         let snackbar = self.snackbar.clone();
 
@@ -635,7 +683,8 @@ impl AppShell {
                 .background_executor()
                 .spawn(async move {
                     lock_and_run(&core, |c| {
-                        c.move_sound_priority(&mod_id, delta).map_err(Box::new)
+                        c.move_sound_priority_in_playset(&playset_id, &mod_id, delta)
+                            .map_err(Box::new)
                     })
                 })
                 .await;
@@ -938,16 +987,19 @@ impl AppShell {
         match &plan.outcome {
             SniffOutcome::Ready { kind, variants, .. } => {
                 let kind = *kind;
-                let has_active_playset = self
-                    .store
-                    .read(cx)
-                    .snapshot()
-                    .overview
-                    .active_playset_id
-                    .is_some();
+                let (target_playset_id, can_enable_target) = {
+                    let s = self.store.read(cx);
+                    if s.is_manage_playset_locked() {
+                        (None, false)
+                    } else {
+                        let id = s.manage_playset_id().map(str::to_owned);
+                        let has = id.is_some();
+                        (id, has)
+                    }
+                };
 
                 if needs_confirmation_sheet(&plan) {
-                    if let Some(session) = ImportSession::from_ready(plan, has_active_playset) {
+                    if let Some(session) = ImportSession::from_ready(plan, can_enable_target) {
                         let init_vehicles = session.initial_sight_vehicles.clone();
                         self.sight_scope_input.update(cx, |input, cx| {
                             input.set_value(init_vehicles, window, cx);
@@ -964,7 +1016,8 @@ impl AppShell {
                         .map(|v| v.id.clone())
                         .collect();
                     let options = CommitImportOptions {
-                        enable_in_active_playset: has_active_playset,
+                        enable_in_active_playset: can_enable_target,
+                        target_playset_id,
                         ..CommitImportOptions::default()
                     };
                     self.commit_import_async(plan, selected, options, kind, window, cx);
@@ -1026,13 +1079,24 @@ impl AppShell {
         if selected.is_empty() {
             return;
         }
+        let (target_playset_id, allow_enable) = {
+            let s = self.store.read(cx);
+            if s.is_manage_playset_locked() {
+                (None, false)
+            } else {
+                let id = s.manage_playset_id().map(str::to_owned);
+                let has = id.is_some();
+                (id, has)
+            }
+        };
         let custom_vehicles = self.sight_scope_input.read(cx).value().to_string();
         let options = CommitImportOptions {
             display_name_override: None,
             sight_scope_override: session.resolve_sight_scope_override(&custom_vehicles),
             loc_languages: None,
             include_unreferenced_loc_csvs: session.include_unreferenced_csvs,
-            enable_in_active_playset: session.enable_in_playset,
+            enable_in_active_playset: allow_enable && session.enable_in_playset,
+            target_playset_id,
         };
         let plan = session.plan.clone();
         let kind = session.kind;
@@ -1327,6 +1391,7 @@ impl AppShell {
         let weak_submit = cx.entity().downgrade();
         let weak_toggle = cx.entity().downgrade();
         let activate = self.create_playset_activate;
+        let game_running = self.store.read(cx).snapshot().overview.game_running;
 
         let mut field = TextField::outlined(
             "create-playset-name-field",
@@ -1346,19 +1411,21 @@ impl AppShell {
             .gap(px(14.))
             .pt(px(4.))
             .child(field)
-            .child(
-                Checkbox::new(
-                    "create-playset-activate",
-                    rust_i18n::t!("playset.activate_after_create").into_owned(),
-                    CheckboxState::from(activate),
+            .when(!game_running, |col| {
+                col.child(
+                    Checkbox::new(
+                        "create-playset-activate",
+                        rust_i18n::t!("playset.activate_after_create").into_owned(),
+                        CheckboxState::from(activate),
+                    )
+                    .on_change(move |state, _, cx| {
+                        let _ = weak_toggle.update(cx, |shell, cx| {
+                            shell.create_playset_activate = state.is_checked();
+                            cx.notify();
+                        });
+                    }),
                 )
-                .on_change(move |state, _, cx| {
-                    let _ = weak_toggle.update(cx, |shell, cx| {
-                        shell.create_playset_activate = state.is_checked();
-                        cx.notify();
-                    });
-                }),
-            );
+            });
 
         Dialog::new(
             "create-playset-dialog",
@@ -1489,12 +1556,14 @@ impl Render for AppShell {
             SidebarRoute::Settings => self.settings.clone().into_any_element(),
         };
 
-        let (busy_msg, active_playset_name) = {
+        let (busy_msg, import_target_playset_name) = {
             let store = self.store.read(cx);
-            (
-                store.busy_message().map(str::to_owned),
-                store.snapshot().overview.active_playset_name.clone(),
-            )
+            let target_name = if store.is_manage_playset_locked() {
+                None
+            } else {
+                store.manage_playset_name().map(str::to_owned)
+            };
+            (store.busy_message().map(str::to_owned), target_name)
         };
 
         let weak_drop = cx.entity().downgrade();
@@ -1592,7 +1661,7 @@ impl Render for AppShell {
         let import_sheet = render_import_sheet(
             &self.import_sheet_state,
             self.import_session.as_ref(),
-            active_playset_name.as_deref(),
+            import_target_playset_name.as_deref(),
             &self.sight_scope_input,
             &self.import_sheet_scroll,
             sheet_callbacks,
