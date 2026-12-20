@@ -5,8 +5,8 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use wingman_blk::ConfigSwitches;
 use wingman_config::{
-    DeployMethod, DeployStrategy, DeployedEntry, DeploymentLedger, ManagedSurface, ModLibrary,
-    Playset, SightRecord, SightScope,
+    DeployMethod, DeployStrategy, DeployedEntry, DeploymentLedger, HangarRecord, ManagedSurface,
+    MissionRecord, ModLibrary, Playset, SightRecord, SightScope,
 };
 use wingman_game::{ConfigBlkManager, ConfigPatchRequest, GamePaths};
 use wingman_loc::{LocOverlay, deploy_modular_overlays, undeploy_modular_overlays};
@@ -117,6 +117,7 @@ pub fn reconcile_playset<P: ProcessChecker>(
     // 4. Compute & deploy desired state for the target playset (or zero mods for Vanilla).
     let mut sound_conflicts = SoundConflictGraph::default();
     let mut enabled_overlays: Vec<LocOverlay> = Vec::new();
+    let mut desired_hangar_blk: Option<String> = None;
 
     if let Some(ps) = playset {
         // 4a. Skins -> `<WT_ROOT>/UserSkins/<skin.id>`
@@ -256,6 +257,46 @@ pub fn reconcile_playset<P: ProcessChecker>(
                 );
             }
         }
+
+        // 4e. Custom Hangar (single-active) -> `<WT_ROOT>/<entry_blk>`, optional `<mission_blk>`,
+        //     and optional `content/...` assets + `config.blk` `hangarBlk:t="<entry_blk>"`.
+        if let Some(hangar_id) = &ps.enabled_hangar {
+            if let Some(hangar) = library.get_hangar(hangar_id) {
+                desired_hangar_blk = deploy_hangar_record(
+                    hangar,
+                    game_paths,
+                    link_strategy,
+                    now,
+                    ledger,
+                    &mut deployed_paths,
+                    &mut warnings,
+                )?;
+            } else {
+                warnings.push(format!(
+                    "Skipped missing hangar mod in library: {hangar_id}"
+                ));
+            }
+        }
+
+        // 4f. Custom Missions / Test Drives (multi-select) -> `<WT_ROOT>/UserMissions/<mission.id>/...`
+        //     (+ optional `<WT_ROOT>/content/...` assets).
+        for mission_id in &ps.enabled_missions {
+            if let Some(mission) = library.get_mission(mission_id) {
+                deploy_mission_record(
+                    mission,
+                    game_paths,
+                    link_strategy,
+                    now,
+                    ledger,
+                    &mut deployed_paths,
+                    &mut warnings,
+                )?;
+            } else {
+                warnings.push(format!(
+                    "Skipped missing mission mod in library: {mission_id}"
+                ));
+            }
+        }
     }
 
     // 5. Synchronize `config.blk` flags safely (with backup & read-only guard).
@@ -270,6 +311,7 @@ pub fn reconcile_playset<P: ProcessChecker>(
         let outcome = mgr.apply_patch(&ConfigPatchRequest {
             enable_sound_mod: Some(!sound_conflicts.effective_banks.is_empty()),
             test_localization: Some(!enabled_overlays.is_empty()),
+            hangar_blk: Some(desired_hangar_blk),
         })?;
         config_blk_updated = outcome.changed;
         config_switches = Some(outcome.switches);
@@ -407,6 +449,155 @@ fn collect_blk_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(),
     Ok(())
 }
 
+fn collect_all_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), ModsError> {
+    let mut entries: Vec<PathBuf> = fs::read_dir(dir)
+        .map_err(|e| ModsError::io(dir, e))?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .collect();
+    entries.sort();
+
+    for path in entries {
+        if path.is_dir() {
+            collect_all_files_recursive(&path, out)?;
+        } else if path.is_file() {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn deploy_hangar_record(
+    hangar: &HangarRecord,
+    game_paths: &GamePaths,
+    link_strategy: LinkStrategy,
+    now: u64,
+    ledger: &mut DeploymentLedger,
+    deployed_paths: &mut Vec<PathBuf>,
+    warnings: &mut Vec<String>,
+) -> Result<Option<String>, ModsError> {
+    if !hangar.stored_path.is_dir() {
+        warnings.push(format!(
+            "Hangar library directory missing on disk: {}",
+            hangar.stored_path.display()
+        ));
+        return Ok(None);
+    }
+    if !hangar.stored_path.join(&hangar.entry_blk).is_file() {
+        warnings.push(format!(
+            "Hangar entry BLK missing in library: {}",
+            hangar.stored_path.join(&hangar.entry_blk).display()
+        ));
+        return Ok(None);
+    }
+
+    let mut files = Vec::new();
+    collect_all_files_recursive(&hangar.stored_path, &mut files)?;
+
+    // Validate all target paths & refuse to clobber any pre-existing untracked files cleanly.
+    let mut planned: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::with_capacity(files.len());
+    for src in files {
+        let Ok(rel) = src.strip_prefix(&hangar.stored_path) else {
+            continue;
+        };
+        let rel_buf = rel.to_path_buf();
+        let dst = game_paths.root().join(&rel_buf);
+        ensure_allowed_game_path(game_paths, &dst)?;
+        if dst.exists() {
+            warnings.push(format!(
+                "Skipped hangar {} because an unmanaged file already exists at {}",
+                hangar.display_name,
+                dst.display()
+            ));
+            return Ok(None);
+        }
+        planned.push((src, rel_buf, dst));
+    }
+
+    for (src, rel, dst) in planned {
+        let method = deploy_file(&src, &dst, link_strategy)?;
+        let byte_size = fs::metadata(&src).map(|m| m.len()).unwrap_or(0);
+        ledger.record_entry(DeployedEntry {
+            relative_path: rel.clone(),
+            surface: ManagedSurface::Hangar,
+            mod_id: hangar.id.clone(),
+            method: map_deploy_method(method),
+            byte_size,
+            deployed_at: now,
+            is_dir: false,
+        })?;
+        deployed_paths.push(rel);
+    }
+
+    Ok(Some(hangar.entry_blk.clone()))
+}
+
+fn deploy_mission_record(
+    mission: &MissionRecord,
+    game_paths: &GamePaths,
+    link_strategy: LinkStrategy,
+    now: u64,
+    ledger: &mut DeploymentLedger,
+    deployed_paths: &mut Vec<PathBuf>,
+    warnings: &mut Vec<String>,
+) -> Result<(), ModsError> {
+    if !mission.stored_path.is_dir() {
+        warnings.push(format!(
+            "Mission library directory missing on disk: {}",
+            mission.stored_path.display()
+        ));
+        return Ok(());
+    }
+
+    let mut files = Vec::new();
+    collect_all_files_recursive(&mission.stored_path, &mut files)?;
+
+    for src in files {
+        let Ok(sub_rel) = src.strip_prefix(&mission.stored_path) else {
+            continue;
+        };
+        let is_content_asset = sub_rel.components().next().is_some_and(|c| {
+            c.as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case("content")
+        });
+
+        let wt_rel = if is_content_asset {
+            sub_rel.to_path_buf()
+        } else {
+            PathBuf::from("UserMissions")
+                .join(&mission.id)
+                .join(sub_rel)
+        };
+        let dst = game_paths.root().join(&wt_rel);
+        ensure_allowed_game_path(game_paths, &dst)?;
+
+        if dst.exists() {
+            warnings.push(format!(
+                "Skipped mission file {} because an unmanaged file already exists at {}",
+                wt_rel.display(),
+                dst.display()
+            ));
+            continue;
+        }
+
+        let method = deploy_file(&src, &dst, link_strategy)?;
+        let byte_size = fs::metadata(&src).map(|m| m.len()).unwrap_or(0);
+        ledger.record_entry(DeployedEntry {
+            relative_path: wt_rel.clone(),
+            surface: ManagedSurface::UserMissions,
+            mod_id: mission.id.clone(),
+            method: map_deploy_method(method),
+            byte_size,
+            deployed_at: now,
+            is_dir: false,
+        })?;
+        deployed_paths.push(wt_rel);
+    }
+
+    Ok(())
+}
+
 fn resolve_ledger_entry_path(
     entry: &DeployedEntry,
     game_paths: &GamePaths,
@@ -469,6 +660,22 @@ fn prune_empty_parents(
         ManagedSurface::SoundMod => game_paths.sound_mod_dir(),
         ManagedSurface::UserSights => effective_sights_dir.to_path_buf(),
         ManagedSurface::Lang => game_paths.lang_dir(),
+        ManagedSurface::Hangar => {
+            let content_dir = game_paths.content_dir();
+            if removed_file.starts_with(&content_dir) {
+                content_dir
+            } else {
+                game_paths.root().to_path_buf()
+            }
+        }
+        ManagedSurface::UserMissions => {
+            let content_dir = game_paths.content_dir();
+            if removed_file.starts_with(&content_dir) {
+                content_dir
+            } else {
+                game_paths.user_missions_dir()
+            }
+        }
     };
 
     let mut cur = removed_file.parent();

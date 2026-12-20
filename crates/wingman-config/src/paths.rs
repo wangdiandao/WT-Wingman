@@ -134,6 +134,16 @@ impl DataPaths {
         self.library_dir().join("loc_base")
     }
 
+    /// Managed custom hangars storage directory (`<root>/library/hangars`).
+    pub fn hangars_dir(&self) -> PathBuf {
+        self.library_dir().join("hangars")
+    }
+
+    /// Managed custom user missions / test drives storage directory (`<root>/library/missions`).
+    pub fn missions_dir(&self) -> PathBuf {
+        self.library_dir().join("missions")
+    }
+
     /// Backups directory (`<root>/backups`).
     pub fn backups_dir(&self) -> PathBuf {
         self.root.join("backups")
@@ -149,6 +159,8 @@ impl DataPaths {
             self.sights_dir(),
             self.loc_overlays_dir(),
             self.loc_base_dir(),
+            self.hangars_dir(),
+            self.missions_dir(),
             self.backups_dir(),
         ] {
             std::fs::create_dir_all(&dir).map_err(|e| crate::ConfigError::io(&dir, e))?;

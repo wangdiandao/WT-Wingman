@@ -2,7 +2,8 @@
 //! management.
 //!
 //! Strictly operates on War Thunder's official user-customizable surface (`config.blk`,
-//! `UserSkins/`, `sound/mod/`, `UserSights/`, `lang/`) with zero UI dependencies.
+//! root hangar `.blk`, `content/pkg_local/`, `UserSkins/`, `sound/mod/`, `UserSights/`,
+//! `UserMissions/`, `lang/`) with zero UI dependencies.
 
 pub mod config_blk;
 pub mod discovery;

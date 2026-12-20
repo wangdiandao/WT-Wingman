@@ -32,8 +32,9 @@ pub fn read_config_switches(source: &str) -> Result<ConfigSwitches, BlkError> {
         .next_back();
 
     let hangar_blk = doc
-        .get_property_ci("hangarBlk")
-        .and_then(|prop| prop.value.as_str())
+        .all_properties_ci("hangarBlk")
+        .filter_map(|prop| prop.value.as_str())
+        .next_back()
         .map(str::to_owned);
 
     Ok(ConfigSwitches {
@@ -166,6 +167,53 @@ pub fn patch_root_string(source: &str, key: &str, value: &str) -> Result<String,
     out.push_str(&literal);
     out.push_str(eol);
     Ok(out)
+}
+
+/// Reads a top-level string property (for example `hangarBlk:t="..."`) from `.blk` source text.
+pub fn read_root_string(source: &str, key: &str) -> Result<Option<String>, BlkError> {
+    if key.trim().is_empty() {
+        return Err(BlkError::InvalidPatchTarget(
+            "key must be non-empty".to_owned(),
+        ));
+    }
+
+    let doc = parse_blk(source)?;
+    Ok(doc
+        .all_properties_ci(key)
+        .filter_map(|prop| prop.value.as_str())
+        .next_back()
+        .map(str::to_owned))
+}
+
+/// Losslessly removes all occurrences of a top-level property key (case-insensitive) while
+/// preserving all comments, formatting, line endings, and unrelated blocks.
+pub fn remove_root_key(source: &str, key: &str) -> Result<String, BlkError> {
+    if key.trim().is_empty() {
+        return Err(BlkError::InvalidPatchTarget(
+            "key must be non-empty".to_owned(),
+        ));
+    }
+
+    let doc = parse_blk(source)?;
+    let edits: Vec<(Span, String)> = doc
+        .all_properties_ci(key)
+        .map(|prop| (expand_full_line_span(source, prop.span), String::new()))
+        .collect();
+    if edits.is_empty() {
+        return Ok(source.to_owned());
+    }
+    Ok(apply_span_replacements(source, edits))
+}
+
+/// Losslessly sets, updates, or removes top-level `hangarBlk:t="..."` in `config.blk`.
+///
+/// - When `value` is `Some(val)` (and non-empty after trimming), sets/updates `hangarBlk:t="<val>"`.
+/// - When `value` is `None` (or empty), removes any existing root `hangarBlk` line(s) cleanly.
+pub fn patch_hangar_blk(source: &str, value: Option<&str>) -> Result<String, BlkError> {
+    match value.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(val) => patch_root_string(source, "hangarBlk", val),
+        None => remove_root_key(source, "hangarBlk"),
+    }
 }
 
 /// Losslessly adds or removes `file:t="%lang/..."` entries inside `locTable { ... }` of

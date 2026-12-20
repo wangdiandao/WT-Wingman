@@ -24,8 +24,9 @@ use wingman_sys::{ProcessChecker, SystemProcessChecker, open_path, reveal_in_fil
 
 use crate::error::CoreError;
 use crate::snapshot::{
-    AppSnapshot, LocSlice, LocViewItem, OverviewSlice, PlaysetSummary, SettingsSlice,
-    SightViewItem, SightsSlice, SkinViewItem, SkinsSlice, SoundViewItem, SoundsSlice,
+    AppSnapshot, HangarItem, HangarsSlice, LocSlice, LocViewItem, MissionItem, MissionsSlice,
+    OverviewSlice, PlaysetSummary, SettingsSlice, SightViewItem, SightsSlice, SkinViewItem,
+    SkinsSlice, SoundViewItem, SoundsSlice,
 };
 
 /// Options passed to [`WingmanCore::commit_import`].
@@ -354,12 +355,7 @@ impl<P: ProcessChecker> WingmanCore<P> {
         {
             if let Some(ps) = self.store.syncable.get_playset_mut(&active_id) {
                 for item in &import_report.imported {
-                    match item.kind() {
-                        ModKind::Skin => ps.set_skin_enabled(item.id(), true),
-                        ModKind::Sound => ps.set_sound_enabled(item.id(), true),
-                        ModKind::Sight => ps.set_sight_enabled(item.id(), true),
-                        ModKind::Localization => ps.set_loc_enabled(item.id(), true),
-                    }
+                    ps.toggle_mod(item.kind(), item.id(), true);
                 }
                 enabled_in_playset_id = Some(active_id);
             }
@@ -521,12 +517,7 @@ impl<P: ProcessChecker> WingmanCore<P> {
             .get_playset_mut(&active_id)
             .ok_or(CoreError::NoActivePlayset)?;
 
-        match kind {
-            ModKind::Skin => ps.set_skin_enabled(mod_id, enabled),
-            ModKind::Sound => ps.set_sound_enabled(mod_id, enabled),
-            ModKind::Sight => ps.set_sight_enabled(mod_id, enabled),
-            ModKind::Localization => ps.set_loc_enabled(mod_id, enabled),
-        }
+        ps.toggle_mod(kind, mod_id, enabled);
 
         self.store.save_settings()?;
         self.reconcile_if_game_configured()
@@ -655,6 +646,16 @@ impl<P: ProcessChecker> WingmanCore<P> {
                 .remove_sight(mod_id)
                 .map(|r| r.stored_path),
             ModKind::Localization => self.store.library.remove_loc(mod_id).map(|r| r.stored_path),
+            ModKind::Hangar => self
+                .store
+                .library
+                .remove_hangar(mod_id)
+                .map(|r| r.stored_path),
+            ModKind::Mission => self
+                .store
+                .library
+                .remove_mission(mod_id)
+                .map(|r| r.stored_path),
         }
         .ok_or_else(|| CoreError::ModNotFound(mod_id.to_string()))?;
 
@@ -736,6 +737,16 @@ impl<P: ProcessChecker> WingmanCore<P> {
             ModKind::Sound => self.store.library.get_sound(mod_id).map(|r| &r.stored_path),
             ModKind::Sight => self.store.library.get_sight(mod_id).map(|r| &r.stored_path),
             ModKind::Localization => self.store.library.get_loc(mod_id).map(|r| &r.stored_path),
+            ModKind::Hangar => self
+                .store
+                .library
+                .get_hangar(mod_id)
+                .map(|r| &r.stored_path),
+            ModKind::Mission => self
+                .store
+                .library
+                .get_mission(mod_id)
+                .map(|r| &r.stored_path),
         }
         .ok_or_else(|| CoreError::ModNotFound(mod_id.to_string()))?;
 
@@ -772,6 +783,8 @@ impl<P: ProcessChecker> WingmanCore<P> {
             ModKind::Sound => self.store.library.get_sound(mod_id).is_some(),
             ModKind::Sight => self.store.library.get_sight(mod_id).is_some(),
             ModKind::Localization => self.store.library.get_loc(mod_id).is_some(),
+            ModKind::Hangar => self.store.library.get_hangar(mod_id).is_some(),
+            ModKind::Mission => self.store.library.get_mission(mod_id).is_some(),
         };
         if exists {
             Ok(())
@@ -831,6 +844,10 @@ fn build_snapshot(
         .unwrap_or_default();
     let enabled_sights_set: BTreeSet<&str> = active_ps
         .map(|p| p.enabled_sights.iter().map(String::as_str).collect())
+        .unwrap_or_default();
+    let enabled_hangar_id: Option<&str> = active_ps.and_then(|p| p.enabled_hangar.as_deref());
+    let enabled_missions_set: BTreeSet<&str> = active_ps
+        .map(|p| p.enabled_missions.iter().map(String::as_str).collect())
         .unwrap_or_default();
 
     // Skins slice
@@ -935,6 +952,31 @@ fn build_snapshot(
         })
         .unwrap_or((false, false));
 
+    // Hangars slice (mutually exclusive — at most one enabled)
+    let hangar_items: Vec<HangarItem> = store
+        .library
+        .hangars
+        .iter()
+        .map(|rec| HangarItem {
+            enabled: enabled_hangar_id == Some(rec.id.as_str()),
+            record: rec.clone(),
+        })
+        .collect();
+    let enabled_hangars_count = hangar_items.iter().filter(|i| i.enabled).count();
+    let active_hangar_blk = config_blk.as_ref().and_then(|c| c.hangar_blk.clone());
+
+    // Missions slice (multi-select)
+    let mission_items: Vec<MissionItem> = store
+        .library
+        .missions
+        .iter()
+        .map(|rec| MissionItem {
+            enabled: enabled_missions_set.contains(rec.id.as_str()),
+            record: rec.clone(),
+        })
+        .collect();
+    let enabled_missions_count = mission_items.iter().filter(|i| i.enabled).count();
+
     // Playset summaries
     let playsets: Vec<PlaysetSummary> = store
         .syncable
@@ -949,6 +991,8 @@ fn build_snapshot(
             enabled_sounds_count: ps.enabled_sounds.len(),
             enabled_sights_count: ps.enabled_sights.len(),
             enabled_locs_count: ps.enabled_locs.len(),
+            enabled_hangars_count: usize::from(ps.enabled_hangar.is_some()),
+            enabled_missions_count: ps.enabled_missions.len(),
         })
         .collect();
 
@@ -958,6 +1002,7 @@ fn build_snapshot(
         game_running: !running_processes.is_empty(),
         running_processes: running_processes.to_vec(),
         config_blk,
+        hangar_blk: active_hangar_blk.clone(),
         active_playset_id: store.syncable.active_playset_id.clone(),
         active_playset_name: active_ps.map(|p| p.name.clone()),
         is_vanilla,
@@ -970,6 +1015,10 @@ fn build_snapshot(
         enabled_sights: enabled_sights_count,
         total_locs: loc_items.len(),
         enabled_locs: enabled_locs_count,
+        hangars_total: hangar_items.len(),
+        hangars_enabled: enabled_hangars_count,
+        missions_total: mission_items.len(),
+        missions_enabled: enabled_missions_count,
         sound_conflict_count: sound_graph.conflicts.len(),
         library_total_bytes: store.library.total_byte_size(),
         deployed_entry_count: store.ledger.entries.len(),
@@ -1006,6 +1055,20 @@ fn build_snapshot(
         mounted_blk_entries: store.ledger.managed_blk_entries.clone(),
     });
 
+    let hangars = Arc::new(HangarsSlice {
+        total_count: hangar_items.len(),
+        enabled_count: enabled_hangars_count,
+        active_hangar_id: enabled_hangar_id.map(str::to_owned),
+        active_hangar_blk,
+        items: hangar_items,
+    });
+
+    let missions = Arc::new(MissionsSlice {
+        total_count: mission_items.len(),
+        enabled_count: enabled_missions_count,
+        items: mission_items,
+    });
+
     let settings = Arc::new(SettingsSlice {
         settings: store.app_settings(),
         data_root: store.paths().root().to_path_buf(),
@@ -1022,6 +1085,8 @@ fn build_snapshot(
         sounds,
         sights,
         localization,
+        hangars,
+        missions,
         settings,
     }
 }
@@ -1081,6 +1146,12 @@ fn remap_library_paths(
     }
     for l in &mut library.locs {
         remap(&mut l.stored_path);
+    }
+    for h in &mut library.hangars {
+        remap(&mut h.stored_path);
+    }
+    for m in &mut library.missions {
+        remap(&mut m.stored_path);
     }
 }
 

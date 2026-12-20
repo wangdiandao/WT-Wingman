@@ -115,9 +115,29 @@ impl GamePaths {
         self.lang_dir().join("localization.blk")
     }
 
+    /// `<WT_ROOT>/UserMissions`.
+    #[must_use]
+    pub fn user_missions_dir(&self) -> PathBuf {
+        self.root.join("UserMissions")
+    }
+
+    /// `<WT_ROOT>/content`.
+    #[must_use]
+    pub fn content_dir(&self) -> PathBuf {
+        self.root.join("content")
+    }
+
+    /// `<WT_ROOT>/content/pkg_local`.
+    #[must_use]
+    pub fn content_pkg_local_dir(&self) -> PathBuf {
+        self.content_dir().join("pkg_local")
+    }
+
     /// Strict whitelist check: returns `true` only if `path` lies inside one of War Thunder's
-    /// official user-customization surfaces under `<WT_ROOT>` (`config.blk`,
-    /// `config.blk.wt-wingman.bak`, `UserSkins/`, `sound/mod/`, `UserSights/`, `lang/`).
+    /// official user-customization surfaces under `<WT_ROOT>`:
+    /// - `config.blk`, `config.blk.wt-wingman.bak`, or root custom hangar/mission `*.blk` files
+    /// - `UserSkins/`, `sound/mod/`, `UserSights/`, `UserMissions/`, `lang/`
+    /// - `content/pkg_local/` (and non-official custom `content/<pkg>/...` subdirectories)
     #[must_use]
     pub fn is_within_allowed_surface(&self, path: &Path) -> bool {
         let Ok(rel) = path.strip_prefix(&self.root) else {
@@ -138,13 +158,16 @@ impl GamePaths {
             return false;
         }
         let first_str = first.as_os_str().to_string_lossy();
-        if first_str.eq_ignore_ascii_case("config.blk")
+        let first_lower = first_str.to_ascii_lowercase();
+        if first_lower == "config.blk"
             || first_str.eq_ignore_ascii_case(crate::config_blk::CONFIG_BACKUP_FILENAME)
+            || (first_lower.ends_with(".blk") && first_lower != ".blk")
         {
             return comps.next().is_none();
         }
         if first_str.eq_ignore_ascii_case("UserSkins")
             || first_str.eq_ignore_ascii_case("UserSights")
+            || first_str.eq_ignore_ascii_case("UserMissions")
             || first_str.eq_ignore_ascii_case("lang")
         {
             return true;
@@ -156,6 +179,20 @@ impl GamePaths {
                 .as_os_str()
                 .to_string_lossy()
                 .eq_ignore_ascii_case("mod");
+        }
+        if first_str.eq_ignore_ascii_case("content")
+            && let Some(second) = comps.next()
+        {
+            let second_lower = second.as_os_str().to_string_lossy().to_ascii_lowercase();
+            // Always allow `content/pkg_local/...` (official local custom content package).
+            if second_lower == "pkg_local" {
+                return true;
+            }
+            // For other `content/<pkg>/...` custom packages, require a nested path (blocking
+            // top-level `content/*.ver` files) and reject official War Thunder content packages.
+            if comps.next().is_some() && !is_official_content_package(&second_lower) {
+                return true;
+            }
         }
         false
     }
@@ -231,6 +268,32 @@ fn has_aces_binary(root: &Path) -> bool {
     ]
     .iter()
     .any(|rel| root.join(rel).exists())
+}
+
+fn is_official_content_package(second_lower: &str) -> bool {
+    second_lower.starts_with("pkg_main")
+        || second_lower.starts_with("pkg_hq")
+        || second_lower.starts_with("pkg_uhq")
+        || second_lower.starts_with("pkg_ships")
+        || second_lower.starts_with("pkg_china")
+        || second_lower.starts_with("pkg_dev")
+        || second_lower.starts_with("pkg_cockpits")
+        || second_lower.starts_with("pkg_tanks")
+        || second_lower.starts_with("uhq_")
+        || matches!(
+            second_lower,
+            "base"
+                | "hq_tex"
+                | "common"
+                | "manmade_common"
+                | "nature_common"
+                | "anim_common"
+                | "hc_pacific"
+                | "e_ww2_common"
+                | "aircraft"
+                | "tanks"
+                | "ships"
+        )
 }
 
 /// Discovers War Thunder installations across all supported sources on this machine:

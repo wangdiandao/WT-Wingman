@@ -3,7 +3,8 @@
 //! deployment.
 //!
 //! Zero UI / GPUI dependencies. All filesystem operations strictly respect War Thunder's official
-//! user-customization surfaces (`UserSkins/`, `sound/mod/`, `UserSights/`, `lang/`, `config.blk`).
+//! user-customization surfaces (`UserSkins/`, `sound/mod/`, `UserSights/`, `UserMissions/`,
+//! `lang/`, root hangar `.blk`, `content/pkg_local/`, `config.blk`).
 
 pub mod archive;
 pub mod deployer;

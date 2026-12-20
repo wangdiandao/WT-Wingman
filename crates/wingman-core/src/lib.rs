@@ -10,16 +10,17 @@ pub mod snapshot;
 pub use coordinator::{CommitImportOptions, CommitImportReport, WingmanCore};
 pub use error::CoreError;
 pub use snapshot::{
-    AppSnapshot, LocSlice, LocViewItem, OverviewSlice, PlaysetSummary, SettingsSlice,
-    SightViewItem, SightsSlice, SkinViewItem, SkinsSlice, SoundViewItem, SoundsSlice,
+    AppSnapshot, HangarItem, HangarViewItem, HangarsSlice, LocSlice, LocViewItem, MissionItem,
+    MissionViewItem, MissionsSlice, OverviewSlice, PlaysetSummary, SettingsSlice, SightViewItem,
+    SightsSlice, SkinViewItem, SkinsSlice, SoundViewItem, SoundsSlice,
 };
 
 // Re-export key domain types so UI layers only need to depend on `wingman-core`.
 pub use wingman_blk::ConfigSwitches;
 pub use wingman_config::{
-    AppSettings, DataPaths, DeployStrategy, Language, LocModRecord, LocParadigm, Playset,
-    SightRecord, SightScope, SkinRecord, SoundDomainTag, SoundModRecord, StoreNotice, UiDensity,
-    VANILLA_DISPLAY_NAME_EN, VANILLA_DISPLAY_NAME_ZH, WindowGeometry,
+    AppSettings, DataPaths, DeployStrategy, HangarRecord, Language, LocModRecord, LocParadigm,
+    MissionRecord, Playset, SightRecord, SightScope, SkinRecord, SoundDomainTag, SoundModRecord,
+    StoreNotice, UiDensity, VANILLA_DISPLAY_NAME_EN, VANILLA_DISPLAY_NAME_ZH, WindowGeometry,
 };
 pub use wingman_game::{ConfigBlkStatus, DetectedInstallation, UserSightsLocation};
 pub use wingman_mods::{

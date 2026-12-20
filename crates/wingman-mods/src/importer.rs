@@ -5,8 +5,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use wingman_config::{
-    DataPaths, DeploymentLedger, LocModRecord, LocParadigm, ModLibrary, SightRecord, SightScope,
-    SkinRecord, SoundModRecord,
+    DataPaths, DeploymentLedger, HangarRecord, LocModRecord, LocParadigm, MissionRecord,
+    ModLibrary, SightRecord, SightScope, SkinRecord, SoundModRecord,
 };
 use wingman_game::GamePaths;
 use wingman_loc::{
@@ -17,7 +17,8 @@ use wingman_loc::{
 use crate::archive::{ExtractBudget, ExtractedSource, extract_source};
 use crate::error::ModsError;
 use crate::sniff::{
-    ImportVariant, ModKind, SniffOutcome, SniffWarning, VariantMetadata, sniff_extracted,
+    ImportVariant, ModKind, SniffOutcome, SniffWarning, VariantMetadata,
+    collect_hangar_payload_files, collect_mission_payload_files, sniff_extracted,
 };
 
 /// Options controlling how a sniffed archive, directory, or file is imported into the managed
@@ -54,6 +55,8 @@ pub enum ImportedMod {
     Sound(SoundModRecord),
     Sight(SightRecord),
     Localization(LocModRecord),
+    Hangar(HangarRecord),
+    Mission(MissionRecord),
 }
 
 impl ImportedMod {
@@ -65,6 +68,8 @@ impl ImportedMod {
             Self::Sound(_) => ModKind::Sound,
             Self::Sight(_) => ModKind::Sight,
             Self::Localization(_) => ModKind::Localization,
+            Self::Hangar(_) => ModKind::Hangar,
+            Self::Mission(_) => ModKind::Mission,
         }
     }
 
@@ -76,6 +81,8 @@ impl ImportedMod {
             Self::Sound(r) => &r.id,
             Self::Sight(r) => &r.id,
             Self::Localization(r) => &r.id,
+            Self::Hangar(r) => &r.id,
+            Self::Mission(r) => &r.id,
         }
     }
 
@@ -87,6 +94,8 @@ impl ImportedMod {
             Self::Sound(r) => &r.display_name,
             Self::Sight(r) => &r.display_name,
             Self::Localization(r) => &r.display_name,
+            Self::Hangar(r) => &r.display_name,
+            Self::Mission(r) => &r.display_name,
         }
     }
 }
@@ -291,6 +300,62 @@ pub fn import_from_path_with_budget(
                 let rec = overlay.to_mod_record(dest_dir, byte_size, imported_at);
                 library.upsert_loc(rec.clone());
                 ImportedMod::Localization(rec)
+            }
+            VariantMetadata::Hangar {
+                entry_blk,
+                mission_blk,
+                has_custom_content,
+                file_count,
+            } => {
+                let id =
+                    generate_unique_mod_id("hangar", &display_name, existing_hangar_ids(library));
+                let dest_dir = data_paths.hangars_dir().join(&id);
+                let hangar_root = path_to_forward(&variant.relative_root);
+                let payload = collect_hangar_payload_files(
+                    &extracted.files,
+                    &hangar_root,
+                    entry_blk,
+                    mission_blk.as_deref(),
+                );
+                let byte_size = copy_mapped_payload(&payload, &dest_dir)?;
+                let rec = HangarRecord {
+                    id,
+                    display_name,
+                    stored_path: dest_dir,
+                    byte_size,
+                    imported_at,
+                    entry_blk: entry_blk.clone(),
+                    mission_blk: mission_blk.clone(),
+                    has_custom_content: *has_custom_content,
+                    file_count: *file_count,
+                };
+                library.upsert_hangar(rec.clone());
+                ImportedMod::Hangar(rec)
+            }
+            VariantMetadata::Mission {
+                mission_blks,
+                has_loc_csv,
+                has_custom_content,
+                file_count,
+            } => {
+                let id =
+                    generate_unique_mod_id("mission", &display_name, existing_mission_ids(library));
+                let dest_dir = data_paths.missions_dir().join(&id);
+                let (_, payload) = collect_mission_payload_files(&extracted.files);
+                let byte_size = copy_mapped_payload(&payload, &dest_dir)?;
+                let rec = MissionRecord {
+                    id,
+                    display_name,
+                    stored_path: dest_dir,
+                    byte_size,
+                    imported_at,
+                    mission_blks: mission_blks.clone(),
+                    has_loc_csv: *has_loc_csv,
+                    has_custom_content: *has_custom_content,
+                    file_count: *file_count,
+                };
+                library.upsert_mission(rec.clone());
+                ImportedMod::Mission(rec)
             }
         };
 
@@ -589,6 +654,26 @@ fn copy_sight_variant(
     Ok(total_bytes)
 }
 
+fn copy_mapped_payload(
+    payload: &[(&crate::archive::ExtractedFile, String)],
+    dest_dir: &Path,
+) -> Result<u64, ModsError> {
+    fs::create_dir_all(dest_dir).map_err(|e| ModsError::io(dest_dir, e))?;
+    let mut total_bytes = 0u64;
+
+    for (src_file, mapped_rel) in payload {
+        let target = dest_dir.join(mapped_rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).map_err(|e| ModsError::io(parent, e))?;
+        }
+        let copied =
+            fs::copy(&src_file.disk_path, &target).map_err(|e| ModsError::io(&target, e))?;
+        total_bytes = total_bytes.saturating_add(copied);
+    }
+
+    Ok(total_bytes)
+}
+
 fn existing_skin_ids(lib: &ModLibrary) -> BTreeSet<String> {
     lib.skins.iter().map(|r| r.id.clone()).collect()
 }
@@ -603,6 +688,14 @@ fn existing_sight_ids(lib: &ModLibrary) -> BTreeSet<String> {
 
 fn existing_loc_ids(lib: &ModLibrary) -> BTreeSet<String> {
     lib.locs.iter().map(|r| r.id.clone()).collect()
+}
+
+fn existing_hangar_ids(lib: &ModLibrary) -> BTreeSet<String> {
+    lib.hangars.iter().map(|r| r.id.clone()).collect()
+}
+
+fn existing_mission_ids(lib: &ModLibrary) -> BTreeSet<String> {
+    lib.missions.iter().map(|r| r.id.clone()).collect()
 }
 
 fn generate_unique_mod_id(prefix: &str, name: &str, existing: BTreeSet<String>) -> String {

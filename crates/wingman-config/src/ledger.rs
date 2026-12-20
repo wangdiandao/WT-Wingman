@@ -16,6 +16,8 @@ pub enum ManagedSurface {
     SoundMod,
     UserSights,
     Lang,
+    Hangar,
+    UserMissions,
 }
 
 impl ManagedSurface {
@@ -26,6 +28,8 @@ impl ManagedSurface {
             Self::SoundMod => "sound/mod",
             Self::UserSights => "UserSights",
             Self::Lang => "lang",
+            Self::Hangar => "",
+            Self::UserMissions => "UserMissions",
         }
     }
 }

@@ -20,8 +20,8 @@ pub use ledger::{
     validate_relative_path,
 };
 pub use library::{
-    LIBRARY_SCHEMA_VERSION, LocModRecord, LocParadigm, ModLibrary, SightRecord, SightScope,
-    SkinRecord, SoundDomainTag, SoundModRecord,
+    HangarRecord, LIBRARY_SCHEMA_VERSION, LocModRecord, LocParadigm, MissionRecord, ModKind,
+    ModLibrary, SightRecord, SightScope, SkinRecord, SoundDomainTag, SoundModRecord,
 };
 pub use paths::{
     DATA_DIR_ENV, DEBUG_DATA_DIR_NAME, DEFAULT_DATA_DIR_NAME, DataPaths, backups_dir_for,
@@ -223,9 +223,9 @@ impl ConfigStore {
 
     /// Prunes stale mod IDs across all playsets based on the current [`ModLibrary`].
     pub fn prune_playsets_against_library(&mut self) {
-        let (skins, sounds, sights, locs) = self.library.valid_id_sets();
+        let (skins, sounds, sights, locs, hangars, missions) = self.library.valid_id_sets();
         for ps in &mut self.syncable.playsets {
-            ps.prune_missing_mods(&skins, &sounds, &sights, &locs);
+            ps.prune_missing_mods(&skins, &sounds, &sights, &locs, &hangars, &missions);
         }
     }
 }
@@ -542,7 +542,7 @@ mod tests {
             .id
             .clone();
 
-        // Register all 4 mod types with only real extractable metadata
+        // Register all 6 mod types with only real extractable metadata
         store.library.upsert_skin(SkinRecord {
             id: "skin-1".into(),
             display_name: "安洁丽娜J35".into(),
@@ -584,22 +584,81 @@ mod tests {
             pack_json_name: None,
             pack_json_kind: None,
         });
-        assert_eq!(store.library.total_byte_size(), 370_000);
+        store.library.upsert_hangar(HangarRecord {
+            id: "hangar-1".into(),
+            display_name: "Testsite".into(),
+            stored_path: paths.hangars_dir().join("hangar-1"),
+            byte_size: 30_000,
+            imported_at: 1_700_000_000,
+            entry_blk: "testsite_hangar.blk".into(),
+            mission_blk: Some("testsite_hangar_mission.blk".into()),
+            has_custom_content: false,
+            file_count: 2,
+        });
+        store.library.upsert_hangar(HangarRecord {
+            id: "hangar-2".into(),
+            display_name: "Block Island".into(),
+            stored_path: paths.hangars_dir().join("hangar-2"),
+            byte_size: 50_000,
+            imported_at: 1_700_000_000,
+            entry_blk: "island_block_v2.blk".into(),
+            mission_blk: None,
+            has_custom_content: true,
+            file_count: 5,
+        });
+        store.library.upsert_mission(MissionRecord {
+            id: "mission-1".into(),
+            display_name: "NazisDownfall".into(),
+            stored_path: paths.missions_dir().join("mission-1"),
+            byte_size: 10_000,
+            imported_at: 1_700_000_000,
+            mission_blks: vec!["NazisDownfall.blk".into()],
+            has_loc_csv: true,
+            has_custom_content: false,
+            file_count: 4,
+        });
+        assert_eq!(store.library.total_byte_size(), 460_000);
 
         {
             let ps = store.syncable.get_playset_mut(&ps_id).unwrap();
-            ps.set_skin_enabled("skin-1", true);
+            ps.toggle_mod(ModKind::Skin, "skin-1", true);
             ps.set_skin_enabled("skin-missing", true);
-            ps.set_sound_enabled("snd-1", true);
-            ps.set_sight_enabled("sight-1", true);
-            ps.set_loc_enabled("loc-1", true);
+            ps.toggle_mod(ModKind::Sound, "snd-1", true);
+            ps.toggle_mod(ModKind::Sight, "sight-1", true);
+            ps.toggle_mod(ModKind::Localization, "loc-1", true);
+            // Mutually exclusive hangar toggling
+            ps.toggle_mod(ModKind::Hangar, "hangar-1", true);
+            assert_eq!(ps.enabled_hangar.as_deref(), Some("hangar-1"));
+            ps.toggle_mod(ModKind::Hangar, "hangar-2", true);
+            assert_eq!(ps.enabled_hangar.as_deref(), Some("hangar-2"));
+            ps.toggle_mod(ModKind::Hangar, "hangar-1", false);
+            assert_eq!(ps.enabled_hangar.as_deref(), Some("hangar-2"));
+            ps.toggle_mod(ModKind::Hangar, "hangar-missing", true);
+            // Multi-select missions
+            ps.toggle_mod(ModKind::Mission, "mission-1", true);
+            ps.toggle_mod(ModKind::Mission, "mission-missing", true);
         }
 
         // Prune removes stale references while preserving valid ones
         store.prune_playsets_against_library();
+        let pruned_ps = store.syncable.get_playset(&ps_id).unwrap();
+        assert_eq!(pruned_ps.enabled_skins, vec!["skin-1"]);
+        assert_eq!(pruned_ps.enabled_hangar, None);
+        assert_eq!(pruned_ps.enabled_missions, vec!["mission-1"]);
+        assert_eq!(pruned_ps.total_enabled_mods(), 5);
+
+        store.syncable.get_playset_mut(&ps_id).unwrap().toggle_mod(
+            ModKind::Hangar,
+            "hangar-2",
+            true,
+        );
         assert_eq!(
-            store.syncable.get_playset(&ps_id).unwrap().enabled_skins,
-            vec!["skin-1"]
+            store
+                .syncable
+                .get_playset(&ps_id)
+                .unwrap()
+                .total_enabled_mods(),
+            6
         );
 
         // AppSettings projection roundtrip

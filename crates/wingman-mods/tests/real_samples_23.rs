@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use wingman_config::{LocParadigm, SightScope, SoundDomainTag};
 use wingman_mods::{
     ArchiveFormat, IncompleteReason, ModKind, RejectedReason, SniffOutcome, SniffWarning,
-    UnsupportedKind, VariantMetadata, sniff_path,
+    VariantMetadata, sniff_path,
 };
 
 const SAMPLES_ROOT: &str = r"C:\Users\Lenovo\.gemini\antigravity\brain\4d613b45-2b46-4dbe-be17-8053a3808021\scratch\samples";
@@ -570,72 +570,134 @@ fn real_samples_all_23_classified_accurately() {
         );
     }
 
-    // 20. #9069: Testsite.zip -> Unsupported(Hangar)
+    // 20. #9069: Testsite.zip -> Ready(Hangar) with entry_blk + sibling mission_blk!
     {
         let path = sample_path("hangar/9069/Testsite.zip").unwrap();
         let res = sniff_path(&path).unwrap();
-        assert!(
-            matches!(
-                res.outcome,
-                SniffOutcome::Unsupported {
-                    kind: UnsupportedKind::Hangar,
-                    ..
+        match &res.outcome {
+            SniffOutcome::Ready {
+                kind: ModKind::Hangar,
+                variants,
+                mutually_exclusive,
+            } => {
+                assert!(!mutually_exclusive);
+                assert_eq!(variants.len(), 1);
+                match &variants[0].metadata {
+                    VariantMetadata::Hangar {
+                        entry_blk,
+                        mission_blk,
+                        has_custom_content,
+                        file_count,
+                    } => {
+                        assert_eq!(entry_blk, "testsite_hangar.blk");
+                        assert_eq!(mission_blk.as_deref(), Some("testsite_hangar_mission.blk"));
+                        assert!(!has_custom_content);
+                        assert_eq!(*file_count, 2);
+                    }
+                    other => panic!("#9069 expected Hangar metadata, got {other:?}"),
                 }
-            ),
-            "#9069 expected Unsupported(Hangar), got {:?}",
-            res.outcome
-        );
+            }
+            other => panic!("#9069 expected Ready(Hangar), got {other:?}"),
+        }
     }
 
-    // 21. #3133: block_island_v2.rar (RAR5!) -> Unsupported(Hangar)
+    // 21. #3133: block_island_v2.rar (RAR5!) -> Ready(Hangar) with custom content/pkg_local/!
     {
         let path = sample_path("hangar/3133/block_island_v2.rar").unwrap();
         let res = sniff_path(&path).unwrap();
         assert_eq!(res.format, ArchiveFormat::Rar);
-        assert!(
-            matches!(
-                res.outcome,
-                SniffOutcome::Unsupported {
-                    kind: UnsupportedKind::Hangar,
-                    ..
+        match &res.outcome {
+            SniffOutcome::Ready {
+                kind: ModKind::Hangar,
+                variants,
+                mutually_exclusive,
+            } => {
+                assert!(!mutually_exclusive);
+                assert_eq!(variants.len(), 1);
+                match &variants[0].metadata {
+                    VariantMetadata::Hangar {
+                        entry_blk,
+                        mission_blk,
+                        has_custom_content,
+                        file_count,
+                    } => {
+                        assert_eq!(entry_blk, "island_block_v2.blk");
+                        assert_eq!(*mission_blk, None);
+                        assert!(*has_custom_content);
+                        assert_eq!(*file_count, 5);
+                    }
+                    other => panic!("#3133 expected Hangar metadata, got {other:?}"),
                 }
-            ),
-            "#3133 expected Unsupported(Hangar), got {:?}",
-            res.outcome
-        );
+            }
+            other => panic!("#3133 expected Ready(Hangar), got {other:?}"),
+        }
     }
 
-    // 22. #7190: NazisDownfall.zip -> Unsupported(MissionOrTestDrive) (even with usr_*.csv!)
+    // 22. #7190: NazisDownfall.zip -> Ready(Mission) with 3 BLKs + usr_NazisDownfall.csv!
     {
         let path = sample_path("mission/7190/NazisDownfall.zip").unwrap();
         let res = sniff_path(&path).unwrap();
-        assert!(
-            matches!(
-                res.outcome,
-                SniffOutcome::Unsupported {
-                    kind: UnsupportedKind::MissionOrTestDrive,
-                    ..
+        match &res.outcome {
+            SniffOutcome::Ready {
+                kind: ModKind::Mission,
+                variants,
+                mutually_exclusive,
+            } => {
+                assert!(!mutually_exclusive);
+                assert_eq!(variants.len(), 1);
+                match &variants[0].metadata {
+                    VariantMetadata::Mission {
+                        mission_blks,
+                        has_loc_csv,
+                        has_custom_content,
+                        file_count,
+                    } => {
+                        assert_eq!(mission_blks.len(), 3);
+                        assert!(mission_blks.iter().any(|b| b == "NazisDownfall.blk"));
+                        assert!(*has_loc_csv);
+                        assert!(!has_custom_content);
+                        assert_eq!(*file_count, 4);
+                    }
+                    other => panic!("#7190 expected Mission metadata, got {other:?}"),
                 }
-            ),
-            "#7190 expected Unsupported(MissionOrTestDrive), got {:?}",
-            res.outcome
-        );
+            }
+            other => panic!("#7190 expected Ready(Mission), got {other:?}"),
+        }
     }
 
-    // 23. #677: TankPolygon+Update+Pack+2.1.2.zip -> Unsupported(MissionOrTestDrive) (even with usr_*.csv!)
+    // 23. #677: TankPolygon+Update+Pack+2.1.2.zip -> Ready(Mission) with 703 BLKs + usr_*.csv!
     {
         let path = sample_path("testdrive/677/TankPolygon+Update+Pack+2.1.2.zip").unwrap();
         let res = sniff_path(&path).unwrap();
-        assert!(
-            matches!(
-                res.outcome,
-                SniffOutcome::Unsupported {
-                    kind: UnsupportedKind::MissionOrTestDrive,
-                    ..
+        match &res.outcome {
+            SniffOutcome::Ready {
+                kind: ModKind::Mission,
+                variants,
+                mutually_exclusive,
+            } => {
+                assert!(!mutually_exclusive);
+                assert_eq!(variants.len(), 1);
+                match &variants[0].metadata {
+                    VariantMetadata::Mission {
+                        mission_blks,
+                        has_loc_csv,
+                        has_custom_content,
+                        file_count,
+                    } => {
+                        assert_eq!(
+                            mission_blks.len(),
+                            703,
+                            "#677 expected 703 mission .blks, got {}",
+                            mission_blks.len()
+                        );
+                        assert!(*has_loc_csv);
+                        assert!(!has_custom_content);
+                        assert_eq!(*file_count, 704);
+                    }
+                    other => panic!("#677 expected Mission metadata, got {other:?}"),
                 }
-            ),
-            "#677 expected Unsupported(MissionOrTestDrive), got {:?}",
-            res.outcome
-        );
+            }
+            other => panic!("#677 expected Ready(Mission), got {other:?}"),
+        }
     }
 }

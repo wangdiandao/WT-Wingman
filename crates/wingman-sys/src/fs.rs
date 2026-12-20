@@ -68,7 +68,7 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> Result<(), SysError> {
         .sync_all()
         .map_err(|e| SysError::io(path, e))?;
 
-    tmp.persist(path).map_err(|e| SysError::io(path, e.error))?;
+    persist_with_retry(tmp, path)?;
     Ok(())
 }
 
@@ -135,8 +135,39 @@ pub fn verified_copy(src: &Path, dst: &Path) -> Result<u64, SysError> {
         });
     }
 
-    tmp.persist(dst).map_err(|e| SysError::io(dst, e.error))?;
+    persist_with_retry(tmp, dst)?;
     Ok(total_written)
+}
+
+fn persist_with_retry(mut tmp: tempfile::NamedTempFile, dst: &Path) -> Result<(), SysError> {
+    #[cfg(windows)]
+    {
+        for attempt in 0..5u32 {
+            match tmp.persist(dst) {
+                Ok(_) => return Ok(()),
+                Err(persist_err) => {
+                    let is_transient =
+                        matches!(persist_err.error.raw_os_error(), Some(5 | 32 | 33))
+                            && !fs::metadata(dst)
+                                .map(|m| m.permissions().readonly())
+                                .unwrap_or(false);
+                    if !is_transient || attempt == 4 {
+                        return Err(SysError::io(dst, persist_err.error));
+                    }
+                    tmp = persist_err.file;
+                    std::thread::sleep(std::time::Duration::from_millis(
+                        15 * u64::from(attempt + 1),
+                    ));
+                }
+            }
+        }
+        unreachable!("loop returns on final attempt")
+    }
+    #[cfg(not(windows))]
+    {
+        tmp.persist(dst).map_err(|e| SysError::io(dst, e.error))?;
+        Ok(())
+    }
 }
 
 fn hash_file(path: &Path) -> Result<(u64, Vec<u8>), SysError> {
