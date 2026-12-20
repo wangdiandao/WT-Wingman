@@ -1,0 +1,376 @@
+use serde::{Deserialize, Serialize};
+
+use crate::ast::{BlkBlock, Span};
+use crate::error::BlkError;
+use crate::parser::parse_blk;
+
+/// Relevant mod-related switches extracted from War Thunder's `config.blk`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigSwitches {
+    /// `sound { enable_mod:b=yes/no }`.
+    pub enable_sound_mod: Option<bool>,
+    /// `debug { testLocalization:b=yes/no }`.
+    pub test_localization: Option<bool>,
+    /// Top-level `hangarBlk:t="..."` if configured.
+    pub hangar_blk: Option<String>,
+}
+
+/// Reads mod-related switches from `config.blk` source text.
+pub fn read_config_switches(source: &str) -> Result<ConfigSwitches, BlkError> {
+    let doc = parse_blk(source)?;
+
+    let enable_sound_mod = doc
+        .all_blocks_ci("sound")
+        .filter_map(|block| block.get_property_ci("enable_mod"))
+        .filter_map(|prop| prop.value.as_bool())
+        .next_back();
+
+    let test_localization = doc
+        .all_blocks_ci("debug")
+        .filter_map(|block| block.get_property_ci("testLocalization"))
+        .filter_map(|prop| prop.value.as_bool())
+        .next_back();
+
+    let hangar_blk = doc
+        .get_property_ci("hangarBlk")
+        .and_then(|prop| prop.value.as_str())
+        .map(str::to_owned);
+
+    Ok(ConfigSwitches {
+        enable_sound_mod,
+        test_localization,
+        hangar_blk,
+    })
+}
+
+/// Losslessly patches `sound { enable_mod:b=yes/no }` in `config.blk`.
+pub fn patch_sound_enable_mod(source: &str, enable: bool) -> Result<String, BlkError> {
+    patch_block_bool(source, "sound", "enable_mod", enable)
+}
+
+/// Losslessly patches `debug { testLocalization:b=yes/no }` in `config.blk`.
+pub fn patch_debug_test_localization(source: &str, enable: bool) -> Result<String, BlkError> {
+    patch_block_bool(source, "debug", "testLocalization", enable)
+}
+
+/// Losslessly patches one or both War Thunder mod switches in `config.blk`.
+pub fn patch_config_blk(
+    source: &str,
+    enable_sound_mod: Option<bool>,
+    test_localization: Option<bool>,
+) -> Result<String, BlkError> {
+    let mut current = source.to_owned();
+    if let Some(val) = enable_sound_mod {
+        current = patch_sound_enable_mod(&current, val)?;
+    }
+    if let Some(val) = test_localization {
+        current = patch_debug_test_localization(&current, val)?;
+    }
+    Ok(current)
+}
+
+/// Losslessly patches a boolean property inside a named top-level block.
+///
+/// - If the block and key already exist, only the value token(s) are replaced in place.
+/// - If the block exists without the key, the key is inserted before the block's closing `}`
+///   matching existing indentation and line endings.
+/// - If the block is missing, a new block with the key is cleanly appended at the end.
+pub fn patch_block_bool(
+    source: &str,
+    block_name: &str,
+    key: &str,
+    value: bool,
+) -> Result<String, BlkError> {
+    if block_name.trim().is_empty() || key.trim().is_empty() {
+        return Err(BlkError::InvalidPatchTarget(
+            "block name and key must be non-empty".to_owned(),
+        ));
+    }
+
+    let doc = parse_blk(source)?;
+    let literal = if value { "yes" } else { "no" };
+    let eol = detect_eol(source);
+
+    let matching_blocks: Vec<&BlkBlock> = doc.all_blocks_ci(block_name).collect();
+    if let Some(&last_block) = matching_blocks.last() {
+        // Replace all existing occurrences of the key across matching blocks so no stale duplicate
+        // can override the patched value.
+        let mut edits: Vec<(Span, String)> = Vec::new();
+        for block in &matching_blocks {
+            for prop in block.all_properties_ci(key) {
+                edits.push((prop.value_span, literal.to_owned()));
+            }
+        }
+        if !edits.is_empty() {
+            return Ok(apply_span_replacements(source, edits));
+        }
+
+        // Key is missing inside existing block -> insert cleanly before closing `}`.
+        let line_to_insert = format!("{key}:b={literal}");
+        return Ok(insert_line_into_block(
+            source,
+            last_block,
+            &line_to_insert,
+            eol,
+        ));
+    }
+
+    // Block does not exist -> append cleanly at EOF.
+    let mut out = source.to_owned();
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push_str(eol);
+    }
+    if !out.is_empty() && !out.ends_with("\n\n") && !out.ends_with("\r\n\r\n") {
+        out.push_str(eol);
+    }
+    out.push_str(block_name);
+    out.push('{');
+    out.push_str(eol);
+    out.push_str("  ");
+    out.push_str(key);
+    out.push_str(":b=");
+    out.push_str(literal);
+    out.push_str(eol);
+    out.push('}');
+    out.push_str(eol);
+    Ok(out)
+}
+
+/// Losslessly patches a top-level string property (for example `hangarBlk:t="..."`).
+pub fn patch_root_string(source: &str, key: &str, value: &str) -> Result<String, BlkError> {
+    if key.trim().is_empty() {
+        return Err(BlkError::InvalidPatchTarget(
+            "key must be non-empty".to_owned(),
+        ));
+    }
+
+    let doc = parse_blk(source)?;
+    let escaped = escape_blk_string(value);
+    let literal = format!("\"{escaped}\"");
+    let eol = detect_eol(source);
+
+    let edits: Vec<(Span, String)> = doc
+        .all_properties_ci(key)
+        .map(|prop| (prop.value_span, literal.clone()))
+        .collect();
+    if !edits.is_empty() {
+        return Ok(apply_span_replacements(source, edits));
+    }
+
+    let mut out = source.to_owned();
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push_str(eol);
+    }
+    out.push_str(key);
+    out.push_str(":t=");
+    out.push_str(&literal);
+    out.push_str(eol);
+    Ok(out)
+}
+
+/// Losslessly adds or removes `file:t="%lang/..."` entries inside `locTable { ... }` of
+/// `localization.blk`.
+///
+/// Entries in `add_entries` and `remove_entries` may be passed either with or without the
+/// `%lang/` prefix; comparisons normalize slashes and leading `%lang/` case-insensitively.
+pub fn patch_localization_blk_tables(
+    source: &str,
+    add_entries: &[String],
+    remove_entries: &[String],
+) -> Result<String, BlkError> {
+    let mut current = source.to_owned();
+    let eol = detect_eol(&current);
+
+    if !remove_entries.is_empty() {
+        let doc = parse_blk(&current)?;
+        let remove_norm: Vec<String> = remove_entries
+            .iter()
+            .map(|e| normalize_lang_entry(e))
+            .collect();
+        if let Some(loc_table) = doc.get_block_ci("locTable") {
+            let mut spans_to_delete: Vec<Span> = Vec::new();
+            for prop in loc_table.all_properties_ci("file") {
+                if let Some(val) = prop.value.as_str() {
+                    let norm = normalize_lang_entry(val);
+                    if remove_norm.iter().any(|r| r.eq_ignore_ascii_case(&norm)) {
+                        spans_to_delete.push(expand_full_line_span(&current, prop.span));
+                    }
+                }
+            }
+            if !spans_to_delete.is_empty() {
+                let edits = spans_to_delete
+                    .into_iter()
+                    .map(|span| (span, String::new()))
+                    .collect();
+                current = apply_span_replacements(&current, edits);
+            }
+        }
+    }
+
+    if !add_entries.is_empty() {
+        let doc = parse_blk(&current)?;
+        if let Some(loc_table) = doc.get_block_ci("locTable") {
+            let existing: Vec<String> = loc_table
+                .all_properties_ci("file")
+                .filter_map(|p| p.value.as_str())
+                .map(normalize_lang_entry)
+                .collect();
+
+            let mut to_insert = Vec::new();
+            for entry in add_entries {
+                let norm = normalize_lang_entry(entry);
+                if !existing.iter().any(|e| e.eq_ignore_ascii_case(&norm))
+                    && !to_insert
+                        .iter()
+                        .any(|e: &String| e.eq_ignore_ascii_case(&norm))
+                {
+                    to_insert.push(norm);
+                }
+            }
+
+            for rel in to_insert {
+                let doc_now = parse_blk(&current)?;
+                let Some(block_now) = doc_now.get_block_ci("locTable") else {
+                    break;
+                };
+                let escaped = escape_blk_string(&format!("%lang/{rel}"));
+                let line = format!("file:t=\"{escaped}\"");
+                current = insert_line_into_block(&current, block_now, &line, eol);
+            }
+        }
+    }
+
+    Ok(current)
+}
+
+fn normalize_lang_entry(raw: &str) -> String {
+    let normalized = raw.trim().replace('\\', "/");
+    let stripped = normalized
+        .strip_prefix("%lang/")
+        .or_else(|| normalized.strip_prefix("%LANG/"))
+        .unwrap_or(&normalized);
+    stripped.trim_start_matches('/').to_owned()
+}
+
+fn escape_blk_string(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn detect_eol(source: &str) -> &'static str {
+    if source.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    }
+}
+
+fn apply_span_replacements(source: &str, mut edits: Vec<(Span, String)>) -> String {
+    edits.sort_by_key(|(span, _)| span.start);
+    let mut out = String::with_capacity(source.len() + 32);
+    let mut cursor = 0usize;
+    for (span, replacement) in edits {
+        if span.start < cursor || span.end > source.len() {
+            continue;
+        }
+        out.push_str(&source[cursor..span.start]);
+        out.push_str(&replacement);
+        cursor = span.end;
+    }
+    out.push_str(&source[cursor..]);
+    out
+}
+
+fn insert_line_into_block(source: &str, block: &BlkBlock, line: &str, eol: &str) -> String {
+    let child_indent = detect_block_child_indent(source, block);
+    let close_brace = block.close_brace;
+    let close_line_start = source[..close_brace].rfind('\n').map_or(0, |idx| idx + 1);
+    let before_close_on_line = &source[close_line_start..close_brace];
+
+    let mut out = String::with_capacity(source.len() + line.len() + 16);
+    if before_close_on_line
+        .bytes()
+        .all(|b| b == b' ' || b == b'\t')
+    {
+        // Closing brace is on its own line: insert directly before `close_line_start`.
+        out.push_str(&source[..close_line_start]);
+        out.push_str(&child_indent);
+        out.push_str(line);
+        out.push_str(eol);
+        out.push_str(&source[close_line_start..]);
+    } else {
+        // Single-line block such as `sound{}` or `sound{ volume:r=1 }`:
+        // break cleanly before inserting the new property and closing brace.
+        let block_line_start = source[..block.span.start]
+            .rfind('\n')
+            .map_or(0, |idx| idx + 1);
+        let block_indent: String = source[block_line_start..block.span.start]
+            .chars()
+            .take_while(|c| *c == ' ' || *c == '\t')
+            .collect();
+        let before_brace = source[..close_brace].trim_end_matches([' ', '\t']);
+        out.push_str(before_brace);
+        out.push_str(eol);
+        out.push_str(&block_indent);
+        out.push_str("  ");
+        out.push_str(line);
+        out.push_str(eol);
+        out.push_str(&block_indent);
+        out.push_str(&source[close_brace..]);
+    }
+    out
+}
+
+fn detect_block_child_indent(source: &str, block: &BlkBlock) -> String {
+    if let Some(first_item) = block.items.first() {
+        let item_start = match first_item {
+            crate::ast::BlkItem::Property(p) => p.span.start,
+            crate::ast::BlkItem::Block(b) => b.span.start,
+        };
+        let line_start = source[..item_start].rfind('\n').map_or(0, |idx| idx + 1);
+        let prefix = &source[line_start..item_start];
+        if !prefix.is_empty() && prefix.bytes().all(|b| b == b' ' || b == b'\t') {
+            return prefix.to_owned();
+        }
+    }
+
+    let block_line_start = source[..block.span.start]
+        .rfind('\n')
+        .map_or(0, |idx| idx + 1);
+    let mut base_indent: String = source[block_line_start..block.span.start]
+        .chars()
+        .take_while(|c| *c == ' ' || *c == '\t')
+        .collect();
+    base_indent.push_str("  ");
+    base_indent
+}
+
+fn expand_full_line_span(source: &str, span: Span) -> Span {
+    let line_start = source[..span.start].rfind('\n').map_or(0, |idx| idx + 1);
+    let prefix_ws = source[line_start..span.start]
+        .bytes()
+        .all(|b| b == b' ' || b == b'\t');
+    let mut line_end = span.end;
+    let bytes = source.as_bytes();
+    while line_end < bytes.len() && matches!(bytes[line_end], b' ' | b'\t' | b';') {
+        line_end += 1;
+    }
+    let suffix_eol = if line_end < bytes.len() && bytes[line_end] == b'\r' {
+        if line_end + 1 < bytes.len() && bytes[line_end + 1] == b'\n' {
+            line_end += 2;
+        } else {
+            line_end += 1;
+        }
+        true
+    } else if line_end < bytes.len() && bytes[line_end] == b'\n' {
+        line_end += 1;
+        true
+    } else {
+        line_end == bytes.len()
+    };
+
+    if prefix_ws && suffix_eol {
+        Span::new(line_start, line_end)
+    } else {
+        span
+    }
+}
