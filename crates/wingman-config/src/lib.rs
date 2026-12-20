@@ -1,0 +1,615 @@
+//! Headless configuration, playset management, mod library registry, and deployment ledger
+//! for WT-Wingman.
+//!
+//! This crate has zero UI dependencies and persists state across two configuration domains
+//! (`settings.toml` + `local.toml`) alongside atomic JSON stores (`library.json`, `ledger.json`)
+//! with `.bak` recovery and `.broken-<unix>` corruption quarantine.
+
+pub mod atomic;
+pub mod error;
+pub mod ledger;
+pub mod library;
+pub mod paths;
+pub mod playset;
+pub mod settings;
+
+pub use atomic::{StoreNotice, atomic_write_raw, atomic_write_with_backup, load_with_recovery};
+pub use error::ConfigError;
+pub use ledger::{
+    DeployMethod, DeployedEntry, DeploymentLedger, LEDGER_SCHEMA_VERSION, ManagedSurface,
+    validate_relative_path,
+};
+pub use library::{
+    LIBRARY_SCHEMA_VERSION, LocModRecord, LocParadigm, ModLibrary, SightRecord, SightScope,
+    SkinRecord, SoundDomainTag, SoundModRecord,
+};
+pub use paths::{
+    DATA_DIR_ENV, DEBUG_DATA_DIR_NAME, DEFAULT_DATA_DIR_NAME, DataPaths, backups_dir_for,
+    library_dir_for,
+};
+pub use playset::{
+    DeleteActiveFallback, Playset, VANILLA_DISPLAY_NAME_EN, VANILLA_DISPLAY_NAME_ZH,
+};
+pub use settings::{
+    AppSettings, CONFIG_SCHEMA_VERSION, DeployStrategy, DetectedGameDirRecord, GameDirSource,
+    Language, LocalMachineConfig, SyncableConfig, UiDensity, WindowGeometry,
+};
+
+/// High-level persistent store aggregating dual-domain settings, playsets, mod library registry,
+/// and the deployment ledger.
+#[derive(Debug, Clone)]
+pub struct ConfigStore {
+    paths: DataPaths,
+    pub syncable: SyncableConfig,
+    pub local: LocalMachineConfig,
+    pub library: ModLibrary,
+    pub ledger: DeploymentLedger,
+    notices: Vec<StoreNotice>,
+}
+
+impl ConfigStore {
+    /// Opens or initializes the store under `paths`.
+    ///
+    /// Corrupted files are automatically quarantined as `<file>.broken-<unix>` and recovered
+    /// from `<file>.bak` when available; any recovery events are recorded in [`Self::notices`].
+    pub fn open(paths: DataPaths) -> Result<Self, ConfigError> {
+        let mut notices = Vec::new();
+
+        let settings_path = paths.settings_file();
+        let (mut syncable, notice) = load_with_recovery(
+            &settings_path,
+            |bytes| {
+                let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
+                let parsed: SyncableConfig = toml::from_str(text).map_err(|e| e.to_string())?;
+                if parsed.schema_version > CONFIG_SCHEMA_VERSION {
+                    return Err(format!(
+                        "unsupported schema_version {} (max {})",
+                        parsed.schema_version, CONFIG_SCHEMA_VERSION
+                    ));
+                }
+                Ok(parsed)
+            },
+            SyncableConfig::default,
+        )?;
+        syncable.sanitize();
+        if let Some(n) = notice {
+            notices.push(n);
+        }
+
+        let local_path = paths.local_config_file();
+        let default_backup = paths.root().to_path_buf();
+        let (local, notice) = load_with_recovery(
+            &local_path,
+            |bytes| {
+                let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
+                let parsed: LocalMachineConfig = toml::from_str(text).map_err(|e| e.to_string())?;
+                if parsed.schema_version > CONFIG_SCHEMA_VERSION {
+                    return Err(format!(
+                        "unsupported schema_version {} (max {})",
+                        parsed.schema_version, CONFIG_SCHEMA_VERSION
+                    ));
+                }
+                Ok(parsed)
+            },
+            || LocalMachineConfig::with_backup_dir(default_backup),
+        )?;
+        if let Some(n) = notice {
+            notices.push(n);
+        }
+
+        let library_path = paths.library_file();
+        let (library, notice) = load_with_recovery(
+            &library_path,
+            |bytes| {
+                let parsed: ModLibrary =
+                    serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+                if parsed.schema_version > LIBRARY_SCHEMA_VERSION {
+                    return Err(format!(
+                        "unsupported schema_version {} (max {})",
+                        parsed.schema_version, LIBRARY_SCHEMA_VERSION
+                    ));
+                }
+                Ok(parsed)
+            },
+            ModLibrary::default,
+        )?;
+        if let Some(n) = notice {
+            notices.push(n);
+        }
+
+        let ledger_path = paths.ledger_file();
+        let (ledger, notice) = load_with_recovery(
+            &ledger_path,
+            |bytes| {
+                let parsed: DeploymentLedger =
+                    serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+                if parsed.schema_version > LEDGER_SCHEMA_VERSION {
+                    return Err(format!(
+                        "unsupported schema_version {} (max {})",
+                        parsed.schema_version, LEDGER_SCHEMA_VERSION
+                    ));
+                }
+                Ok(parsed)
+            },
+            DeploymentLedger::default,
+        )?;
+        if let Some(n) = notice {
+            notices.push(n);
+        }
+
+        Ok(Self {
+            paths,
+            syncable,
+            local,
+            library,
+            ledger,
+            notices,
+        })
+    }
+
+    /// Returns the resolved [`DataPaths`] for this store.
+    pub fn paths(&self) -> &DataPaths {
+        &self.paths
+    }
+
+    /// Returns recovery notices collected during [`Self::open`].
+    pub fn notices(&self) -> &[StoreNotice] {
+        &self.notices
+    }
+
+    /// Takes and clears recovery notices (e.g. after presenting them once to the user).
+    pub fn take_notices(&mut self) -> Vec<StoreNotice> {
+        std::mem::take(&mut self.notices)
+    }
+
+    /// Returns the unified [`AppSettings`] projection.
+    pub fn app_settings(&self) -> AppSettings {
+        AppSettings::from_domains(&self.syncable, &self.local)
+    }
+
+    /// Updates both configuration domains from an [`AppSettings`] value.
+    pub fn apply_app_settings(&mut self, settings: AppSettings) -> Result<(), ConfigError> {
+        settings.apply_to_domains(&mut self.syncable, &mut self.local)
+    }
+
+    /// Atomically saves `settings.toml` with `.bak` backup.
+    pub fn save_settings(&self) -> Result<(), ConfigError> {
+        let path = self.paths.settings_file();
+        let text = toml::to_string_pretty(&self.syncable).map_err(|e| ConfigError::Toml {
+            path: path.clone(),
+            message: e.to_string(),
+        })?;
+        atomic_write_with_backup(&path, text.as_bytes())
+    }
+
+    /// Atomically saves `local.toml` with `.bak` backup.
+    pub fn save_local(&self) -> Result<(), ConfigError> {
+        let path = self.paths.local_config_file();
+        let text = toml::to_string_pretty(&self.local).map_err(|e| ConfigError::Toml {
+            path: path.clone(),
+            message: e.to_string(),
+        })?;
+        atomic_write_with_backup(&path, text.as_bytes())
+    }
+
+    /// Atomically saves `library.json` with `.bak` backup.
+    pub fn save_library(&self) -> Result<(), ConfigError> {
+        let path = self.paths.library_file();
+        let bytes = serde_json::to_vec_pretty(&self.library).map_err(|e| ConfigError::Json {
+            path: path.clone(),
+            source: e,
+        })?;
+        atomic_write_with_backup(&path, &bytes)
+    }
+
+    /// Atomically saves `ledger.json` with `.bak` backup.
+    pub fn save_ledger(&self) -> Result<(), ConfigError> {
+        let path = self.paths.ledger_file();
+        let bytes = serde_json::to_vec_pretty(&self.ledger).map_err(|e| ConfigError::Json {
+            path: path.clone(),
+            source: e,
+        })?;
+        atomic_write_with_backup(&path, &bytes)
+    }
+
+    /// Atomically saves all configuration and state files.
+    pub fn save_all(&self) -> Result<(), ConfigError> {
+        self.save_settings()?;
+        self.save_local()?;
+        self.save_library()?;
+        self.save_ledger()?;
+        Ok(())
+    }
+
+    /// Prunes stale mod IDs across all playsets based on the current [`ModLibrary`].
+    pub fn prune_playsets_against_library(&mut self) {
+        let (skins, sounds, sights, locs) = self.library.valid_id_sets();
+        for ps in &mut self.syncable.playsets {
+            ps.prune_missing_mods(&skins, &sounds, &sights, &locs);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use tempfile::TempDir;
+
+    #[test]
+    fn data_paths_resolution_priority() {
+        let dir = TempDir::new().unwrap();
+        let exe_dir = dir.path();
+
+        // Default release: <exe_dir>/WT-Wingman-Data
+        let rel = DataPaths::resolve_with_exe_dir(exe_dir, None, None, false);
+        assert_eq!(rel.root(), exe_dir.join(DEFAULT_DATA_DIR_NAME));
+        assert_eq!(
+            rel.library_dir(),
+            exe_dir.join(DEFAULT_DATA_DIR_NAME).join("library")
+        );
+        assert_eq!(
+            rel.backups_dir(),
+            exe_dir.join(DEFAULT_DATA_DIR_NAME).join("backups")
+        );
+
+        // Default debug isolation: <exe_dir>/WT-Wingman-dev
+        let dbg = DataPaths::resolve_with_exe_dir(exe_dir, None, None, true);
+        assert_eq!(dbg.root(), exe_dir.join(DEBUG_DATA_DIR_NAME));
+
+        // .portable marker overrides default
+        fs::write(exe_dir.join(".portable"), b"").unwrap();
+        let portable = DataPaths::resolve_with_exe_dir(exe_dir, None, None, false);
+        assert_eq!(portable.root(), exe_dir.join("data"));
+
+        // Env overrides .portable
+        let custom_env = exe_dir.join("env-data");
+        let env_p = DataPaths::resolve_with_exe_dir(
+            exe_dir,
+            None,
+            Some(custom_env.to_str().unwrap()),
+            false,
+        );
+        assert_eq!(env_p.root(), custom_env);
+
+        // CLI overrides env
+        let custom_cli = exe_dir.join("cli-data");
+        let cli_p = DataPaths::resolve_with_exe_dir(
+            exe_dir,
+            Some(&custom_cli),
+            Some(custom_env.to_str().unwrap()),
+            false,
+        );
+        assert_eq!(cli_p.root(), custom_cli);
+    }
+
+    #[test]
+    fn playset_crud_vanilla_and_ordering() {
+        let mut cfg = SyncableConfig::default();
+        assert!(cfg.is_vanilla());
+        assert!(cfg.active_playset().is_none());
+
+        // Reject empty names
+        assert!(matches!(
+            cfg.create_playset("   "),
+            Err(ConfigError::EmptyPlaysetName)
+        ));
+
+        // Create two playsets
+        let id1 = cfg.create_playset("空战常用").unwrap().id.clone();
+        let id2 = cfg.create_playset("陆战拟真").unwrap().id.clone();
+
+        // Duplicate name rejected case-insensitively/trimmed
+        assert!(matches!(
+            cfg.create_playset("  空战常用 "),
+            Err(ConfigError::DuplicatePlaysetName(_))
+        ));
+
+        // Toggle & reorder mods in playset 1
+        {
+            let ps = cfg.get_playset_mut(&id1).unwrap();
+            ps.set_skin_enabled("skin-j35", true);
+            ps.set_skin_enabled("skin-j35", true); // idempotent
+            ps.set_sound_enabled("snd-pla", true);
+            ps.set_sound_enabled("snd-chisa", true);
+            ps.set_sound_enabled("snd-animals", true);
+            ps.set_sound_bank_disabled("snd-chisa", "tanks_weapons.bank", true);
+            ps.set_sight_enabled("sight-song", true);
+            ps.set_loc_enabled("loc-newzh", true);
+            ps.set_loc_enabled("loc-custom", true);
+
+            assert_eq!(ps.enabled_skins, vec!["skin-j35"]);
+            assert_eq!(
+                ps.enabled_sounds,
+                vec!["snd-pla", "snd-chisa", "snd-animals"]
+            );
+            assert!(ps.is_sound_bank_disabled("snd-chisa", "TANKS_WEAPONS.BANK"));
+
+            assert!(ps.move_sound_priority("snd-animals", 0));
+            assert_eq!(
+                ps.enabled_sounds,
+                vec!["snd-animals", "snd-pla", "snd-chisa"]
+            );
+
+            ps.reorder_sounds(&["snd-chisa".into(), "snd-pla".into()]);
+            assert_eq!(
+                ps.enabled_sounds,
+                vec!["snd-chisa", "snd-pla", "snd-animals"]
+            );
+
+            ps.reorder_locs(&["loc-custom".into(), "loc-newzh".into()]);
+            assert_eq!(ps.enabled_locs, vec!["loc-custom", "loc-newzh"]);
+        }
+
+        // Clone playset preserves contents & order
+        let id_clone = cfg.clone_playset(&id1, "空战备份").unwrap().id.clone();
+        assert_ne!(id_clone, id1);
+        assert_eq!(
+            cfg.get_playset(&id_clone).unwrap().enabled_sounds,
+            vec!["snd-chisa", "snd-pla", "snd-animals"]
+        );
+        assert!(
+            cfg.get_playset(&id_clone)
+                .unwrap()
+                .is_sound_bank_disabled("snd-chisa", "tanks_weapons.bank")
+        );
+
+        // Rename playset
+        cfg.rename_playset(&id2, "陆战历史").unwrap();
+        assert_eq!(cfg.get_playset(&id2).unwrap().name, "陆战历史");
+        assert!(matches!(
+            cfg.rename_playset(&id2, "空战常用"),
+            Err(ConfigError::DuplicatePlaysetName(_))
+        ));
+
+        // Activate playset then delete it -> falls back to Vanilla
+        cfg.set_active_playset(Some(&id1)).unwrap();
+        assert!(!cfg.is_vanilla());
+        assert_eq!(cfg.active_playset().unwrap().id, id1);
+
+        cfg.delete_playset(&id1).unwrap();
+        assert!(cfg.is_vanilla());
+        assert!(cfg.active_playset_id.is_none());
+
+        // Activate id2 then delete with FirstRemainingOrVanilla -> falls back to id_clone
+        cfg.set_active_playset(Some(&id2)).unwrap();
+        cfg.delete_playset_with_fallback(&id2, DeleteActiveFallback::FirstRemainingOrVanilla)
+            .unwrap();
+        assert_eq!(cfg.active_playset_id.as_deref(), Some(id_clone.as_str()));
+    }
+
+    #[test]
+    fn store_roundtrip_and_corruption_bak_recovery() {
+        let dir = TempDir::new().unwrap();
+        let paths = DataPaths::from_root(dir.path().join("WT-Wingman-Data"));
+        paths.ensure_dirs().unwrap();
+
+        let mut store = ConfigStore::open(paths.clone()).unwrap();
+        assert!(store.notices().is_empty());
+
+        // First save creates settings.toml
+        let ps_id = store
+            .syncable
+            .create_playset("默认配置")
+            .unwrap()
+            .id
+            .clone();
+        store.syncable.set_active_playset(Some(&ps_id)).unwrap();
+        store.syncable.language = Language::EnUs;
+        store.local.game_dir = Some(PathBuf::from(r"D:\Games\War Thunder"));
+        store.local.upsert_known_game_dir(DetectedGameDirRecord {
+            path: PathBuf::from(r"D:\Games\War Thunder"),
+            source: GameDirSource::Steam,
+            version: Some("2.59.0.73".into()),
+            last_verified_at: Some(1_700_000_000),
+        });
+        store.library.upsert_loc(LocModRecord {
+            id: "loc-newzh".into(),
+            display_name: "现实名称新改进汉化".into(),
+            stored_path: paths.loc_overlays_dir().join("loc-newzh"),
+            byte_size: 292_405,
+            imported_at: 1_700_000_000,
+            paradigm: LocParadigm::ModularBlkOverlay,
+            target_csv_files: vec!["units.csv".into(), "menu.csv".into()],
+            entry_count: 15_000,
+            modular_blk_files: vec!["NewZh/NewZh_units.csv".into()],
+            pack_json_name: None,
+            pack_json_kind: None,
+        });
+        store
+            .ledger
+            .record_entry(DeployedEntry {
+                relative_path: PathBuf::from("lang/NewZh/NewZh_units.csv"),
+                surface: ManagedSurface::Lang,
+                mod_id: "loc-newzh".into(),
+                method: DeployMethod::Copy,
+                byte_size: 659_947,
+                deployed_at: 1_700_000_000,
+                is_dir: false,
+            })
+            .unwrap();
+        store.save_all().unwrap();
+
+        // Second save creates .bak of the first good state, then saves updated language
+        store.syncable.language = Language::ZhCn;
+        store.save_settings().unwrap();
+        assert!(atomic::backup_path_for(&paths.settings_file()).exists());
+
+        // Corrupt settings.toml on disk
+        fs::write(paths.settings_file(), b"this is = [not valid toml!!!").unwrap();
+
+        // Re-open should quarantine corrupted file and recover from .bak (which had EnUs)
+        let reopened = ConfigStore::open(paths.clone()).unwrap();
+        assert_eq!(reopened.notices().len(), 1);
+        assert!(matches!(
+            &reopened.notices()[0],
+            StoreNotice::RecoveredFromBackup { quarantined_to, .. } if quarantined_to.exists()
+        ));
+        assert_eq!(reopened.syncable.language, Language::EnUs);
+        assert_eq!(
+            reopened.syncable.active_playset_id.as_deref(),
+            Some(ps_id.as_str())
+        );
+        assert_eq!(reopened.library.locs.len(), 1);
+        assert_eq!(reopened.ledger.entries.len(), 1);
+
+        // Corrupt library.json when no .bak exists -> ResetToDefault
+        fs::write(paths.library_file(), b"{broken json").unwrap();
+        let reopened2 = ConfigStore::open(paths).unwrap();
+        assert!(reopened2.library.locs.is_empty());
+        assert!(matches!(
+            reopened2.notices().first(),
+            Some(StoreNotice::ResetToDefault { .. })
+        ));
+    }
+
+    #[test]
+    fn ledger_rejects_path_traversal_and_computes_stale_entries() {
+        let mut ledger = DeploymentLedger::default();
+        assert!(matches!(
+            ledger.record_entry(DeployedEntry {
+                relative_path: PathBuf::from("../outside.txt"),
+                surface: ManagedSurface::UserSkins,
+                mod_id: "m1".into(),
+                method: DeployMethod::Copy,
+                byte_size: 10,
+                deployed_at: 0,
+                is_dir: false,
+            }),
+            Err(ConfigError::UnsafeRelativePath(_))
+        ));
+        assert!(matches!(
+            ledger.record_entry(DeployedEntry {
+                relative_path: PathBuf::from(r"C:\Windows\System32\evil.dll"),
+                surface: ManagedSurface::UserSkins,
+                mod_id: "m1".into(),
+                method: DeployMethod::Copy,
+                byte_size: 10,
+                deployed_at: 0,
+                is_dir: false,
+            }),
+            Err(ConfigError::UnsafeRelativePath(_))
+        ));
+
+        ledger
+            .record_entry(DeployedEntry {
+                relative_path: PathBuf::from("sound/mod/crew.bank"),
+                surface: ManagedSurface::SoundMod,
+                mod_id: "s1".into(),
+                method: DeployMethod::Hardlink,
+                byte_size: 1024,
+                deployed_at: 1,
+                is_dir: false,
+            })
+            .unwrap();
+        ledger
+            .record_entry(DeployedEntry {
+                relative_path: PathBuf::from("sound/mod/weapons.bank"),
+                surface: ManagedSurface::SoundMod,
+                mod_id: "s2".into(),
+                method: DeployMethod::Hardlink,
+                byte_size: 2048,
+                deployed_at: 1,
+                is_dir: false,
+            })
+            .unwrap();
+
+        assert!(ledger.is_managed_path(Path::new("sound/mod/CREW.BANK")));
+        let desired = BTreeSet::from([PathBuf::from("sound/mod/crew.bank")]);
+        let stale = ledger.stale_entries(&desired);
+        assert_eq!(stale.len(), 1);
+        assert_eq!(
+            stale[0].relative_path,
+            PathBuf::from("sound/mod/weapons.bank")
+        );
+
+        // Entering Vanilla (empty desired set) removes all WT-Wingman-managed paths
+        assert_eq!(ledger.stale_entries(&BTreeSet::new()).len(), 2);
+    }
+
+    #[test]
+    fn app_settings_projection_and_library_pruning() {
+        let dir = TempDir::new().unwrap();
+        let paths = DataPaths::from_root(dir.path().join("WT-Wingman-Data"));
+        let mut store = ConfigStore::open(paths.clone()).unwrap();
+
+        let ps_id = store
+            .syncable
+            .create_playset("混合播放集")
+            .unwrap()
+            .id
+            .clone();
+
+        // Register all 4 mod types with only real extractable metadata
+        store.library.upsert_skin(SkinRecord {
+            id: "skin-1".into(),
+            display_name: "安洁丽娜J35".into(),
+            stored_path: paths.skins_dir().join("skin-1"),
+            byte_size: 42_000,
+            imported_at: 1_700_000_000,
+            vehicle_ids: vec!["j_35d".into()],
+            blk_files: vec!["j_35d.blk".into()],
+            missing_textures: vec![],
+        });
+        store.library.upsert_sound(SoundModRecord {
+            id: "snd-1".into(),
+            display_name: "PLA风格语音包".into(),
+            stored_path: paths.sounds_dir().join("snd-1"),
+            byte_size: 120_000,
+            imported_at: 1_700_000_000,
+            bank_files: vec!["_crew_dialogs_ground_zh.bank".into()],
+            domain_tags: vec![SoundDomainTag::Crew],
+        });
+        store.library.upsert_sight(SightRecord {
+            id: "sight-1".into(),
+            display_name: "松松的瞄具".into(),
+            stored_path: paths.sights_dir().join("sight-1"),
+            byte_size: 8_000,
+            imported_at: 1_700_000_000,
+            blk_files: vec!["universal.blk".into()],
+            scope: SightScope::AllTanks,
+        });
+        store.library.upsert_loc(LocModRecord {
+            id: "loc-1".into(),
+            display_name: "新改进汉化".into(),
+            stored_path: paths.loc_overlays_dir().join("loc-1.json"),
+            byte_size: 200_000,
+            imported_at: 1_700_000_000,
+            paradigm: LocParadigm::ModularBlkOverlay,
+            target_csv_files: vec!["units.csv".into()],
+            entry_count: 1000,
+            modular_blk_files: vec!["NewZh/NewZh_units.csv".into()],
+            pack_json_name: None,
+            pack_json_kind: None,
+        });
+        assert_eq!(store.library.total_byte_size(), 370_000);
+
+        {
+            let ps = store.syncable.get_playset_mut(&ps_id).unwrap();
+            ps.set_skin_enabled("skin-1", true);
+            ps.set_skin_enabled("skin-missing", true);
+            ps.set_sound_enabled("snd-1", true);
+            ps.set_sight_enabled("sight-1", true);
+            ps.set_loc_enabled("loc-1", true);
+        }
+
+        // Prune removes stale references while preserving valid ones
+        store.prune_playsets_against_library();
+        assert_eq!(
+            store.syncable.get_playset(&ps_id).unwrap().enabled_skins,
+            vec!["skin-1"]
+        );
+
+        // AppSettings projection roundtrip
+        let mut settings = store.app_settings();
+        settings.language = Language::EnUs;
+        settings.deploy_strategy = DeployStrategy::AlwaysCopy;
+        settings.active_playset_id = Some(ps_id.clone());
+        settings.backup_dir = dir.path().join("CustomData");
+        store.apply_app_settings(settings.clone()).unwrap();
+        assert_eq!(store.app_settings(), settings);
+        assert!(!store.syncable.is_vanilla());
+    }
+}

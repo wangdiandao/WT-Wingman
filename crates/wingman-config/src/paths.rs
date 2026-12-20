@@ -1,0 +1,168 @@
+use std::path::{Path, PathBuf};
+
+/// Environment variable overriding the WT-Wingman data directory.
+pub const DATA_DIR_ENV: &str = "WT_WINGMAN_DATA_DIR";
+
+/// Default folder name under the application executable directory for release builds.
+pub const DEFAULT_DATA_DIR_NAME: &str = "WT-Wingman-Data";
+
+/// Default folder name under the application executable directory for debug builds.
+pub const DEBUG_DATA_DIR_NAME: &str = "WT-Wingman-dev";
+
+/// Resolved directory layout for WT-Wingman persistent state, managed mod library, and backups.
+///
+/// By default, all data lives under the application install directory
+/// (`<exe_dir>/WT-Wingman-Data`, or `<exe_dir>/WT-Wingman-dev` in debug builds)
+/// with `library/` and `backups/` subdirectories inside, and can be overridden via
+/// `--data-dir`, `WT_WINGMAN_DATA_DIR`, or user customization (`backup_dir`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DataPaths {
+    root: PathBuf,
+}
+
+impl DataPaths {
+    /// Creates a [`DataPaths`] rooted at the given directory.
+    pub fn from_root(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+
+    /// Resolves the default data directory relative to an application install directory (`exe_dir`).
+    ///
+    /// Resolution priority:
+    /// 1. Explicit `cli_override` (from `--data-dir`)
+    /// 2. `WT_WINGMAN_DATA_DIR` environment variable (if non-empty)
+    /// 3. `<exe_dir>/data` when a `.portable` marker file exists in `exe_dir`
+    /// 4. `<exe_dir>/WT-Wingman-dev` when `debug_isolation` is `true`
+    /// 5. `<exe_dir>/WT-Wingman-Data`
+    pub fn resolve_with_exe_dir(
+        exe_dir: &Path,
+        cli_override: Option<&Path>,
+        env_override: Option<&str>,
+        debug_isolation: bool,
+    ) -> Self {
+        if let Some(dir) = cli_override {
+            return Self::from_root(dir);
+        }
+        if let Some(env_dir) = env_override.map(str::trim).filter(|s| !s.is_empty()) {
+            return Self::from_root(PathBuf::from(env_dir));
+        }
+        if exe_dir.join(".portable").exists() {
+            return Self::from_root(exe_dir.join("data"));
+        }
+        let folder = if debug_isolation {
+            DEBUG_DATA_DIR_NAME
+        } else {
+            DEFAULT_DATA_DIR_NAME
+        };
+        Self::from_root(exe_dir.join(folder))
+    }
+
+    /// Resolves the default data directory using the current executable directory
+    /// and the `WT_WINGMAN_DATA_DIR` environment variable.
+    pub fn resolve_default(cli_override: Option<&Path>) -> Self {
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("."));
+        let env_val = std::env::var(DATA_DIR_ENV).ok();
+        Self::resolve_with_exe_dir(
+            &exe_dir,
+            cli_override,
+            env_val.as_deref(),
+            cfg!(debug_assertions),
+        )
+    }
+
+    /// Returns the default `backup_dir` under the current application install directory.
+    pub fn default_backup_dir() -> PathBuf {
+        Self::resolve_default(None).root
+    }
+
+    /// Root data directory (also used as default `backup_dir`).
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Syncable configuration file (`settings.toml`).
+    pub fn settings_file(&self) -> PathBuf {
+        self.root.join("settings.toml")
+    }
+
+    /// Local-machine configuration file (`local.toml`).
+    pub fn local_config_file(&self) -> PathBuf {
+        self.root.join("local.toml")
+    }
+
+    /// Managed mod library index (`library.json`).
+    pub fn library_file(&self) -> PathBuf {
+        self.root.join("library.json")
+    }
+
+    /// Deployment ledger file (`ledger.json`).
+    pub fn ledger_file(&self) -> PathBuf {
+        self.root.join("ledger.json")
+    }
+
+    /// Managed mod asset library root (`<root>/library`).
+    pub fn library_dir(&self) -> PathBuf {
+        self.root.join("library")
+    }
+
+    /// Managed skins storage directory (`<root>/library/skins`).
+    pub fn skins_dir(&self) -> PathBuf {
+        self.library_dir().join("skins")
+    }
+
+    /// Managed sound mods storage directory (`<root>/library/sounds`).
+    pub fn sounds_dir(&self) -> PathBuf {
+        self.library_dir().join("sounds")
+    }
+
+    /// Managed sights storage directory (`<root>/library/sights`).
+    pub fn sights_dir(&self) -> PathBuf {
+        self.library_dir().join("sights")
+    }
+
+    /// Managed declarative localization overlays (`<root>/library/loc_overlays`).
+    pub fn loc_overlays_dir(&self) -> PathBuf {
+        self.library_dir().join("loc_overlays")
+    }
+
+    /// Immutable snapshots of official `lang/*.csv` base files (`<root>/library/loc_base`).
+    pub fn loc_base_dir(&self) -> PathBuf {
+        self.library_dir().join("loc_base")
+    }
+
+    /// Backups directory (`<root>/backups`).
+    pub fn backups_dir(&self) -> PathBuf {
+        self.root.join("backups")
+    }
+
+    /// Ensures the root, `library/*`, and `backups/` directories exist on disk.
+    pub fn ensure_dirs(&self) -> Result<(), crate::ConfigError> {
+        for dir in [
+            self.root.clone(),
+            self.library_dir(),
+            self.skins_dir(),
+            self.sounds_dir(),
+            self.sights_dir(),
+            self.loc_overlays_dir(),
+            self.loc_base_dir(),
+            self.backups_dir(),
+        ] {
+            std::fs::create_dir_all(&dir).map_err(|e| crate::ConfigError::io(&dir, e))?;
+        }
+        Ok(())
+    }
+}
+
+/// Computes standard `library/` and `backups/` subdirectories for a user-customized `backup_dir`.
+pub fn library_dir_for(backup_dir: &Path) -> PathBuf {
+    backup_dir.join("library")
+}
+
+/// Computes the `backups/` subdirectory for a user-customized `backup_dir`.
+pub fn backups_dir_for(backup_dir: &Path) -> PathBuf {
+    backup_dir.join("backups")
+}

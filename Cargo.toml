@@ -2,6 +2,8 @@
 resolver = "3"
 members = [
     "crates/wingman-app",
+    "crates/wingman-config",
+    "crates/wingman-loc",
 ]
 
 [workspace.package]
@@ -23,6 +25,13 @@ gpui-material = { version = "=0.7.0", features = ["disclosure", "dynamic-color",
 gpui-material-symbols = { version = "0.3.0", default-features = false, features = ["embed-assets"] }
 gpui_platform = { version = "=0.3.0", default-features = false, features = ["font-kit", "x11", "wayland", "runtime_shaders"] }
 rust-i18n = "4.2"
+encoding_rs = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+thiserror = "2"
+toml = "0.8"
+wingman-config = { path = "crates/wingman-config" }
 
 [profile.release]
 lto = "thin"
