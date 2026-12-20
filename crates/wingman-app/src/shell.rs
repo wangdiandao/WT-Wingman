@@ -300,12 +300,6 @@ impl AppShell {
                     });
                 })
             },
-            on_vanilla_guard: {
-                let weak = weak_shell.clone();
-                Rc::new(move |window, cx| {
-                    let _ = weak.update(cx, |shell, cx| shell.show_vanilla_guard(window, cx));
-                })
-            },
         };
 
         let manage = cx.new({
@@ -467,23 +461,6 @@ impl AppShell {
         let msg = message.into();
         self.snackbar.update(cx, |host, cx| {
             host.replace(Snackbar::new(msg), window, cx);
-        });
-    }
-
-    fn show_vanilla_guard(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let weak = cx.entity().downgrade();
-        let sb = Snackbar::new(rust_i18n::t!("playset.vanilla_guard_toast").into_owned())
-            .action(
-                rust_i18n::t!("playset.new_action").into_owned(),
-                move |window, cx| {
-                    let _ = weak.update(cx, |shell, cx| {
-                        shell.open_create_playset_dialog(CreatePlaysetOrigin::Manage, window, cx);
-                    });
-                },
-            )
-            .timeout(Some(Duration::from_secs(6)));
-        self.snackbar.update(cx, |host, cx| {
-            host.replace(sb, window, cx);
         });
     }
 
@@ -671,7 +648,6 @@ impl AppShell {
             (s.core_handle(), s.manage_playset_id().map(str::to_owned))
         };
         let Some(playset_id) = target_playset_id else {
-            self.show_vanilla_guard(window, cx);
             return;
         };
         let store = self.store.clone();

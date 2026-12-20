@@ -342,20 +342,24 @@ mod tests {
 
             ps.reorder_locs(&["loc-custom".into(), "loc-newzh".into()]);
             assert_eq!(ps.enabled_locs, vec!["loc-custom", "loc-newzh"]);
+
+            ps.set_hangar_enabled("hangar-island", true);
+            ps.set_mission_enabled("mission-polygon", true);
+            assert_eq!(ps.enabled_hangar.as_deref(), Some("hangar-island"));
+            assert_eq!(ps.enabled_missions, vec!["mission-polygon"]);
         }
 
-        // Clone playset preserves contents & order
+        // Clone playset preserves contents & order (including hangar & missions)
         let id_clone = cfg.clone_playset(&id1, "空战备份").unwrap().id.clone();
         assert_ne!(id_clone, id1);
+        let cloned = cfg.get_playset(&id_clone).unwrap();
         assert_eq!(
-            cfg.get_playset(&id_clone).unwrap().enabled_sounds,
+            cloned.enabled_sounds,
             vec!["snd-chisa", "snd-pla", "snd-animals"]
         );
-        assert!(
-            cfg.get_playset(&id_clone)
-                .unwrap()
-                .is_sound_bank_disabled("snd-chisa", "tanks_weapons.bank")
-        );
+        assert!(cloned.is_sound_bank_disabled("snd-chisa", "tanks_weapons.bank"));
+        assert_eq!(cloned.enabled_hangar.as_deref(), Some("hangar-island"));
+        assert_eq!(cloned.enabled_missions, vec!["mission-polygon"]);
 
         // Rename playset
         cfg.rename_playset(&id2, "陆战历史").unwrap();

@@ -8,12 +8,14 @@
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
+use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Anchor, AnyElement, App, AppContext as _, Bounds, Context, CursorStyle, Entity,
-    InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, Render, ScrollHandle,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+    Anchor, Animation, AnimationExt as _, AnyElement, App, AppContext as _, Bounds, Context,
+    CursorStyle, ElementId, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    Pixels, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window, div,
+    px,
 };
 use gpui_material::theme::{ColorRole, CornerRole, LogicalEdges};
 use gpui_material::{
@@ -42,6 +44,12 @@ const GRID_CARD_INNER_HEIGHT_PX: f32 = 102.0;
 const SOUND_ROW_HEIGHT_PX: f32 = 64.0;
 /// Inner height of every sound `Card::elevated` (`62px` inner + `2px` card border = `64px` total).
 const SOUND_ROW_INNER_HEIGHT_PX: f32 = 62.0;
+/// Vertical gap between consecutive sound rows (`8px`).
+const SOUND_ROW_GAP_PX: f32 = 8.0;
+/// Exact vertical pixel pitch between consecutive enabled sound rows (`64px + 8px = 72px`).
+pub const SOUND_ROW_PITCH_PX: f32 = SOUND_ROW_HEIGHT_PX + SOUND_ROW_GAP_PX;
+/// Smooth slide-transition duration for displaced non-dragged sound cards during live reordering.
+const SOUND_SLIDE_DURATION: Duration = Duration::from_millis(200);
 /// Fallback floating drag card width when row bounds have not yet been measured.
 const SOUND_DRAG_PREVIEW_FALLBACK_WIDTH_PX: f32 = 640.0;
 /// Small forgiving vertical margin below the last enabled sound row before the disabled section
@@ -82,6 +90,39 @@ pub fn apply_live_sound_reorder(
     let moved = preview_order.remove(current_index);
     preview_order.insert(clamped_target, moved);
     true
+}
+
+/// Computes vertical slide-animation start offsets (`start_dy` in logical pixels) for every
+/// non-dragged enabled sound card whose slot index changed between `old_order` and `new_order`.
+///
+/// - Positive `start_dy` means the card moved **upward** (`old_idx > new_idx`) and glides from
+///   `+start_dy` up to `0px`.
+/// - Negative `start_dy` means the card moved **downward** (`old_idx < new_idx`) and glides from
+///   `-|start_dy|` down to `0px`.
+/// - The `dragged_id` card itself is never included.
+pub fn compute_sound_slide_offsets(
+    old_order: &[String],
+    new_order: &[String],
+    dragged_id: &str,
+) -> HashMap<String, f32> {
+    let old_positions: HashMap<&str, usize> = old_order
+        .iter()
+        .enumerate()
+        .map(|(idx, id)| (id.as_str(), idx))
+        .collect();
+    let mut offsets = HashMap::new();
+    for (new_idx, id) in new_order.iter().enumerate() {
+        if id == dragged_id {
+            continue;
+        }
+        if let Some(&old_idx) = old_positions.get(id.as_str())
+            && old_idx != new_idx
+        {
+            let start_dy = (old_idx as f32 - new_idx as f32) * SOUND_ROW_PITCH_PX;
+            offsets.insert(id.clone(), start_dy);
+        }
+    }
+    offsets
 }
 
 /// Resolves which enabled sound slot index `cursor_y` targets from prepainted enabled row bounds.
@@ -264,14 +305,11 @@ pub struct ManageCallbacks {
     pub on_reveal_mod: RevealModFn,
     /// Request confirmation to delete a mod from library (`kind`, `id`, `display_name`).
     pub on_delete_mod: DeleteModFn,
-    /// Invoked when clicking a mod switch while in Vanilla mode.
-    pub on_vanilla_guard: ManageActionFn,
 }
 
 #[derive(Debug, Clone, Copy)]
 struct CardInteractionState {
-    is_vanilla: bool,
-    is_locked: bool,
+    is_read_only: bool,
     delete_disabled: bool,
 }
 
@@ -296,6 +334,11 @@ pub struct ManageView {
     pending_reorder: Option<(u64, Option<String>, Vec<String>)>,
     /// Prepainted bounds of enabled sound rows in current vertical slot order.
     enabled_row_bounds: Rc<RefCell<Vec<Bounds<Pixels>>>>,
+    /// Active vertical slide animations `(start_dy_px, generation)` for non-dragged sound cards
+    /// displaced during live drag reordering. Cleared when drag finishes so resting rows stay 0fps.
+    sound_slide_anims: HashMap<String, (f32, u64)>,
+    /// Monotonic counter bumped on each live slot shift so GPUI mounts a fresh slide animation.
+    sound_slide_gen: u64,
 }
 
 impl ManageView {
@@ -321,6 +364,8 @@ impl ManageView {
             drag_source_width: None,
             pending_reorder: None,
             enabled_row_bounds: Rc::new(RefCell::new(Vec::new())),
+            sound_slide_anims: HashMap::new(),
+            sound_slide_gen: 0,
         }
     }
 
@@ -330,6 +375,26 @@ impl ManageView {
         self.drag_original_order = None;
         self.drag_preview_order = None;
         self.drag_source_width = None;
+        self.sound_slide_anims.clear();
+    }
+
+    fn record_sound_slide_anims(
+        &mut self,
+        old_order: &[String],
+        new_order: &[String],
+        dragged_id: &str,
+    ) {
+        let offsets = compute_sound_slide_offsets(old_order, new_order, dragged_id);
+        if offsets.is_empty() {
+            return;
+        }
+        self.sound_slide_gen = self.sound_slide_gen.wrapping_add(1);
+        let generation = self.sound_slide_gen;
+        for (mod_id, start_dy) in offsets {
+            self.sound_slide_anims
+                .insert(mod_id, (start_dy, generation));
+        }
+        self.sound_slide_anims.remove(dragged_id);
     }
 
     fn begin_sound_drag(
@@ -346,6 +411,7 @@ impl ManageView {
         self.drag_preview_order = Some(enabled_ids);
         self.drag_source_width = row_width;
         self.pending_reorder = None;
+        self.sound_slide_anims.clear();
         cx.notify();
     }
 
@@ -360,21 +426,33 @@ impl ManageView {
         }
         match target_slot {
             Some(slot) => {
-                if let Some(preview) = self.drag_preview_order.as_mut()
-                    && apply_live_sound_reorder(preview, dragged_id, slot)
-                {
+                let mut next_orders = None;
+                if let Some(preview) = self.drag_preview_order.as_mut() {
+                    let old_order = preview.clone();
+                    if apply_live_sound_reorder(preview, dragged_id, slot) {
+                        next_orders = Some((old_order, preview.clone()));
+                    }
+                }
+                if let Some((old_order, new_order)) = next_orders {
+                    self.record_sound_slide_anims(&old_order, &new_order, dragged_id);
                     cx.notify();
                 }
             }
             None => {
                 // Cursor moved into the disabled-sounds section: revert preview back to original
                 // order so dragging onto disabled rows visually rejects and never commits.
+                let mut reverted_orders = None;
                 if let (Some(orig), Some(preview)) = (
                     self.drag_original_order.as_ref(),
                     self.drag_preview_order.as_mut(),
                 ) && preview != orig
                 {
+                    let old_order = preview.clone();
                     *preview = orig.clone();
+                    reverted_orders = Some((old_order, preview.clone()));
+                }
+                if let Some((old_order, new_order)) = reverted_orders {
+                    self.record_sound_slide_anims(&old_order, &new_order, dragged_id);
                     cx.notify();
                 }
             }
@@ -397,6 +475,7 @@ impl ManageView {
         let orig_order = self.drag_original_order.take();
         let preview_order = self.drag_preview_order.take();
         self.drag_source_width = None;
+        self.sound_slide_anims.clear();
 
         if let (Some(orig), Some(preview)) = (orig_order, preview_order)
             && let (Some(orig_idx), Some(final_idx)) = (
@@ -780,7 +859,7 @@ impl ManageView {
         }
 
         let card_bg = card_container_color(item.enabled, window, cx);
-        let can_drag = item.enabled && item.priority_index.is_some() && !state.is_locked;
+        let can_drag = item.enabled && item.priority_index.is_some() && !state.is_read_only;
         let meta_line = format!(
             "{} · {}",
             rust_i18n::t!("manage.sounds.banks_count", count = rec.bank_files.len()),
@@ -911,7 +990,28 @@ impl ManageView {
             );
         }
 
-        wrapper.child(card).into_any_element()
+        let row_body: AnyElement = if item.enabled
+            && !cx.reduce_motion()
+            && let Some(&(start_dy, generation)) = self.sound_slide_anims.get(&rec.id)
+            && start_dy.abs() > 0.5
+        {
+            let anim_id = ElementId::Name(format!("sound-slide-{}-{generation}", rec.id).into());
+            div()
+                .relative()
+                .w_full()
+                .h(px(SOUND_ROW_HEIGHT_PX))
+                .child(card)
+                .with_animation(
+                    anim_id,
+                    Animation::new(SOUND_SLIDE_DURATION).with_easing(gpui::ease_out_quint()),
+                    move |el, delta| el.top(px(start_dy * (1.0 - delta))),
+                )
+                .into_any_element()
+        } else {
+            card.into_any_element()
+        };
+
+        wrapper.child(row_body).into_any_element()
     }
 
     /// Sights Card: ONLY real fields (display name, .blk filename or count, real scope,
@@ -1172,7 +1272,6 @@ impl ManageView {
         let on_reveal = Rc::clone(&self.callbacks.on_reveal_mod);
         let on_delete = Rc::clone(&self.callbacks.on_delete_mod);
         let on_toggle = Rc::clone(&self.callbacks.on_toggle_mod);
-        let on_vanilla = Rc::clone(&self.callbacks.on_vanilla_guard);
 
         let id_reveal = mod_id.to_owned();
         let id_delete = mod_id.to_owned();
@@ -1222,11 +1321,9 @@ impl ManageView {
                     enabled,
                 )
                 .show_label(false)
-                .disabled(state.is_locked)
+                .disabled(state.is_read_only)
                 .on_change(move |checked, window, cx| {
-                    if state.is_vanilla {
-                        on_vanilla(window, cx);
-                    } else {
+                    if !state.is_read_only {
                         on_toggle(
                             kind,
                             id_toggle.clone(),
@@ -1254,6 +1351,7 @@ impl Render for ManageView {
         };
         let ov = &snap.overview;
         let is_viewing_vanilla = manage_playset_id.is_none();
+        let is_read_only = is_viewing_vanilla || is_locked;
         let has_game_dir = ov.game_dir.is_some();
         let game_running = ov.game_running;
         let filter = self.filter;
@@ -1266,9 +1364,9 @@ impl Render for ManageView {
         }
 
         // Guard against stuck placeholder state if an active drag ended outside the drop container
-        // or the view switched away / became locked while dragging.
+        // or the view switched away / became read-only while dragging.
         if self.drag_sound_id.is_some() {
-            if self.category != ManageCategory::Sounds || is_locked {
+            if self.category != ManageCategory::Sounds || is_read_only {
                 self.clear_sound_drag();
             } else if !cx.has_active_drag() {
                 self.finish_sound_drag(snap.revision, manage_playset_id.clone(), true, window, cx);
@@ -1305,9 +1403,8 @@ impl Render for ManageView {
                             .filter(|item| filter.matches(item.enabled))
                             .map(|item| {
                                 let state = CardInteractionState {
-                                    is_vanilla: is_viewing_vanilla,
-                                    is_locked,
-                                    delete_disabled: is_locked
+                                    is_read_only,
+                                    delete_disabled: is_read_only
                                         || (game_running
                                             && active_ids.contains(item.record.id.as_str())),
                                 };
@@ -1375,9 +1472,8 @@ impl Render for ManageView {
                 for id in &display_enabled_ids {
                     if let Some(item) = enabled_by_id.get(id.as_str()) {
                         let state = CardInteractionState {
-                            is_vanilla: is_viewing_vanilla,
-                            is_locked,
-                            delete_disabled: is_locked
+                            is_read_only,
+                            delete_disabled: is_read_only
                                 || (game_running && active_ids.contains(item.record.id.as_str())),
                         };
                         enabled_rows.push(self.render_sound_row(
@@ -1393,9 +1489,8 @@ impl Render for ManageView {
                 let mut disabled_rows = Vec::with_capacity(disabled_items.len());
                 for item in disabled_items {
                     let state = CardInteractionState {
-                        is_vanilla: is_viewing_vanilla,
-                        is_locked,
-                        delete_disabled: is_locked
+                        is_read_only,
+                        delete_disabled: is_read_only
                             || (game_running && active_ids.contains(item.record.id.as_str())),
                     };
                     disabled_rows.push(self.render_sound_row(
@@ -1440,9 +1535,8 @@ impl Render for ManageView {
                             .filter(|item| filter.matches(item.enabled))
                             .map(|item| {
                                 let state = CardInteractionState {
-                                    is_vanilla: is_viewing_vanilla,
-                                    is_locked,
-                                    delete_disabled: is_locked
+                                    is_read_only,
+                                    delete_disabled: is_read_only
                                         || (game_running
                                             && active_ids.contains(item.record.id.as_str())),
                                 };
@@ -1473,9 +1567,8 @@ impl Render for ManageView {
                             .filter(|item| filter.matches(item.enabled))
                             .map(|item| {
                                 let state = CardInteractionState {
-                                    is_vanilla: is_viewing_vanilla,
-                                    is_locked,
-                                    delete_disabled: is_locked
+                                    is_read_only,
+                                    delete_disabled: is_read_only
                                         || (game_running
                                             && active_ids.contains(item.record.id.as_str())),
                                 };
@@ -1500,9 +1593,8 @@ impl Render for ManageView {
                             .filter(|item| filter.matches(item.enabled))
                             .map(|item| {
                                 let state = CardInteractionState {
-                                    is_vanilla: is_viewing_vanilla,
-                                    is_locked,
-                                    delete_disabled: is_locked
+                                    is_read_only,
+                                    delete_disabled: is_read_only
                                         || (game_running
                                             && active_hangar_id == Some(item.record.id.as_str())),
                                 };
@@ -1533,9 +1625,8 @@ impl Render for ManageView {
                             .filter(|item| filter.matches(item.enabled))
                             .map(|item| {
                                 let state = CardInteractionState {
-                                    is_vanilla: is_viewing_vanilla,
-                                    is_locked,
-                                    delete_disabled: is_locked
+                                    is_read_only,
+                                    delete_disabled: is_read_only
                                         || (game_running
                                             && active_ids.contains(item.record.id.as_str())),
                                 };
@@ -1629,18 +1720,18 @@ impl Render for ManageView {
                         .w_full()
                         .flex()
                         .flex_col()
-                        .gap(px(8.))
+                        .gap(px(SOUND_ROW_GAP_PX))
                         .when(has_enabled, |col| {
                             let enabled_list = div()
                                 .w_full()
                                 .flex()
                                 .flex_col()
-                                .gap(px(8.))
+                                .gap(px(SOUND_ROW_GAP_PX))
                                 .on_children_prepainted(move |bounds, _, _| {
                                     *row_bounds_for_prepaint.borrow_mut() = bounds;
                                 })
                                 .id("sounds-enabled-list")
-                                .when(!is_locked, |list| {
+                                .when(!is_read_only, |list| {
                                     list.can_drop(|any, _, _| any.is::<DraggedSound>())
                                         .on_drag_move::<DraggedSound>(move |event, window, cx| {
                                             cx.set_active_drag_cursor_style(

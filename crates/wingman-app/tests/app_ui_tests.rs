@@ -24,13 +24,16 @@ use wingman_app::components::import_sheet::{
 };
 use wingman_app::components::playset_menu::PLAYSET_MENU_WIDTH_PX;
 use wingman_app::features::home::format_version_badge;
-use wingman_app::features::manage::{apply_live_sound_reorder, resolve_sound_drag_slot};
+use wingman_app::features::manage::{
+    SOUND_ROW_PITCH_PX, apply_live_sound_reorder, compute_sound_slide_offsets,
+    resolve_sound_drag_slot,
+};
 use wingman_app::icons::{symbol_icon, symbol_icon_filled};
 use wingman_app::store::{commit_import_on_core, format_bytes, sniff_on_core};
 use wingman_app::theme::{
     ACCENT_COLOR_PRESETS, RUNNING_HERO_CONTAINER_DARK_ARGB, RUNNING_HERO_CONTAINER_LIGHT_ARGB,
-    RUNNING_HERO_CONTENT_ARGB, argb_hsla, hero_card_idle_color_roles, hero_card_palette,
-    hero_card_palette_for_theme,
+    RUNNING_HERO_CONTENT_DARK_ARGB, RUNNING_HERO_CONTENT_LIGHT_ARGB, argb_hsla,
+    hero_card_idle_color_roles, hero_card_palette, hero_card_palette_for_theme,
 };
 use wingman_app::{
     AppLocale, AppShell, AppStore, ManageCategory, ManageTab, apply_locale, build_theme,
@@ -1026,10 +1029,19 @@ fn hero_card_palette_distinguishes_light_green_running_and_idle_states() {
         (ColorRole::SurfaceContainerHigh, ColorRole::OnSurface)
     );
 
-    let expected_content = argb_hsla(RUNNING_HERO_CONTENT_ARGB);
-    for (appearance, expected_bg_argb) in [
-        (WindowAppearance::Light, RUNNING_HERO_CONTAINER_LIGHT_ARGB),
-        (WindowAppearance::Dark, RUNNING_HERO_CONTAINER_DARK_ARGB),
+    for (appearance, expected_bg_argb, expected_fg_argb, min_lightness) in [
+        (
+            WindowAppearance::Light,
+            RUNNING_HERO_CONTAINER_LIGHT_ARGB,
+            RUNNING_HERO_CONTENT_LIGHT_ARGB,
+            0.75,
+        ),
+        (
+            WindowAppearance::Dark,
+            RUNNING_HERO_CONTAINER_DARK_ARGB,
+            RUNNING_HERO_CONTENT_DARK_ARGB,
+            0.55,
+        ),
     ] {
         let theme = build_theme(appearance);
         let running = hero_card_palette_for_theme(true, true, &theme);
@@ -1037,19 +1049,26 @@ fn hero_card_palette_distinguishes_light_green_running_and_idle_states() {
         let idle_unconfigured = hero_card_palette_for_theme(false, false, &theme);
 
         let expected_bg = argb_hsla(expected_bg_argb);
+        let expected_content = argb_hsla(expected_fg_argb);
         assert_eq!(
             running.container, expected_bg,
-            "running hero in {appearance:?} must use the crisp light-green container"
+            "running hero in {appearance:?} must use the soft sage light-green container"
         );
         assert_eq!(
             running.content, expected_content,
-            "running hero in {appearance:?} must use deep forest-green foreground"
+            "running hero in {appearance:?} must use deep forest charcoal foreground"
         );
+        assert_eq!(running.version_pill_bg, expected_content.opacity(0.14));
         assert_eq!(running.version_pill_fg, expected_content);
         assert!(
-            running.container.l > 0.70,
-            "running hero in {appearance:?} must be unmistakably light green (l > 0.70), got l={}",
+            running.container.l > min_lightness,
+            "running hero in {appearance:?} must stay clearly light green (l > {min_lightness}), got l={}",
             running.container.l
+        );
+        assert!(
+            running.container.s < 0.35,
+            "running hero in {appearance:?} must be soft and low-saturation (s < 0.35), got s={}",
+            running.container.s
         );
 
         let [_, r, g, b] = expected_bg_argb.to_be_bytes();
@@ -2669,6 +2688,190 @@ fn live_sound_reorder_helper_moves_enabled_only_and_rejects_disabled_zone() {
     assert_eq!(resolve_sound_drag_slot(&bounds, px(340.), true), None);
     // Without disabled section -> clamps gently to last enabled slot
     assert_eq!(resolve_sound_drag_slot(&bounds, px(340.), false), Some(2));
+}
+
+#[test]
+fn sound_reorder_slide_offsets_assign_exact_pitch_to_displaced_neighbors_only() {
+    assert_eq!(SOUND_ROW_PITCH_PX, 72.0);
+
+    // Dragging item "a" downward from slot 0 -> slot 2 displaces "b" (1->0) and "c" (2->1) upward
+    // by +1 row pitch (+72px start_dy -> slides to 0px), leaving untouched "d" and dragged "a" out.
+    let old_order = vec![
+        "a".to_owned(),
+        "b".to_owned(),
+        "c".to_owned(),
+        "d".to_owned(),
+    ];
+    let mut new_order = old_order.clone();
+    assert!(apply_live_sound_reorder(&mut new_order, "a", 2));
+    assert_eq!(new_order, vec!["b", "c", "a", "d"]);
+
+    let offsets_down = compute_sound_slide_offsets(&old_order, &new_order, "a");
+    assert_eq!(offsets_down.get("b"), Some(&SOUND_ROW_PITCH_PX));
+    assert_eq!(offsets_down.get("c"), Some(&SOUND_ROW_PITCH_PX));
+    assert_eq!(offsets_down.get("d"), None);
+    assert_eq!(offsets_down.get("a"), None);
+
+    // Dragging item "c" upward from slot 2 -> slot 0 displaces "a" (0->1) and "b" (1->2) downward
+    // by -1 row pitch (-72px start_dy -> slides down to 0px), leaving dragged "c" out.
+    let before_up = vec!["a".to_owned(), "b".to_owned(), "c".to_owned()];
+    let mut after_up = before_up.clone();
+    assert!(apply_live_sound_reorder(&mut after_up, "c", 0));
+    assert_eq!(after_up, vec!["c", "a", "b"]);
+
+    let offsets_up = compute_sound_slide_offsets(&before_up, &after_up, "c");
+    assert_eq!(offsets_up.get("a"), Some(&-SOUND_ROW_PITCH_PX));
+    assert_eq!(offsets_up.get("b"), Some(&-SOUND_ROW_PITCH_PX));
+    assert_eq!(offsets_up.get("c"), None);
+
+    // Reverting preview back to original order (e.g. cursor moved into disabled section) glides
+    // displaced non-dragged neighbors back cleanly too.
+    let revert_offsets = compute_sound_slide_offsets(&new_order, &old_order, "a");
+    assert_eq!(revert_offsets.get("b"), Some(&-SOUND_ROW_PITCH_PX));
+    assert_eq!(revert_offsets.get("c"), Some(&-SOUND_ROW_PITCH_PX));
+    assert_eq!(revert_offsets.get("d"), None);
+    assert_eq!(revert_offsets.get("a"), None);
+}
+
+#[gpui::test]
+fn manage_vanilla_mode_is_pure_read_only_without_guard_toast(cx: &mut TestAppContext) {
+    let temp = TempDir::new().unwrap();
+
+    let skin_dir = temp.path().join("VanillaReadOnlySkin");
+    write_file(
+        &skin_dir.join("j_35d.blk"),
+        b"name:t=\"user\"\nreplace_tex{\n from:t=\"a*\"\n to:t=\"a.dds\"\n}\n",
+    );
+    write_file(&skin_dir.join("a.dds"), b"SKIN_DATA");
+
+    let snd_dir = temp.path().join("VanillaReadOnlySound");
+    write_file(&snd_dir.join("aircraft_gui.bank"), b"SOUND_DATA");
+
+    let paths = DataPaths::from_root(temp.path().join("WT-Wingman-Data"));
+    let initial_store = open_idle_store(paths);
+
+    let (store, skin_id, snd_id) = cx.update(|cx| {
+        gpui_material::init(build_theme(WindowAppearance::Dark), cx);
+        set_reduce_motion_preference(ReduceMotionPreference::Reduce, cx);
+        apply_locale(AppLocale::ZhCn, cx);
+        let entity = cx.new(|_| initial_store);
+
+        // Stay in Vanilla (`manage_playset_id == None`) and import mods into the library
+        assert_eq!(entity.read(cx).manage_playset_id(), None);
+        let core = entity.read(cx).core_handle();
+        let opts = CommitImportOptions {
+            enable_in_active_playset: false,
+            ..Default::default()
+        };
+
+        let p_skin = sniff_on_core(&core, &skin_dir).unwrap();
+        let (r_skin, _) = commit_import_on_core(&core, &p_skin, vec![], opts.clone());
+        let skin_id = r_skin.unwrap().import_report.imported[0].id().to_owned();
+
+        let p_snd = sniff_on_core(&core, &snd_dir).unwrap();
+        let (r_snd, snap) = commit_import_on_core(&core, &p_snd, vec![], opts);
+        let snd_id = r_snd.unwrap().import_report.imported[0].id().to_owned();
+
+        entity.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+        (entity, skin_id, snd_id)
+    });
+
+    let store_for_window = store.clone();
+    let (handle, _) = cx.open_material_window(WindowOptions::default(), move |window, cx| {
+        cx.new(|cx| AppShell::new(store_for_window, window, cx))
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("sidebar-item-manage", cx);
+        window.render_frame(cx);
+
+        assert_eq!(store.read(cx).manage_playset_id(), None);
+
+        // 1. Skins in Vanilla: Switch & Delete are disabled; Reveal & Import remain enabled
+        let skin_switch = window.find(SharedString::from(format!("mod-switch-{skin_id}")));
+        let skin_del = window.find(SharedString::from(format!("mod-del-{skin_id}")));
+        let skin_reveal = window.find(SharedString::from(format!("mod-reveal-{skin_id}")));
+        let import_split = window.find("manage-import-split");
+
+        assert_eq!(
+            skin_switch.disabled(),
+            Some(true),
+            "Vanilla mode must disable mod Switch toggles"
+        );
+        assert_eq!(
+            skin_del.disabled(),
+            Some(true),
+            "Vanilla mode must disable mod Delete buttons"
+        );
+        assert_ne!(
+            skin_reveal.disabled(),
+            Some(true),
+            "Reveal in Explorer must remain enabled in Vanilla mode"
+        );
+        assert_ne!(
+            import_split.disabled(),
+            Some(true),
+            "Import controls must remain available in Vanilla mode"
+        );
+
+        // Clicking disabled Switch & Delete must NOT show any snackbar toast, dialog, or state change
+        window.click(SharedString::from(format!("mod-switch-{skin_id}")), cx);
+        window.click(SharedString::from(format!("mod-del-{skin_id}")), cx);
+        window.render_frame(cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find(("snackbar", 1usize)).is_none(),
+            "clicking a disabled Switch in Vanilla mode must NOT trigger a guard snackbar toast"
+        );
+        assert!(
+            window.try_find("delete-mod-dialog").is_none(),
+            "clicking a disabled Delete button in Vanilla mode must NOT open delete dialog"
+        );
+        assert_eq!(store.read(cx).manage_snapshot().skins.enabled_count, 0);
+
+        // 2. Sounds in Vanilla: Switch & Delete are disabled; Reveal stays enabled; click produces no toast
+        window.click((ElementId::from("manage-category-group"), "sounds"), cx);
+        window.render_frame(cx);
+
+        assert_eq!(
+            window
+                .find(SharedString::from(format!("mod-switch-{snd_id}")))
+                .disabled(),
+            Some(true),
+            "Vanilla mode must disable sound Switch toggles"
+        );
+        assert_eq!(
+            window
+                .find(SharedString::from(format!("mod-del-{snd_id}")))
+                .disabled(),
+            Some(true),
+            "Vanilla mode must disable sound Delete buttons"
+        );
+        assert_ne!(
+            window
+                .find(SharedString::from(format!("mod-reveal-{snd_id}")))
+                .disabled(),
+            Some(true),
+            "Reveal in Explorer must remain enabled for sounds in Vanilla mode"
+        );
+
+        window.click(SharedString::from(format!("mod-switch-{snd_id}")), cx);
+        window.render_frame(cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find(("snackbar", 1usize)).is_none(),
+            "clicking a disabled sound Switch in Vanilla mode must NOT trigger a toast"
+        );
+        assert_eq!(store.read(cx).manage_snapshot().sounds.enabled_count, 0);
+    })
+    .unwrap();
 }
 
 #[gpui::test]

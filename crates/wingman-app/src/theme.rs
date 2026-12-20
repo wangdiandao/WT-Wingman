@@ -49,14 +49,19 @@ pub const ACCENT_COLOR_PRESETS: [AccentColorPreset; 6] = [
     },
 ];
 
-/// Fresh light-green ("normal running") Home Hero Card background in light mode (`#B8F2CC`).
-pub const RUNNING_HERO_CONTAINER_LIGHT_ARGB: u32 = 0xFFB8_F2CC;
+/// Soft mist-sage light-green ("normal running") Home Hero Card background in light mode (`#C9E2D2`).
+pub const RUNNING_HERO_CONTAINER_LIGHT_ARGB: u32 = 0xFFC9_E2D2;
 
-/// Crisp soft mint light-green ("normal running") Home Hero Card background in dark mode (`#A6EBBF`).
-pub const RUNNING_HERO_CONTAINER_DARK_ARGB: u32 = 0xFFA6_EBBF;
+/// High-contrast deep forest charcoal foreground (`#163523`, ~9.5:1 WCAG AAA) on the light-mode
+/// running Hero Card.
+pub const RUNNING_HERO_CONTENT_LIGHT_ARGB: u32 = 0xFF16_3523;
 
-/// High-contrast deep forest-green foreground (`#0B3B1E`, WCAG AAA) on the light-green running card.
-pub const RUNNING_HERO_CONTENT_ARGB: u32 = 0xFF0B_3B1E;
+/// Soft muted sage light-green ("normal running") Home Hero Card background in dark mode (`#85B096`).
+pub const RUNNING_HERO_CONTAINER_DARK_ARGB: u32 = 0xFF85_B096;
+
+/// High-contrast deep forest charcoal foreground (`#0E2116`, ~6.9:1 WCAG AA+/AAA) on the dark-mode
+/// running Hero Card.
+pub const RUNNING_HERO_CONTENT_DARK_ARGB: u32 = 0xFF0E_2116;
 
 /// Neutral grey disabled trigger background on the light-green Home Hero Card in light mode.
 pub const HERO_DISABLED_TRIGGER_BG_LIGHT_ARGB: u32 = 0xFFCC_D1CE;
@@ -173,9 +178,10 @@ pub const fn hero_card_idle_color_roles(has_game_dir: bool) -> (ColorRole, Color
 
 /// Resolves light/dark-aware colors for the Home Hero Card from an explicit [`MaterialTheme`].
 ///
-/// - **Game running**: crisp light green ("normal running" status color — `#B8F2CC` light /
-///   `#A6EBBF` dark) paired with deep forest green (`#0B3B1E`) text and a crisp translucent
-///   dark-tinted version pill for WCAG AAA readability in both light and dark modes.
+/// - **Game running**: soft, low-saturation sage light-green ("normal running" status color —
+///   `#C9E2D2` with `#163523` foreground in light mode, `#85B096` with `#0E2116` foreground in
+///   dark mode) paired with a soft dark-tinted translucent version pill (`14%` opacity) for
+///   calm, glare-free readability in both themes.
 /// - **Idle with configured game directory**: steel-blue (`PrimaryContainer` / `OnPrimaryContainer`).
 /// - **Idle without configured game directory**: neutral surface (`SurfaceContainerHigh` / `OnSurface`).
 pub fn hero_card_palette_for_theme(
@@ -190,7 +196,11 @@ pub fn hero_card_palette_for_theme(
         } else {
             RUNNING_HERO_CONTAINER_LIGHT_ARGB
         });
-        let content = argb_hsla(RUNNING_HERO_CONTENT_ARGB);
+        let content = argb_hsla(if is_dark {
+            RUNNING_HERO_CONTENT_DARK_ARGB
+        } else {
+            RUNNING_HERO_CONTENT_LIGHT_ARGB
+        });
         return HeroCardPalette {
             container,
             content,

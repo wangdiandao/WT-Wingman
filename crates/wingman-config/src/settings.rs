@@ -213,8 +213,9 @@ impl SyncableConfig {
         Ok(ps)
     }
 
-    /// Clones an existing playset under a new unique name, preserving all enabled mods,
-    /// sound priority order, disabled sound banks, and localization order.
+    /// Clones an existing playset under a new unique name, preserving all enabled mods
+    /// (including hangar & missions), sound priority order, disabled sound banks, and
+    /// localization order.
     pub fn clone_playset(
         &mut self,
         source_id: &str,
@@ -232,6 +233,8 @@ impl SyncableConfig {
         cloned.disabled_sound_banks = source.disabled_sound_banks;
         cloned.enabled_sights = source.enabled_sights;
         cloned.enabled_locs = source.enabled_locs;
+        cloned.enabled_hangar = source.enabled_hangar;
+        cloned.enabled_missions = source.enabled_missions;
         self.playsets.push(cloned);
         Ok(self.playsets.last().expect("just pushed"))
     }
