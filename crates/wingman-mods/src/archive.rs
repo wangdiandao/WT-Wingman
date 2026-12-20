@@ -1,0 +1,889 @@
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::path::{Component, Path, PathBuf};
+
+use encoding_rs::GB18030;
+use serde::{Deserialize, Serialize};
+use tempfile::TempDir;
+use zip::ExtraField;
+
+use crate::error::{ModsError, SecurityViolation};
+
+/// Default maximum number of files extracted from a single archive.
+/// Must comfortably accommodate large sight packs such as `#7706` (4,103 `.blk` files).
+pub const DEFAULT_MAX_FILES: usize = 25_000;
+
+/// Default maximum total decompressed bytes allowed from a single archive (4 GiB).
+pub const DEFAULT_MAX_TOTAL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// Default maximum single-level nested archive unwrap depth.
+pub const DEFAULT_MAX_NESTED_DEPTH: usize = 1;
+
+const COPY_BUF_SIZE: usize = 64 * 1024;
+
+/// File extensions that must NEVER be extracted from community archives.
+pub const DANGEROUS_EXTENSIONS: &[&str] = &[
+    "exe", "dll", "bat", "cmd", "ps1", "vbs", "vbe", "msi", "msp", "scr", "com", "pif", "jar",
+    "wsf", "wsh",
+];
+
+/// Windows reserved device filenames (case-insensitive, with or without extension).
+const WINDOWS_RESERVED_NAMES: &[&str] = &[
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
+/// Detected input source format based on magic bytes or filesystem type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArchiveFormat {
+    Zip,
+    Rar,
+    SevenZip,
+    Directory,
+    SingleFile,
+}
+
+/// Security limits enforced during archive extraction and directory traversal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExtractBudget {
+    pub max_files: usize,
+    pub max_total_bytes: u64,
+    pub max_nested_depth: usize,
+}
+
+impl Default for ExtractBudget {
+    fn default() -> Self {
+        Self {
+            max_files: DEFAULT_MAX_FILES,
+            max_total_bytes: DEFAULT_MAX_TOTAL_BYTES,
+            max_nested_depth: DEFAULT_MAX_NESTED_DEPTH,
+        }
+    }
+}
+
+/// Single extracted or scanned file entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractedFile {
+    /// Forward-slash normalized relative path from `root_dir`.
+    pub relative_path: String,
+    /// Absolute or full path on disk.
+    pub disk_path: PathBuf,
+    /// File size in bytes.
+    pub byte_size: u64,
+}
+
+/// Materialized source ready for content-based sniffing or importing.
+///
+/// Keeps any temporary extraction directory alive until dropped.
+#[derive(Debug)]
+pub struct ExtractedSource {
+    _temp_dir: Option<TempDir>,
+    pub root_dir: PathBuf,
+    pub source_path: PathBuf,
+    pub format: ArchiveFormat,
+    pub files: Vec<ExtractedFile>,
+    pub stripped_executables: Vec<String>,
+    pub unwrapped_nested_archive: Option<String>,
+}
+
+impl ExtractedSource {
+    /// Total byte size across all extracted non-executable payload files.
+    #[must_use]
+    pub fn total_bytes(&self) -> u64 {
+        self.files.iter().map(|f| f.byte_size).sum()
+    }
+}
+
+/// Detects the source format using filesystem metadata and file magic bytes (never blindly trusting
+/// file extensions).
+pub fn detect_source_format(path: &Path) -> Result<ArchiveFormat, ModsError> {
+    if !path.exists() {
+        return Err(ModsError::NotFound(path.display().to_string()));
+    }
+    if path.is_dir() {
+        return Ok(ArchiveFormat::Directory);
+    }
+
+    let mut file = File::open(path).map_err(|e| ModsError::io(path, e))?;
+    let mut header = [0u8; 16];
+    let n = file.read(&mut header).map_err(|e| ModsError::io(path, e))?;
+    let sig = &header[..n];
+
+    if let Some(fmt) = detect_archive_magic(sig) {
+        return Ok(fmt);
+    }
+
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        let lower = ext.to_ascii_lowercase();
+        if matches!(lower.as_str(), "blk" | "csv" | "bank") {
+            return Ok(ArchiveFormat::SingleFile);
+        }
+    }
+
+    Err(ModsError::UnsupportedFormat(path.to_path_buf()))
+}
+
+/// Detects archive format purely from leading magic bytes.
+#[must_use]
+pub fn detect_archive_magic(bytes: &[u8]) -> Option<ArchiveFormat> {
+    // ZIP: PK\x03\x04 (local header), PK\x05\x06 (empty archive), PK\x07\x08 (spanned)
+    if bytes.len() >= 4
+        && (bytes.starts_with(b"PK\x03\x04")
+            || bytes.starts_with(b"PK\x05\x06")
+            || bytes.starts_with(b"PK\x07\x08"))
+    {
+        return Some(ArchiveFormat::Zip);
+    }
+
+    // RAR4: 52 61 72 21 1A 07 00
+    // RAR5: 52 61 72 21 1A 07 01 00
+    if bytes.len() >= 7
+        && bytes.starts_with(b"Rar!\x1A\x07")
+        && (bytes[6] == 0x00 || (bytes.len() >= 8 && bytes[6] == 0x01 && bytes[7] == 0x00))
+    {
+        return Some(ArchiveFormat::Rar);
+    }
+
+    // 7-Zip: 37 7A BC AF 27 1C
+    if bytes.len() >= 6 && bytes.starts_with(&[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C]) {
+        return Some(ArchiveFormat::SevenZip);
+    }
+
+    None
+}
+
+/// Returns `true` if `path` has a dangerous executable/script extension that must never be
+/// extracted.
+#[must_use]
+pub fn is_dangerous_executable(path: &str) -> bool {
+    let file_name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let Some((_, ext)) = file_name.rsplit_once('.') else {
+        return false;
+    };
+    DANGEROUS_EXTENSIONS
+        .iter()
+        .any(|bad| ext.eq_ignore_ascii_case(bad))
+}
+
+/// Returns `true` if an archive entry is OS metadata junk (`__MACOSX/`, `.DS_Store`, `desktop.ini`,
+/// `Thumbs.db`).
+#[must_use]
+pub fn is_ignored_metadata_path(normalized_rel: &str) -> bool {
+    let mut segments = normalized_rel.split('/').filter(|s| !s.is_empty());
+    let Some(first) = segments.next() else {
+        return true;
+    };
+    if first.eq_ignore_ascii_case("__MACOSX") {
+        return true;
+    }
+    let last = normalized_rel.rsplit('/').next().unwrap_or(normalized_rel);
+    last.eq_ignore_ascii_case(".DS_Store")
+        || last.eq_ignore_ascii_case("desktop.ini")
+        || last.eq_ignore_ascii_case("thumbs.db")
+        || last.starts_with("._")
+}
+
+/// Validates and normalizes an archive entry path against Zip-Slip, absolute paths, drive prefixes,
+/// NUL bytes, and Windows reserved device names.
+///
+/// Returns `Ok(None)` when the path should be silently ignored (empty, root `.`, or OS junk).
+pub fn sanitize_archive_path(raw: &str) -> Result<Option<(String, PathBuf)>, SecurityViolation> {
+    if raw.contains('\0') {
+        return Err(SecurityViolation::PathTraversal(raw.to_string()));
+    }
+
+    let unified = raw.replace('\\', "/");
+
+    // Reject leading slashes or UNC paths or Windows drive prefixes (e.g. `C:foo`, `/etc/passwd`)
+    if unified.starts_with('/') {
+        return Err(SecurityViolation::PathTraversal(raw.to_string()));
+    }
+    let bytes = unified.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Err(SecurityViolation::PathTraversal(raw.to_string()));
+    }
+
+    let mut clean_segments: Vec<String> = Vec::new();
+    for segment in unified.split('/') {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        if segment == ".." {
+            return Err(SecurityViolation::PathTraversal(raw.to_string()));
+        }
+        if segment.contains(':') {
+            return Err(SecurityViolation::PathTraversal(raw.to_string()));
+        }
+
+        // Check Windows reserved device names (including `CON.txt`, `nul.blk`, etc.).
+        let trimmed_check = segment.trim_end_matches(['.', ' ']);
+        let stem = trimmed_check.split('.').next().unwrap_or(trimmed_check);
+        if WINDOWS_RESERVED_NAMES
+            .iter()
+            .any(|res| stem.eq_ignore_ascii_case(res))
+        {
+            return Err(SecurityViolation::ReservedWindowsName(raw.to_string()));
+        }
+
+        clean_segments.push(segment.to_string());
+    }
+
+    if clean_segments.is_empty() {
+        return Ok(None);
+    }
+
+    let normalized = clean_segments.join("/");
+    if is_ignored_metadata_path(&normalized) {
+        return Ok(None);
+    }
+
+    let mut rel_path = PathBuf::new();
+    for seg in &clean_segments {
+        rel_path.push(seg);
+    }
+
+    // Double-check via Rust's own Path::components().
+    if rel_path.is_absolute()
+        || rel_path.components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+    {
+        return Err(SecurityViolation::PathTraversal(raw.to_string()));
+    }
+
+    Ok(Some((normalized, rel_path)))
+}
+
+/// Extracts or stages any supported input (`.zip`, `.rar`, `.7z`, raw directory, or single file)
+/// into a temporary workspace with all security guards and single-level nested archive unwrapping
+/// applied.
+pub fn extract_source(path: &Path, budget: ExtractBudget) -> Result<ExtractedSource, ModsError> {
+    let format = detect_source_format(path)?;
+    extract_source_inner(path, format, budget, 0)
+}
+
+fn extract_source_inner(
+    path: &Path,
+    format: ArchiveFormat,
+    budget: ExtractBudget,
+    depth: usize,
+) -> Result<ExtractedSource, ModsError> {
+    match format {
+        ArchiveFormat::Directory => scan_raw_directory(path, budget),
+        ArchiveFormat::SingleFile => stage_single_file(path),
+        ArchiveFormat::Zip | ArchiveFormat::Rar | ArchiveFormat::SevenZip => {
+            let temp_dir = TempDir::new().map_err(|e| ModsError::io(path, e))?;
+            let root = temp_dir.path().to_path_buf();
+
+            let mut stripped_executables = Vec::new();
+            let mut extracted_files = Vec::new();
+
+            match format {
+                ArchiveFormat::Zip => {
+                    extract_zip(
+                        path,
+                        &root,
+                        budget,
+                        &mut extracted_files,
+                        &mut stripped_executables,
+                    )?;
+                }
+                ArchiveFormat::Rar => {
+                    extract_rar(
+                        path,
+                        &root,
+                        budget,
+                        &mut extracted_files,
+                        &mut stripped_executables,
+                    )?;
+                }
+                ArchiveFormat::SevenZip => {
+                    extract_7z(
+                        path,
+                        &root,
+                        budget,
+                        &mut extracted_files,
+                        &mut stripped_executables,
+                    )?;
+                }
+                _ => unreachable!(),
+            }
+
+            extracted_files.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
+            stripped_executables.sort();
+
+            // Single-level nested archive inspection (e.g. `#9603` `莉莉丝文本包v1.0.zip` -> `莉莉丝文本包.zip` + README.txt)
+            if depth < budget.max_nested_depth && !has_direct_mod_payload(&extracted_files) {
+                let nested_archives: Vec<&ExtractedFile> = extracted_files
+                    .iter()
+                    .filter(|f| is_archive_file_by_magic(&f.disk_path))
+                    .collect();
+
+                if nested_archives.len() == 1 {
+                    let inner = nested_archives[0];
+                    let inner_name = inner.relative_path.clone();
+                    let inner_format = detect_source_format(&inner.disk_path)?;
+                    let mut inner_source =
+                        extract_source_inner(&inner.disk_path, inner_format, budget, depth + 1)?;
+                    inner_source.source_path = path.to_path_buf();
+                    inner_source.format = format;
+                    inner_source
+                        .stripped_executables
+                        .extend(stripped_executables);
+                    inner_source.stripped_executables.sort();
+                    inner_source.unwrapped_nested_archive = Some(inner_name);
+                    return Ok(inner_source);
+                }
+            }
+
+            Ok(ExtractedSource {
+                _temp_dir: Some(temp_dir),
+                root_dir: root,
+                source_path: path.to_path_buf(),
+                format,
+                files: extracted_files,
+                stripped_executables,
+                unwrapped_nested_archive: None,
+            })
+        }
+    }
+}
+
+fn has_direct_mod_payload(files: &[ExtractedFile]) -> bool {
+    files.iter().any(|f| {
+        let lower = f.relative_path.to_ascii_lowercase();
+        lower.ends_with(".blk")
+            || lower.ends_with(".bank")
+            || lower.ends_with(".dds")
+            || lower.ends_with(".tga")
+            || lower.ends_with(".csv")
+            || lower.ends_with("/pack.json")
+            || lower == "pack.json"
+    })
+}
+
+fn is_archive_file_by_magic(path: &Path) -> bool {
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 16];
+    let Ok(n) = f.read(&mut header) else {
+        return false;
+    };
+    detect_archive_magic(&header[..n]).is_some()
+}
+
+fn stage_single_file(path: &Path) -> Result<ExtractedSource, ModsError> {
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| ModsError::UnsupportedFormat(path.to_path_buf()))?;
+
+    let Some((normalized, rel_path)) = sanitize_archive_path(file_name)? else {
+        return Err(ModsError::UnsupportedFormat(path.to_path_buf()));
+    };
+
+    if is_dangerous_executable(&normalized) {
+        let temp_dir = TempDir::new().map_err(|e| ModsError::io(path, e))?;
+        return Ok(ExtractedSource {
+            root_dir: temp_dir.path().to_path_buf(),
+            _temp_dir: Some(temp_dir),
+            source_path: path.to_path_buf(),
+            format: ArchiveFormat::SingleFile,
+            files: Vec::new(),
+            stripped_executables: vec![normalized],
+            unwrapped_nested_archive: None,
+        });
+    }
+
+    let temp_dir = TempDir::new().map_err(|e| ModsError::io(path, e))?;
+    let dest = temp_dir.path().join(&rel_path);
+    let byte_size = fs::copy(path, &dest).map_err(|e| ModsError::io(path, e))?;
+
+    Ok(ExtractedSource {
+        root_dir: temp_dir.path().to_path_buf(),
+        _temp_dir: Some(temp_dir),
+        source_path: path.to_path_buf(),
+        format: ArchiveFormat::SingleFile,
+        files: vec![ExtractedFile {
+            relative_path: normalized,
+            disk_path: dest,
+            byte_size,
+        }],
+        stripped_executables: Vec::new(),
+        unwrapped_nested_archive: None,
+    })
+}
+
+fn scan_raw_directory(root: &Path, budget: ExtractBudget) -> Result<ExtractedSource, ModsError> {
+    let mut files = Vec::new();
+    let mut stripped_executables = Vec::new();
+    let mut total_bytes = 0u64;
+
+    walk_directory_safe(
+        root,
+        root,
+        budget,
+        &mut files,
+        &mut stripped_executables,
+        &mut total_bytes,
+    )?;
+
+    files.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
+    stripped_executables.sort();
+
+    Ok(ExtractedSource {
+        _temp_dir: None,
+        root_dir: root.to_path_buf(),
+        source_path: root.to_path_buf(),
+        format: ArchiveFormat::Directory,
+        files,
+        stripped_executables,
+        unwrapped_nested_archive: None,
+    })
+}
+
+fn walk_directory_safe(
+    root: &Path,
+    current: &Path,
+    budget: ExtractBudget,
+    files: &mut Vec<ExtractedFile>,
+    stripped_executables: &mut Vec<String>,
+    total_bytes: &mut u64,
+) -> Result<(), ModsError> {
+    let mut entries: Vec<PathBuf> = fs::read_dir(current)
+        .map_err(|e| ModsError::io(current, e))?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .collect();
+    entries.sort();
+
+    for path in entries {
+        let meta = fs::symlink_metadata(&path).map_err(|e| ModsError::io(&path, e))?;
+        if meta.file_type().is_symlink() {
+            return Err(SecurityViolation::SymlinkEscape(path.display().to_string()).into());
+        }
+
+        let rel = path
+            .strip_prefix(root)
+            .map_err(|_| SecurityViolation::PathTraversal(path.display().to_string()))?;
+        let rel_str = rel.to_string_lossy();
+        let Some((normalized, _)) = sanitize_archive_path(&rel_str)? else {
+            continue;
+        };
+
+        if meta.is_dir() {
+            walk_directory_safe(
+                root,
+                &path,
+                budget,
+                files,
+                stripped_executables,
+                total_bytes,
+            )?;
+        } else if meta.is_file() {
+            if is_dangerous_executable(&normalized) {
+                stripped_executables.push(normalized);
+                continue;
+            }
+            if files.len() + 1 > budget.max_files {
+                return Err(SecurityViolation::FileCountLimitExceeded {
+                    count: files.len() + 1,
+                    limit: budget.max_files,
+                }
+                .into());
+            }
+            let size = meta.len();
+            *total_bytes = total_bytes.saturating_add(size);
+            if *total_bytes > budget.max_total_bytes {
+                return Err(SecurityViolation::ByteBudgetExceeded {
+                    bytes: *total_bytes,
+                    limit: budget.max_total_bytes,
+                }
+                .into());
+            }
+            files.push(ExtractedFile {
+                relative_path: normalized,
+                disk_path: path,
+                byte_size: size,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Decodes a ZIP entry's filename with full encoding fallback:
+/// 1. Info-ZIP Unicode Path Extra Field (`0x7075`) with verified CRC-32
+/// 2. Strict UTF-8 (covers General Purpose Bit 11 UTF-8 and unflagged UTF-8)
+/// 3. `encoding_rs::GB18030` (covers Windows Explorer / Bandizip / 7-Zip Chinese ZIPs)
+fn decode_zip_entry_name<R: Read>(file: &zip::read::ZipFile<'_, R>) -> String {
+    let raw = file.name_raw();
+
+    for extra in file.extra_data_fields() {
+        if let ExtraField::UnicodePath(u) = extra
+            && let Ok(valid_bytes) = u.clone().unwrap_valid(raw)
+            && let Ok(utf8) = std::str::from_utf8(&valid_bytes)
+        {
+            return utf8.to_string();
+        }
+    }
+
+    if let Ok(utf8) = std::str::from_utf8(raw) {
+        return utf8.to_string();
+    }
+
+    let (decoded, _, _) = GB18030.decode(raw);
+    decoded.into_owned()
+}
+
+fn extract_zip(
+    archive_path: &Path,
+    dest_root: &Path,
+    budget: ExtractBudget,
+    extracted_files: &mut Vec<ExtractedFile>,
+    stripped_executables: &mut Vec<String>,
+) -> Result<(), ModsError> {
+    let file = File::open(archive_path).map_err(|e| ModsError::io(archive_path, e))?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|e| ModsError::ArchiveCorrupt {
+        path: archive_path.to_path_buf(),
+        message: e.to_string(),
+    })?;
+
+    let mut total_bytes = 0u64;
+
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).map_err(|e| ModsError::ArchiveCorrupt {
+            path: archive_path.to_path_buf(),
+            message: e.to_string(),
+        })?;
+
+        let decoded_name = decode_zip_entry_name(&entry);
+
+        if entry.is_symlink() {
+            return Err(SecurityViolation::SymlinkEscape(decoded_name).into());
+        }
+
+        let Some((normalized, rel_path)) = sanitize_archive_path(&decoded_name)? else {
+            continue;
+        };
+
+        if entry.is_dir() {
+            continue;
+        }
+
+        if is_dangerous_executable(&normalized) {
+            stripped_executables.push(normalized);
+            continue;
+        }
+
+        if extracted_files.len() + 1 > budget.max_files {
+            return Err(SecurityViolation::FileCountLimitExceeded {
+                count: extracted_files.len() + 1,
+                limit: budget.max_files,
+            }
+            .into());
+        }
+
+        // Pre-check declared size before allocating/extracting.
+        let declared_total = total_bytes.saturating_add(entry.size());
+        if declared_total > budget.max_total_bytes {
+            return Err(SecurityViolation::ByteBudgetExceeded {
+                bytes: declared_total,
+                limit: budget.max_total_bytes,
+            }
+            .into());
+        }
+
+        let out_path = dest_root.join(&rel_path);
+        if let Some(parent) = out_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| ModsError::io(parent, e))?;
+        }
+
+        let written = copy_bounded(
+            &mut entry,
+            &out_path,
+            &mut total_bytes,
+            budget.max_total_bytes,
+        )?;
+
+        extracted_files.push(ExtractedFile {
+            relative_path: normalized,
+            disk_path: out_path,
+            byte_size: written,
+        });
+    }
+
+    Ok(())
+}
+
+fn extract_rar(
+    archive_path: &Path,
+    dest_root: &Path,
+    budget: ExtractBudget,
+    extracted_files: &mut Vec<ExtractedFile>,
+    stripped_executables: &mut Vec<String>,
+) -> Result<(), ModsError> {
+    let mut cursor = unrar::Archive::new(archive_path)
+        .open_for_processing()
+        .map_err(|e| ModsError::ArchiveCorrupt {
+            path: archive_path.to_path_buf(),
+            message: e.to_string(),
+        })?;
+
+    let mut total_bytes = 0u64;
+
+    while let Some(header_cursor) = cursor
+        .read_header()
+        .map_err(|e| ModsError::ArchiveCorrupt {
+            path: archive_path.to_path_buf(),
+            message: e.to_string(),
+        })?
+    {
+        let entry = header_cursor.entry();
+        let raw_name = entry.filename.to_string_lossy().into_owned();
+        let is_dir = entry.is_directory();
+        let unpacked_size = entry.unpacked_size;
+        let file_attr = entry.file_attr;
+
+        // Detect Windows reparse point / Unix symlink attribute flags in RAR headers.
+        const WIN_REPARSE_POINT: u32 = 0x0400;
+        const UNIX_SYMLINK_MASK: u32 = 0o170000;
+        const UNIX_SYMLINK_VAL: u32 = 0o120000;
+        if (file_attr & WIN_REPARSE_POINT) != 0
+            || (file_attr > 0xFFFF && ((file_attr >> 16) & UNIX_SYMLINK_MASK) == UNIX_SYMLINK_VAL)
+        {
+            return Err(SecurityViolation::SymlinkEscape(raw_name).into());
+        }
+
+        let sanitized = sanitize_archive_path(&raw_name)?;
+        let Some((normalized, rel_path)) = sanitized else {
+            cursor = header_cursor
+                .skip()
+                .map_err(|e| ModsError::ArchiveCorrupt {
+                    path: archive_path.to_path_buf(),
+                    message: e.to_string(),
+                })?;
+            continue;
+        };
+
+        if is_dir {
+            cursor = header_cursor
+                .skip()
+                .map_err(|e| ModsError::ArchiveCorrupt {
+                    path: archive_path.to_path_buf(),
+                    message: e.to_string(),
+                })?;
+            continue;
+        }
+
+        if is_dangerous_executable(&normalized) {
+            stripped_executables.push(normalized);
+            cursor = header_cursor
+                .skip()
+                .map_err(|e| ModsError::ArchiveCorrupt {
+                    path: archive_path.to_path_buf(),
+                    message: e.to_string(),
+                })?;
+            continue;
+        }
+
+        if extracted_files.len() + 1 > budget.max_files {
+            return Err(SecurityViolation::FileCountLimitExceeded {
+                count: extracted_files.len() + 1,
+                limit: budget.max_files,
+            }
+            .into());
+        }
+
+        let projected = total_bytes.saturating_add(unpacked_size);
+        if projected > budget.max_total_bytes {
+            return Err(SecurityViolation::ByteBudgetExceeded {
+                bytes: projected,
+                limit: budget.max_total_bytes,
+            }
+            .into());
+        }
+
+        let out_path = dest_root.join(&rel_path);
+        if let Some(parent) = out_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| ModsError::io(parent, e))?;
+        }
+
+        cursor = header_cursor
+            .extract_to(&out_path)
+            .map_err(|e| ModsError::ArchiveCorrupt {
+                path: archive_path.to_path_buf(),
+                message: e.to_string(),
+            })?;
+
+        let actual_size = fs::metadata(&out_path)
+            .map(|m| m.len())
+            .unwrap_or(unpacked_size);
+        total_bytes = total_bytes.saturating_add(actual_size);
+        if total_bytes > budget.max_total_bytes {
+            let _ = fs::remove_file(&out_path);
+            return Err(SecurityViolation::ByteBudgetExceeded {
+                bytes: total_bytes,
+                limit: budget.max_total_bytes,
+            }
+            .into());
+        }
+
+        extracted_files.push(ExtractedFile {
+            relative_path: normalized,
+            disk_path: out_path,
+            byte_size: actual_size,
+        });
+    }
+
+    Ok(())
+}
+
+fn extract_7z(
+    archive_path: &Path,
+    dest_root: &Path,
+    budget: ExtractBudget,
+    extracted_files: &mut Vec<ExtractedFile>,
+    stripped_executables: &mut Vec<String>,
+) -> Result<(), ModsError> {
+    let mut total_bytes = 0u64;
+    let mut first_error: Option<ModsError> = None;
+
+    let res = sevenz_rust2::decompress_file_with_extract_fn(
+        archive_path,
+        dest_root,
+        |entry, reader, _default_dest| {
+            let raw_name = entry.name();
+            if entry.is_directory() {
+                return Ok(true);
+            }
+
+            // Detect Unix symlink mode if present in Windows/Unix attributes.
+            const UNIX_SYMLINK_MASK: u32 = 0o170000;
+            const UNIX_SYMLINK_VAL: u32 = 0o120000;
+            if entry.has_windows_attributes
+                && (((entry.windows_attributes >> 16) & UNIX_SYMLINK_MASK) == UNIX_SYMLINK_VAL
+                    || (entry.windows_attributes & 0x0400) != 0)
+            {
+                first_error = Some(SecurityViolation::SymlinkEscape(raw_name.to_string()).into());
+                return Ok(false);
+            }
+
+            let sanitized = match sanitize_archive_path(raw_name) {
+                Ok(v) => v,
+                Err(sec) => {
+                    first_error = Some(sec.into());
+                    return Ok(false);
+                }
+            };
+
+            let Some((normalized, rel_path)) = sanitized else {
+                // Drain entry to keep solid stream aligned
+                let _ = io::copy(reader, &mut io::sink());
+                return Ok(true);
+            };
+
+            if is_dangerous_executable(&normalized) {
+                stripped_executables.push(normalized);
+                let _ = io::copy(reader, &mut io::sink());
+                return Ok(true);
+            }
+
+            if extracted_files.len() + 1 > budget.max_files {
+                first_error = Some(
+                    SecurityViolation::FileCountLimitExceeded {
+                        count: extracted_files.len() + 1,
+                        limit: budget.max_files,
+                    }
+                    .into(),
+                );
+                return Ok(false);
+            }
+
+            let projected = total_bytes.saturating_add(entry.size());
+            if projected > budget.max_total_bytes {
+                first_error = Some(
+                    SecurityViolation::ByteBudgetExceeded {
+                        bytes: projected,
+                        limit: budget.max_total_bytes,
+                    }
+                    .into(),
+                );
+                return Ok(false);
+            }
+
+            let out_path = dest_root.join(&rel_path);
+            if let Some(parent) = out_path.parent()
+                && let Err(e) = fs::create_dir_all(parent)
+            {
+                first_error = Some(ModsError::io(parent, e));
+                return Ok(false);
+            }
+
+            match copy_bounded(reader, &out_path, &mut total_bytes, budget.max_total_bytes) {
+                Ok(written) => {
+                    extracted_files.push(ExtractedFile {
+                        relative_path: normalized,
+                        disk_path: out_path,
+                        byte_size: written,
+                    });
+                    Ok(true)
+                }
+                Err(e) => {
+                    first_error = Some(e);
+                    Ok(false)
+                }
+            }
+        },
+    );
+
+    if let Some(err) = first_error {
+        return Err(err);
+    }
+
+    res.map_err(|e| ModsError::ArchiveCorrupt {
+        path: archive_path.to_path_buf(),
+        message: e.to_string(),
+    })?;
+
+    Ok(())
+}
+
+fn copy_bounded<R: Read + ?Sized>(
+    reader: &mut R,
+    out_path: &Path,
+    total_bytes: &mut u64,
+    max_total_bytes: u64,
+) -> Result<u64, ModsError> {
+    let mut out = File::create(out_path).map_err(|e| ModsError::io(out_path, e))?;
+    let mut buf = [0u8; COPY_BUF_SIZE];
+    let mut written = 0u64;
+
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| ModsError::io(out_path, e))?;
+        if n == 0 {
+            break;
+        }
+        *total_bytes = total_bytes.saturating_add(n as u64);
+        if *total_bytes > max_total_bytes {
+            drop(out);
+            let _ = fs::remove_file(out_path);
+            return Err(SecurityViolation::ByteBudgetExceeded {
+                bytes: *total_bytes,
+                limit: max_total_bytes,
+            }
+            .into());
+        }
+        out.write_all(&buf[..n])
+            .map_err(|e| ModsError::io(out_path, e))?;
+        written += n as u64;
+    }
+
+    Ok(written)
+}

@@ -1,0 +1,18 @@
+[package]
+name = "wingman-blk"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+publish.workspace = true
+description = "Pure Rust lossless War Thunder .blk parser, patcher, semantic classifier, and sight geometry extractor"
+
+[lints]
+workspace = true
+
+[dependencies]
+encoding_rs = "0.8"
+serde = { version = "1.0", features = ["derive"] }
+thiserror = "2.0"

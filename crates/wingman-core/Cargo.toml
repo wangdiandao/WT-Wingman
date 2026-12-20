@@ -1,0 +1,28 @@
+[package]
+name = "wingman-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+publish.workspace = true
+description = "Headless application coordinator, sliced read snapshots, playset management, and mod lifecycle orchestration for WT-Wingman"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+wingman-blk.workspace = true
+wingman-config.workspace = true
+wingman-game.workspace = true
+wingman-loc.workspace = true
+wingman-mods.workspace = true
+wingman-sys.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+zip = { version = "9", default-features = false, features = ["deflate"] }
