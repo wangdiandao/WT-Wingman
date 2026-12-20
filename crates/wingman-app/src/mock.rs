@@ -1,6 +1,6 @@
 //! Minimal War Thunder mock dataset matching real file-derivable metadata.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use crate::i18n::AppLocale;
 
@@ -438,14 +438,20 @@ impl MockStore {
     }
 
     /// Computes overlapping `.bank` files across currently enabled sound packs.
-    pub fn sound_bank_conflicts(&self) -> HashMap<&'static str, Vec<&'static str>> {
-        let mut providers: HashMap<&'static str, Vec<&'static str>> = HashMap::new();
+    ///
+    /// Both the pack map and each pack's conflicting `.bank` list are returned in
+    /// deterministic sorted order so conflict badges stay stable across re-renders.
+    pub fn sound_bank_conflicts(&self) -> BTreeMap<&'static str, Vec<&'static str>> {
+        let mut providers: BTreeMap<&'static str, Vec<&'static str>> = BTreeMap::new();
         for pack in self.sounds.iter().filter(|p| p.enabled) {
             for &bank in pack.banks {
-                providers.entry(bank).or_default().push(pack.id);
+                let ids = providers.entry(bank).or_default();
+                if !ids.contains(&pack.id) {
+                    ids.push(pack.id);
+                }
             }
         }
-        let mut by_pack: HashMap<&'static str, Vec<&'static str>> = HashMap::new();
+        let mut by_pack: BTreeMap<&'static str, Vec<&'static str>> = BTreeMap::new();
         for (bank, ids) in providers {
             if ids.len() > 1 {
                 for id in ids {
@@ -458,13 +464,16 @@ impl MockStore {
 
     /// Counts distinct `.bank` filenames currently having > 1 enabled provider.
     pub fn distinct_bank_conflict_count(&self) -> usize {
-        let mut counts: HashMap<&'static str, usize> = HashMap::new();
+        let mut providers: BTreeMap<&'static str, Vec<&'static str>> = BTreeMap::new();
         for pack in self.sounds.iter().filter(|p| p.enabled) {
             for &bank in pack.banks {
-                *counts.entry(bank).or_default() += 1;
+                let ids = providers.entry(bank).or_default();
+                if !ids.contains(&pack.id) {
+                    ids.push(pack.id);
+                }
             }
         }
-        counts.values().filter(|&&c| c > 1).count()
+        providers.values().filter(|ids| ids.len() > 1).count()
     }
 
     /// Returns `(enabled, total)` counts for a manage category.
@@ -580,6 +589,18 @@ mod tests {
             .enabled = false;
         assert_eq!(store.distinct_bank_conflict_count(), 0);
         assert!(store.sound_bank_conflicts().is_empty());
+    }
+
+    #[test]
+    fn sound_conflicts_order_is_deterministic_across_calls() {
+        let store = MockStore::seeded();
+        let expected = vec!["_crew_dialogs_common.bank", "crew_dialogs_ground_zh.bank"];
+
+        for _ in 0..64 {
+            let conflicts = store.sound_bank_conflicts();
+            assert_eq!(conflicts.get("snd-crew-ba"), Some(&expected));
+            assert_eq!(conflicts.get("snd-gup-crew"), Some(&expected));
+        }
     }
 
     #[test]
