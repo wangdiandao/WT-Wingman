@@ -3,8 +3,8 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use gpui::{AppContext as _, TestAppContext, WindowAppearance, WindowOptions};
-use gpui_material::test::TestAppContextExt as _;
+use gpui::{AppContext as _, Role, TestAppContext, WindowAppearance, WindowOptions, px};
+use gpui_material::test::{TestAppContextExt as _, TestWindowExt as _};
 use tempfile::TempDir;
 use wingman_app::components::import_sheet::{ImportSession, needs_confirmation_sheet};
 use wingman_app::store::format_bytes;
@@ -302,6 +302,154 @@ fn app_shell_renders_real_store_and_playset_transitions(cx: &mut TestAppContext)
     cx.update_window(handle, |_, window, cx| {
         window.refresh();
         window.draw(cx).clear(cx);
+    })
+    .unwrap();
+}
+
+#[gpui::test]
+fn interactive_playset_trigger_width_delete_a11y_and_settings_language(cx: &mut TestAppContext) {
+    let temp = TempDir::new().unwrap();
+    let paths = DataPaths::from_root(temp.path().join("WT-Wingman-Data"));
+    let initial_store = AppStore::open_paths(paths).unwrap();
+
+    let store = cx.update(|cx| {
+        gpui_material::init(build_theme(WindowAppearance::Dark), cx);
+        apply_locale(AppLocale::ZhCn, cx);
+        cx.new(|_| initial_store)
+    });
+
+    // Seed two real playsets and activate the first one
+    let (ps1_id, ps2_id) = cx.update(|cx| {
+        let p1 = store
+            .update(cx, |s, cx| s.create_playset("陆战全能配置", cx))
+            .unwrap();
+        let p2 = store
+            .update(cx, |s, cx| s.create_playset("空战语音方案", cx))
+            .unwrap();
+        store
+            .update(cx, |s, cx| s.switch_playset_sync(Some(p1.id.clone()), cx))
+            .unwrap();
+        (p1.id, p2.id)
+    });
+
+    let store_for_window = store.clone();
+    let (handle, _) = cx.open_material_window(WindowOptions::default(), move |window, cx| {
+        cx.new(|cx| AppShell::new(store_for_window, window, cx))
+    });
+
+    // 1. Home: verify playset trigger pill renders visible non-zero label width (no 0px collapse!)
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let label = window.find("home-playset-menu-trigger-label");
+        assert!(
+            label.bounds().size.width > px(40.),
+            "expected Home playset trigger label width > 40px, got {:?}",
+            label.bounds().size.width
+        );
+
+        // 2. Navigate to Manage and verify Manage playset trigger label width too
+        window.click("sidebar-item-manage", cx);
+        window.render_frame(cx);
+        let manage_label = window.find("manage-playset-menu-trigger-label");
+        assert!(
+            manage_label.bounds().size.width > px(40.),
+            "expected Manage playset trigger label width > 40px, got {:?}",
+            manage_label.bounds().size.width
+        );
+
+        // 3. Open Manage Playset dropdown & verify semantic delete button Role::Button on user playset
+        //    and NO delete button on Vanilla
+        window.click("manage-playset-menu-trigger", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("manage-playset-menu-vanilla").is_some());
+        let del_id = format!("manage-playset-menu-del-{ps2_id}");
+        let del_btn = window.find(gpui::SharedString::from(del_id.clone()));
+        assert_eq!(del_btn.role(), Some(Role::Button));
+
+        // 4. Click trailing delete button for ps2 -> opens delete dialog WITHOUT switching active playset
+        window.click(gpui::SharedString::from(del_id), cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("delete-playset-dialog").is_some(),
+            "expected delete playset confirm dialog to open"
+        );
+        assert_eq!(
+            store
+                .read(cx)
+                .snapshot()
+                .overview
+                .active_playset_id
+                .as_deref(),
+            Some(ps1_id.as_str()),
+            "clicking trailing delete must not switch the active playset"
+        );
+
+        // Confirm delete dialog -> background executor deletes ps2 while keeping ps1 active
+        window.click("confirm", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            store.read(cx).snapshot().overview.playsets.len(),
+            1,
+            "ps2 should have been deleted via trailing delete button + confirm dialog"
+        );
+        assert_eq!(
+            store
+                .read(cx)
+                .snapshot()
+                .overview
+                .active_playset_id
+                .as_deref(),
+            Some(ps1_id.as_str())
+        );
+
+        // 5. Open Manage playset dropdown and click Vanilla -> switches to Vanilla mode
+        window.click("manage-playset-menu-trigger", cx);
+        window.render_frame(cx);
+        window.click("manage-playset-menu-vanilla", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            store.read(cx).snapshot().overview.is_vanilla,
+            "clicking Vanilla item in dropdown should switch to Vanilla mode"
+        );
+
+        // 6. Navigate to Settings and switch language zh-CN -> en-US -> zh-CN via ChoiceTile UI
+        window.click("sidebar-item-settings", cx);
+        window.render_frame(cx);
+        window.click("settings-language-tile", cx);
+        window.render_frame(cx);
+        window.click(
+            (gpui::ElementId::from("settings-language-tile"), "en-US"),
+            cx,
+        );
+        window.render_frame(cx);
+        assert_eq!(
+            store.read(cx).snapshot().settings.settings.language,
+            Language::EnUs
+        );
+
+        window.click("settings-language-tile", cx);
+        window.render_frame(cx);
+        window.click(
+            (gpui::ElementId::from("settings-language-tile"), "zh-CN"),
+            cx,
+        );
+        window.render_frame(cx);
+        assert_eq!(
+            store.read(cx).snapshot().settings.settings.language,
+            Language::ZhCn
+        );
     })
     .unwrap();
 }

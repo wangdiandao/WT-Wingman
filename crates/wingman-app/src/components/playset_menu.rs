@@ -9,9 +9,10 @@
 use std::rc::Rc;
 
 use gpui::{
-    Anchor, App, InteractiveElement, MouseButton, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
+    AccessibleAction, Anchor, App, InteractiveElement, MouseButton, ParentElement, Role,
+    SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
+use gpui_base::TestSupportExt as _;
 use gpui_material::theme::{ColorRole, LogicalEdges};
 use gpui_material::{Button, ButtonColors, ButtonVariant, ControlSize, Menu, MenuItem, Text};
 use gpui_material_symbols::Symbol;
@@ -87,11 +88,10 @@ pub fn render_playset_menu(
                 .color_override(trigger_fg),
         )
         .child(
-            div().max_w(px(180.)).min_w_0().child(
-                Text::label_large(active_label.clone())
-                    .color(trigger_fg_role)
-                    .truncate_to_container(),
-            ),
+            Text::label_large(active_label.clone())
+                .id(SharedString::from(format!("{menu_id}-trigger-label")))
+                .color(trigger_fg_role)
+                .truncate(px(180.)),
         )
         .child(
             symbol_icon(Symbol::ARROW_DROP_DOWN)
@@ -155,10 +155,18 @@ pub fn render_playset_menu(
             .trailing(move || {
                 let id_for_click = ps_id_delete.clone();
                 let name_for_click = ps_name_delete.clone();
-                let delete_cb = Rc::clone(&delete_cb);
-                let close_cb = Rc::clone(&close_cb);
+                let delete_cb_click = Rc::clone(&delete_cb);
+                let close_cb_click = Rc::clone(&close_cb);
+
+                let id_for_a11y = ps_id_delete.clone();
+                let name_for_a11y = ps_name_delete.clone();
+                let delete_cb_a11y = Rc::clone(&delete_cb);
+                let close_cb_a11y = Rc::clone(&close_cb);
+
                 div()
                     .id(delete_btn_id.clone())
+                    .test_support()
+                    .role(Role::Button)
                     .aria_label(delete_a11y.clone())
                     .size(px(28.))
                     .rounded_full()
@@ -173,8 +181,13 @@ pub fn render_playset_menu(
                     })
                     .on_click(move |_, window, cx| {
                         cx.stop_propagation();
-                        close_cb(false, window, cx);
-                        delete_cb(id_for_click.clone(), name_for_click.clone(), window, cx);
+                        close_cb_click(false, window, cx);
+                        delete_cb_click(id_for_click.clone(), name_for_click.clone(), window, cx);
+                    })
+                    .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
+                        cx.stop_propagation();
+                        close_cb_a11y(false, window, cx);
+                        delete_cb_a11y(id_for_a11y.clone(), name_for_a11y.clone(), window, cx);
                     })
                     .child(symbol_icon(Symbol::DELETE).size(px(16.)))
             })
