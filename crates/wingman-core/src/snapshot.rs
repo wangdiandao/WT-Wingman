@@ -1,0 +1,146 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use wingman_config::{
+    AppSettings, LocModRecord, SightRecord, SkinRecord, SoundModRecord, StoreNotice,
+};
+use wingman_game::{ConfigBlkStatus, DetectedInstallation, UserSightsLocation};
+use wingman_mods::{BankConflict, EffectiveBankEntry};
+
+/// Summary of a user-defined playset for navigation / switcher UIs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaysetSummary {
+    pub id: String,
+    pub name: String,
+    pub is_active: bool,
+    pub total_enabled_mods: usize,
+    pub enabled_skins_count: usize,
+    pub enabled_sounds_count: usize,
+    pub enabled_sights_count: usize,
+    pub enabled_locs_count: usize,
+}
+
+/// Overview domain snapshot (`overview` page).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OverviewSlice {
+    pub game_dir: Option<PathBuf>,
+    pub game_version: Option<String>,
+    pub game_running: bool,
+    pub running_processes: Vec<String>,
+    pub config_blk: Option<ConfigBlkStatus>,
+    /// `None` represents the built-in virtual Vanilla (`纯净模式`) state.
+    pub active_playset_id: Option<String>,
+    pub active_playset_name: Option<String>,
+    pub is_vanilla: bool,
+    pub playsets: Vec<PlaysetSummary>,
+    pub total_skins: usize,
+    pub enabled_skins: usize,
+    pub total_sounds: usize,
+    pub enabled_sounds: usize,
+    pub total_sights: usize,
+    pub enabled_sights: usize,
+    pub total_locs: usize,
+    pub enabled_locs: usize,
+    pub sound_conflict_count: usize,
+    pub library_total_bytes: u64,
+    pub deployed_entry_count: usize,
+    pub discovered_user_sights: Vec<UserSightsLocation>,
+    pub active_user_sights_dir: Option<PathBuf>,
+}
+
+/// Read projection of a single managed skin for the `skins` slice.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkinViewItem {
+    pub record: SkinRecord,
+    pub enabled: bool,
+    pub has_missing_textures: bool,
+}
+
+/// Skins domain snapshot (`skins` page).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkinsSlice {
+    pub items: Vec<SkinViewItem>,
+    pub total_count: usize,
+    pub enabled_count: usize,
+}
+
+/// Read projection of a single managed sound mod for the `sounds` slice.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SoundViewItem {
+    pub record: SoundModRecord,
+    pub enabled: bool,
+    /// `Some(0)` = highest priority among enabled sound mods; `None` if disabled.
+    pub priority_index: Option<usize>,
+    pub disabled_banks: Vec<String>,
+    pub conflicting_banks: Vec<String>,
+}
+
+/// Sounds domain snapshot (`sounds` page).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SoundsSlice {
+    pub items: Vec<SoundViewItem>,
+    pub conflicts: Vec<BankConflict>,
+    pub effective_banks: Vec<EffectiveBankEntry>,
+    pub total_count: usize,
+    pub enabled_count: usize,
+}
+
+/// Read projection of a single managed sight for the `sights` slice.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SightViewItem {
+    pub record: SightRecord,
+    pub enabled: bool,
+}
+
+/// Sights domain snapshot (`sights` page).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SightsSlice {
+    pub items: Vec<SightViewItem>,
+    pub total_count: usize,
+    pub enabled_count: usize,
+}
+
+/// Read projection of a single managed localization mod for the `localization` slice.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocViewItem {
+    pub record: LocModRecord,
+    pub enabled: bool,
+    pub priority_index: Option<usize>,
+}
+
+/// Localization domain snapshot (`localization` page).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocSlice {
+    pub items: Vec<LocViewItem>,
+    pub has_lang_dir: bool,
+    pub has_localization_blk: bool,
+    pub mounted_blk_entries: Vec<String>,
+    pub total_count: usize,
+    pub enabled_count: usize,
+}
+
+/// Settings & environment domain snapshot (`settings` page).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettingsSlice {
+    pub settings: AppSettings,
+    pub data_root: PathBuf,
+    pub library_dir: PathBuf,
+    pub backups_dir: PathBuf,
+    pub discovered_installations: Vec<DetectedInstallation>,
+    pub notices: Vec<StoreNotice>,
+}
+
+/// Immutable, domain-sliced application snapshot produced by [`crate::WingmanCore`].
+///
+/// Contains strictly real filesystem, configuration, game, and library state — zero mock data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppSnapshot {
+    pub revision: u64,
+    pub overview: Arc<OverviewSlice>,
+    pub skins: Arc<SkinsSlice>,
+    pub sounds: Arc<SoundsSlice>,
+    pub sights: Arc<SightsSlice>,
+    pub localization: Arc<LocSlice>,
+    pub settings: Arc<SettingsSlice>,
+}

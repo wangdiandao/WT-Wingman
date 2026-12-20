@@ -1,7 +1,7 @@
 //! Manage feature view with connected pill `ButtonGroup` category switcher
 //! (`Skins` / `Sounds` / `Sights` / `Localization`) and minimalist 2-column Material 3 `Card` grids.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
@@ -294,7 +294,7 @@ impl ManageView {
         &self,
         slot: (usize, usize),
         pack: &MockSoundMod,
-        conflicts: &HashMap<&'static str, Vec<&'static str>>,
+        conflicts: &BTreeMap<&'static str, Vec<&'static str>>,
         locale: crate::i18n::AppLocale,
         window: &Window,
         cx: &App,
