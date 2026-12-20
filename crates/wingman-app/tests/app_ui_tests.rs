@@ -1379,23 +1379,31 @@ fn manage_locks_active_playset_and_unlocks_other_playsets_while_game_running(
                 .is_none(),
             "running active playset row must NOT render a lock icon in Manage dropdown"
         );
+        let del_active = window.find(SharedString::from(format!(
+            "manage-playset-menu-del-{ps_active_id}"
+        )));
+        let del_other = window.find(SharedString::from(format!(
+            "manage-playset-menu-del-{ps_other_id}"
+        )));
         assert_eq!(
-            window
-                .find(SharedString::from(format!(
-                    "manage-playset-menu-del-{ps_active_id}"
-                )))
-                .disabled(),
+            del_active.disabled(),
             Some(true),
             "running active playset delete button must be disabled"
         );
         assert_ne!(
-            window
-                .find(SharedString::from(format!(
-                    "manage-playset-menu-del-{ps_other_id}"
-                )))
-                .disabled(),
+            del_other.disabled(),
             Some(true),
             "non-active playset delete button must remain enabled"
+        );
+        assert_eq!(
+            del_active.bounds().size,
+            del_other.bounds().size,
+            "disabled and enabled trash buttons must have identical dimensions"
+        );
+        assert_eq!(
+            del_active.bounds().origin.x,
+            del_other.bounds().origin.x,
+            "disabled and enabled trash buttons must align on the exact same vertical axis"
         );
 
         // Select non-active playset `空战备用` in Manage -> unlocks all editing controls without deploying!

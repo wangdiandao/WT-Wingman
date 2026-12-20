@@ -9,14 +9,13 @@
 use std::rc::Rc;
 
 use gpui::{
-    AccessibleAction, Anchor, App, InteractiveElement, MouseButton, ParentElement, Role,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+    Anchor, App, InteractiveElement, MouseButton, ParentElement, Role, SharedString, Styled,
+    Window, div, px,
 };
-use gpui_base::TestSupportExt as _;
 use gpui_material::foundation::current_material_theme;
 use gpui_material::theme::{Appearance, ColorRole, LogicalEdges};
 use gpui_material::{
-    Button, ButtonColors, ButtonVariant, ControlSize, IconButton, Menu, MenuItem, Text,
+    Button, ButtonColors, ButtonVariant, ControlSize, Menu, MenuItem, MenuItemStyle, Text,
 };
 use gpui_material_symbols::Symbol;
 use wingman_core::OverviewSlice;
@@ -162,24 +161,31 @@ pub fn render_playset_menu(
     })
     .content(trigger_body);
 
+    let selected_item_style = MenuItemStyle {
+        container: Some(ColorRole::SecondaryContainer),
+        content: Some(ColorRole::OnSecondaryContainer),
+        ..MenuItemStyle::default()
+    };
+
     let mut items: Vec<MenuItem> = Vec::with_capacity(overview.playsets.len() + 3);
 
-    // 1. Top item: Vanilla / 纯净模式 (no delete button)
+    // 1. Top item: Vanilla / 纯净模式 (no leading icon, no delete button; highlight via M3 style)
     let select_vanilla = Rc::clone(&actions.on_select);
-    items.push(
-        MenuItem::new(
-            SharedString::from(format!("{menu_id}-vanilla")),
-            rust_i18n::t!("playset.vanilla").into_owned(),
-        )
-        .selected(selected_is_vanilla)
-        .leading(|| symbol_icon(Symbol::SHIELD).size(px(18.)))
-        .on_activate(move |window, cx| {
-            select_vanilla(None, window, cx);
-        }),
-    );
+    let mut vanilla_item = MenuItem::new(
+        SharedString::from(format!("{menu_id}-vanilla")),
+        rust_i18n::t!("playset.vanilla").into_owned(),
+    )
+    .on_activate(move |window, cx| {
+        select_vanilla(None, window, cx);
+    });
+    if selected_is_vanilla {
+        vanilla_item = vanilla_item.appearance(selected_item_style);
+    }
+    items.push(vanilla_item);
 
-    // 2. User playsets: name on left, delete button on right (disabled on running active playset)
+    // 2. User playsets: name on left (no leading icon), pixel-aligned 28x28 delete button on right
     let trash_color = role_color(ColorRole::OnSurfaceVariant, window, cx);
+    let disabled_trash_color = role_color(ColorRole::OnSurface, window, cx).opacity(0.38);
     let trash_hover_bg = role_color(ColorRole::ErrorContainer, window, cx);
     let trash_hover_fg = role_color(ColorRole::OnErrorContainer, window, cx);
 
@@ -195,91 +201,81 @@ pub fn render_playset_menu(
         let is_selected = options.selected_playset_id == Some(ps.id.as_str());
         let is_locked_row = options.lock_active_playset && ps.is_active;
 
-        let item = MenuItem::new(
+        let mut item = MenuItem::new(
             SharedString::from(format!("{menu_id}-ps-{}", ps.id)),
             ps.name.clone(),
         )
-        .selected(is_selected)
-        .leading(|| symbol_icon(Symbol::LAYERS).size(px(18.)))
         .on_activate(move |window, cx| {
             select_cb(Some(ps_id_select.clone()), window, cx);
         });
+        if is_selected {
+            item = item.appearance(selected_item_style);
+        }
 
-        let item = if is_locked_row {
-            item.trailing(move || {
-                div()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation();
-                    })
-                    .child(
-                        IconButton::standard(
-                            delete_btn_id.clone(),
-                            delete_a11y.clone(),
-                            symbol_icon(Symbol::DELETE),
-                        )
-                        .size(ControlSize::ExtraSmall)
-                        .disabled(true),
-                    )
-            })
-        } else {
-            item.trailing(move || {
+        let item = item.trailing(move || {
+            let base = gpui_base::Button::new(delete_btn_id.clone())
+                .role(Role::Button)
+                .accessibility_label(delete_a11y.clone())
+                .disabled(is_locked_row)
+                .w(px(28.))
+                .h(px(28.))
+                .flex_none()
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                });
+
+            if is_locked_row {
+                base.cursor_default().child(
+                    symbol_icon(Symbol::DELETE)
+                        .size(px(16.))
+                        .color_override(disabled_trash_color),
+                )
+            } else {
                 let id_for_click = ps_id_delete.clone();
                 let name_for_click = ps_name_delete.clone();
                 let delete_cb_click = Rc::clone(&delete_cb);
                 let close_cb_click = Rc::clone(&close_cb);
 
-                let id_for_a11y = ps_id_delete.clone();
-                let name_for_a11y = ps_name_delete.clone();
-                let delete_cb_a11y = Rc::clone(&delete_cb);
-                let close_cb_a11y = Rc::clone(&close_cb);
-
-                div()
-                    .id(delete_btn_id.clone())
-                    .test_support()
-                    .role(Role::Button)
-                    .aria_label(delete_a11y.clone())
-                    .size(px(28.))
-                    .rounded_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
+                base.cursor_pointer()
                     .text_color(trash_color)
                     .hover(move |s| s.bg(trash_hover_bg).text_color(trash_hover_fg))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation();
-                    })
                     .on_click(move |_, window, cx| {
                         cx.stop_propagation();
                         close_cb_click(false, window, cx);
                         delete_cb_click(id_for_click.clone(), name_for_click.clone(), window, cx);
                     })
-                    .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
-                        cx.stop_propagation();
-                        close_cb_a11y(false, window, cx);
-                        delete_cb_a11y(id_for_a11y.clone(), name_for_a11y.clone(), window, cx);
-                    })
                     .child(symbol_icon(Symbol::DELETE).size(px(16.)))
-            })
-        };
+            }
+        });
 
         items.push(item);
     }
 
-    // 3. Divider + New Playset button at bottom
+    // 3. Divider + New Playset button at bottom (inline `+` via `.content()` so playset rows
+    //    never allocate a blank leading gutter).
     items.push(MenuItem::divider(SharedString::from(format!(
         "{menu_id}-divider"
     ))));
     let create_cb = Rc::clone(&actions.on_create);
+    let new_label: SharedString = rust_i18n::t!("playset.new_action").into_owned().into();
+    let new_label_for_content = new_label.clone();
     items.push(
-        MenuItem::new(
-            SharedString::from(format!("{menu_id}-new")),
-            rust_i18n::t!("playset.new_action").into_owned(),
-        )
-        .leading(|| symbol_icon(Symbol::ADD).size(px(18.)))
-        .on_activate(move |window, cx| {
-            create_cb(window, cx);
-        }),
+        MenuItem::new(SharedString::from(format!("{menu_id}-new")), new_label)
+            .content(move || {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(symbol_icon(Symbol::ADD).size(px(16.)))
+                    .child(new_label_for_content.clone())
+            })
+            .on_activate(move |window, cx| {
+                create_cb(window, cx);
+            }),
     );
 
     let disabled = options.disabled;
