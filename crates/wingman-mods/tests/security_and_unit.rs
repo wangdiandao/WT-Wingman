@@ -6,7 +6,8 @@ use std::path::PathBuf;
 use encoding_rs::GB18030;
 use tempfile::TempDir;
 use wingman_config::{
-    DataPaths, DeploymentLedger, ModLibrary, Playset, SoundDomainTag, SoundModRecord,
+    DataPaths, DeployStrategy, DeploymentLedger, LocModRecord, LocParadigm, ModLibrary, Playset,
+    SightRecord, SightScope, SkinRecord, SoundDomainTag, SoundModRecord,
 };
 use wingman_game::GamePaths;
 use wingman_mods::{
@@ -433,6 +434,221 @@ fn adopt_existing_user_skins_is_non_destructive() {
     let rep =
         import_from_path(&player_skin, &data_paths, &mut library, &Default::default()).unwrap();
     assert_eq!(rep.imported.len(), 1);
+}
+
+#[test]
+fn diff_reconcile_keeps_unchanged_mods_and_skips_unchanged_config_and_loc() {
+    let tmp = TempDir::new().unwrap();
+    let wt_root = tmp.path().join("WT");
+    fs::create_dir_all(wt_root.join("lang")).unwrap();
+    fs::write(
+        wt_root.join("config.blk"),
+        "sound{\n  enable_mod:b=no\n}\ndebug{\n  testLocalization:b=no\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        wt_root.join("lang/localization.blk"),
+        "locTable{\r\n  file:t=\"%lang/menu.csv\"\r\n}\r\n",
+    )
+    .unwrap();
+
+    // Build managed library assets (Skin1, Skin2, Sound1, Loc1, and a 64-file SightPack1)
+    let lib_root = tmp.path().join("library");
+    let skin1_dir = lib_root.join("skins/skin1");
+    let skin2_dir = lib_root.join("skins/skin2");
+    let sound1_dir = lib_root.join("sounds/sound1");
+    let sight1_dir = lib_root.join("sights/sight1");
+    let loc1_dir = lib_root.join("loc_overlays/loc1");
+    fs::create_dir_all(&skin1_dir).unwrap();
+    fs::create_dir_all(&skin2_dir).unwrap();
+    fs::create_dir_all(&sound1_dir).unwrap();
+    fs::create_dir_all(&loc1_dir).unwrap();
+
+    fs::write(skin1_dir.join("a.blk"), b"skin1").unwrap();
+    fs::write(skin2_dir.join("b.blk"), b"skin2").unwrap();
+    fs::write(sound1_dir.join("crew.bank"), b"SHARED_SOUND_BANK_BYTES").unwrap();
+
+    // 64 structured sight files (> PARALLEL_DEPLOY_THRESHOLD = 32) to exercise parallel batch deploy!
+    let mut sight_blks = Vec::new();
+    for i in 0..64 {
+        let tank_dir = sight1_dir.join(format!("tank_{:02}", i % 8));
+        fs::create_dir_all(&tank_dir).unwrap();
+        let fname = format!("sight_{i:03}.blk");
+        fs::write(tank_dir.join(&fname), format!("sight_index:i={i}\n")).unwrap();
+        sight_blks.push(fname);
+    }
+
+    let mut overlay =
+        wingman_loc::LocOverlay::new("loc1", "Test Loc", LocParadigm::ModularBlkOverlay);
+    overlay.set_entry("menu.csv", "mainmenu/ok", "Chinese", "确定");
+    overlay.save_json(&loc1_dir.join("overlay.json")).unwrap();
+
+    let mut library = ModLibrary::default();
+    library.upsert_skin(SkinRecord {
+        id: "skin1".into(),
+        display_name: "Skin 1".into(),
+        stored_path: skin1_dir.clone(),
+        byte_size: 5,
+        imported_at: 1,
+        vehicle_ids: vec!["a".into()],
+        blk_files: vec!["a.blk".into()],
+        missing_textures: vec![],
+    });
+    library.upsert_skin(SkinRecord {
+        id: "skin2".into(),
+        display_name: "Skin 2".into(),
+        stored_path: skin2_dir.clone(),
+        byte_size: 5,
+        imported_at: 2,
+        vehicle_ids: vec!["b".into()],
+        blk_files: vec!["b.blk".into()],
+        missing_textures: vec![],
+    });
+    library.upsert_sound(SoundModRecord {
+        id: "sound1".into(),
+        display_name: "Sound 1".into(),
+        stored_path: sound1_dir.clone(),
+        byte_size: 23,
+        imported_at: 3,
+        bank_files: vec!["crew.bank".into()],
+        domain_tags: vec![SoundDomainTag::Crew],
+    });
+    library.upsert_sight(SightRecord {
+        id: "sight1".into(),
+        display_name: "Big Sight Pack".into(),
+        stored_path: sight1_dir.clone(),
+        byte_size: 1024,
+        imported_at: 4,
+        blk_files: sight_blks,
+        scope: SightScope::AllTanks,
+    });
+    library.upsert_loc(LocModRecord {
+        id: "loc1".into(),
+        display_name: "Loc 1".into(),
+        stored_path: loc1_dir.clone(),
+        byte_size: 100,
+        imported_at: 5,
+        paradigm: LocParadigm::ModularBlkOverlay,
+        target_csv_files: vec!["menu.csv".into()],
+        entry_count: 1,
+        modular_blk_files: vec![],
+        pack_json_name: None,
+        pack_json_kind: None,
+    });
+
+    // Playset A: [Skin1, Sound1, Sight1 (64 files), Loc1]
+    let mut ps_a = Playset::new("ps-a", "Playset A");
+    ps_a.set_skin_enabled("skin1", true);
+    ps_a.set_sound_enabled("sound1", true);
+    ps_a.set_sight_enabled("sight1", true);
+    ps_a.set_loc_enabled("loc1", true);
+
+    // Playset B: [Skin2, Sound1, Sight1 (64 files), Loc1]
+    let mut ps_b = Playset::new("ps-b", "Playset B");
+    ps_b.set_skin_enabled("skin2", true);
+    ps_b.set_sound_enabled("sound1", true);
+    ps_b.set_sight_enabled("sight1", true);
+    ps_b.set_loc_enabled("loc1", true);
+
+    let game_paths = GamePaths::new(wt_root.clone());
+    let mut ledger = DeploymentLedger::default();
+    let idle = MockProcessChecker::idle();
+    let opts = ReconcileOptions {
+        strategy: DeployStrategy::AlwaysCopy,
+        user_sights_dir: None,
+        sync_config_blk: true,
+    };
+
+    // 1. Deploy Playset A from scratch
+    let rep_a = reconcile_playset(
+        Some(&ps_a),
+        &game_paths,
+        &library,
+        &mut ledger,
+        &idle,
+        &opts,
+    )
+    .expect("reconcile A");
+    assert!(rep_a.kept_paths.is_empty());
+    assert!(rep_a.removed_paths.is_empty());
+    assert_eq!(rep_a.deployed_paths.len(), 1 + 1 + 64 + 1); // skin1 + crew.bank + 64 sights + loc1 csv
+    assert!(rep_a.config_blk_updated);
+
+    // Stamp old mtimes on deployed Sound1, config.blk, and localization.blk so any rewrite is detectable!
+    let sound_dst = wt_root.join("sound/mod/crew.bank");
+    let config_dst = wt_root.join("config.blk");
+    let loc_blk_dst = wt_root.join("lang/localization.blk");
+    let sentinel_time =
+        std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+    for p in [&sound_dst, &config_dst, &loc_blk_dst] {
+        let f = fs::OpenOptions::new().write(true).open(p).unwrap();
+        f.set_modified(sentinel_time).unwrap();
+    }
+
+    // 2. Switch to Playset B: ONLY Skin1 removed & Skin2 deployed; Sound1, 64 sights, Loc1 KEPT!
+    let rep_b = reconcile_playset(
+        Some(&ps_b),
+        &game_paths,
+        &library,
+        &mut ledger,
+        &idle,
+        &opts,
+    )
+    .expect("reconcile B");
+    assert_eq!(rep_b.removed_paths, vec![PathBuf::from("UserSkins/skin1")]);
+    assert_eq!(rep_b.deployed_paths, vec![PathBuf::from("UserSkins/skin2")]);
+    assert_eq!(
+        rep_b.kept_paths.len(),
+        1 + 64 + 1,
+        "Sound1 + 64 sights + Loc1 must all be kept in place"
+    );
+    assert!(
+        rep_b
+            .kept_paths
+            .contains(&PathBuf::from("sound/mod/crew.bank"))
+    );
+    assert!(
+        !rep_b.config_blk_updated,
+        "config.blk must not be rewritten when switches are unchanged"
+    );
+
+    // Verify Sound1, config.blk, and localization.blk were physically untouched (mtime preserved!)
+    assert_eq!(
+        fs::metadata(&sound_dst).unwrap().modified().unwrap(),
+        sentinel_time,
+        "Sound1 file must not be deleted or re-copied"
+    );
+    assert_eq!(
+        fs::metadata(&config_dst).unwrap().modified().unwrap(),
+        sentinel_time,
+        "config.blk must not be rewritten when switches did not change"
+    );
+    assert_eq!(
+        fs::metadata(&loc_blk_dst).unwrap().modified().unwrap(),
+        sentinel_time,
+        "localization.blk must not be rewritten when enabled_locs did not change"
+    );
+    assert!(!wt_root.join("UserSkins/skin1").exists());
+    assert!(wt_root.join("UserSkins/skin2/b.blk").is_file());
+
+    // 3. If a deployed file is externally deleted, re-reconciling self-heals ONLY that file!
+    fs::remove_file(&sound_dst).unwrap();
+    let rep_heal = reconcile_playset(
+        Some(&ps_b),
+        &game_paths,
+        &library,
+        &mut ledger,
+        &idle,
+        &opts,
+    )
+    .expect("reconcile self-heal");
+    assert_eq!(
+        rep_heal.deployed_paths,
+        vec![PathBuf::from("sound/mod/crew.bank")]
+    );
+    assert_eq!(rep_heal.kept_paths.len(), 1 + 64 + 1); // skin2 + 64 sights + loc1
+    assert!(sound_dst.is_file());
+    assert!(!rep_heal.config_blk_updated);
 }
 
 /// Builds a minimal stored-method ZIP with arbitrary raw filename bytes and GP flag bit 11 = 0.

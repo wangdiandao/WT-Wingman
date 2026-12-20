@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 
 use tempfile::TempDir;
 use wingman_core::{
-    CommitImportOptions, CoreError, DataPaths, DeployStrategy, Language, ModKind, SniffOutcome,
-    WingmanCore,
+    CommitImportOptions, CoreError, DEFAULT_THEME_SEED, DataPaths, DeployStrategy, Language,
+    ModKind, SniffOutcome, ThemeMode, WingmanCore,
 };
 use wingman_loc::LocalizationBlk;
 use wingman_mods::ModsError;
@@ -986,4 +986,146 @@ fn running_game_locks_active_playset_while_allowing_inactive_playset_edits_witho
         fs::read(wt_root.join("sound/mod/aircraft_gui.bank")).unwrap(),
         b"SOUND1_GUI_DATA"
     );
+}
+
+#[test]
+fn appearance_settings_persist_and_bump_snapshot_revision() {
+    let tmp = TempDir::new().unwrap();
+    let data_paths = DataPaths::from_root(tmp.path().join("WT-Wingman-Data"));
+    let proc_checker = ToggleProcessChecker::default();
+
+    let mut core =
+        WingmanCore::open_with_process_checker(data_paths.clone(), proc_checker.clone()).unwrap();
+    let snap0 = core.snapshot();
+    assert_eq!(snap0.settings.theme_mode(), ThemeMode::System);
+    assert_eq!(snap0.settings.theme_seed(), DEFAULT_THEME_SEED);
+    assert_eq!(snap0.settings.settings.theme_mode, ThemeMode::System);
+    assert_eq!(snap0.settings.settings.theme_seed, DEFAULT_THEME_SEED);
+
+    core.set_theme_mode(ThemeMode::Dark).unwrap();
+    let snap1 = core.snapshot();
+    assert!(snap1.revision > snap0.revision);
+    assert_eq!(snap1.settings.theme_mode(), ThemeMode::Dark);
+    assert_eq!(snap1.settings.settings.theme_mode, ThemeMode::Dark);
+
+    core.set_theme_seed(0xFF3A_7CA5).unwrap();
+    let snap2 = core.snapshot();
+    assert!(snap2.revision > snap1.revision);
+    assert_eq!(snap2.settings.theme_seed(), 0xFF3A_7CA5);
+    assert_eq!(snap2.settings.settings.theme_seed, 0xFF3A_7CA5);
+
+    // Reopen WingmanCore from disk -> appearance settings persisted atomically to settings.toml!
+    let reopened = WingmanCore::open_with_process_checker(data_paths, proc_checker).unwrap();
+    let snap_reopened = reopened.snapshot();
+    assert_eq!(snap_reopened.settings.theme_mode(), ThemeMode::Dark);
+    assert_eq!(snap_reopened.settings.theme_seed(), 0xFF3A_7CA5);
+}
+
+#[test]
+fn switch_playset_keeps_shared_mods_and_skips_config_rewrite() {
+    let tmp = TempDir::new().unwrap();
+    let wt_root = tmp.path().join("War Thunder");
+    setup_simulated_wt_dir(&wt_root);
+
+    let data_paths = DataPaths::from_root(tmp.path().join("WT-Wingman-Data"));
+    let proc_checker = ToggleProcessChecker::default();
+    let mut core = WingmanCore::open_with_process_checker(data_paths, proc_checker).unwrap();
+    core.set_game_dir(wt_root.clone()).unwrap();
+    core.set_deploy_strategy(DeployStrategy::AlwaysCopy)
+        .unwrap();
+
+    let skin1_zip = tmp.path().join("skin1.zip");
+    make_synthetic_zip(
+        &skin1_zip,
+        &[
+            (
+                "j_35d.blk",
+                b"name:t=\"user\"\nreplace_tex{\n from:t=\"a*\"\n to:t=\"a.dds\"\n}\n",
+            ),
+            ("a.dds", b"SKIN1"),
+        ],
+    );
+    let skin2_zip = tmp.path().join("skin2.zip");
+    make_synthetic_zip(
+        &skin2_zip,
+        &[
+            (
+                "f_16a.blk",
+                b"name:t=\"user\"\nreplace_tex{\n from:t=\"b*\"\n to:t=\"b.dds\"\n}\n",
+            ),
+            ("b.dds", b"SKIN2"),
+        ],
+    );
+    let snd1_zip = tmp.path().join("snd1.zip");
+    make_synthetic_zip(
+        &snd1_zip,
+        &[("_crew_dialogs_ground_zh.bank", b"SHARED_CREW")],
+    );
+
+    let skin1_id = core
+        .commit_import(
+            &core.sniff_path(&skin1_zip).unwrap(),
+            vec![],
+            Default::default(),
+        )
+        .unwrap()
+        .import_report
+        .imported[0]
+        .id()
+        .to_string();
+    let skin2_id = core
+        .commit_import(
+            &core.sniff_path(&skin2_zip).unwrap(),
+            vec![],
+            Default::default(),
+        )
+        .unwrap()
+        .import_report
+        .imported[0]
+        .id()
+        .to_string();
+    let snd1_id = core
+        .commit_import(
+            &core.sniff_path(&snd1_zip).unwrap(),
+            vec![],
+            Default::default(),
+        )
+        .unwrap()
+        .import_report
+        .imported[0]
+        .id()
+        .to_string();
+
+    let ps_a = core.create_playset("Playset A").unwrap();
+    let ps_b = core.create_playset("Playset B").unwrap();
+    core.toggle_mod_in_playset(&ps_a.id, ModKind::Skin, &skin1_id, true)
+        .unwrap();
+    core.toggle_mod_in_playset(&ps_a.id, ModKind::Sound, &snd1_id, true)
+        .unwrap();
+    core.toggle_mod_in_playset(&ps_b.id, ModKind::Skin, &skin2_id, true)
+        .unwrap();
+    core.toggle_mod_in_playset(&ps_b.id, ModKind::Sound, &snd1_id, true)
+        .unwrap();
+
+    // Activate Playset A
+    let rep_a = core.switch_playset(Some(ps_a.id.clone())).unwrap().unwrap();
+    assert!(rep_a.config_blk_updated);
+    assert_eq!(rep_a.deployed_paths.len(), 2);
+    assert!(rep_a.kept_paths.is_empty());
+
+    // Switch Playset A -> Playset B: Sound1 kept, Skin1 removed, Skin2 deployed, config.blk untouched!
+    let rep_b = core.switch_playset(Some(ps_b.id.clone())).unwrap().unwrap();
+    assert_eq!(
+        rep_b.removed_paths,
+        vec![PathBuf::from("UserSkins").join(&skin1_id)]
+    );
+    assert_eq!(
+        rep_b.deployed_paths,
+        vec![PathBuf::from("UserSkins").join(&skin2_id)]
+    );
+    assert_eq!(
+        rep_b.kept_paths,
+        vec![PathBuf::from("sound/mod/_crew_dialogs_ground_zh.bank")]
+    );
+    assert!(!rep_b.config_blk_updated);
 }

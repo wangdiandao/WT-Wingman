@@ -9,7 +9,7 @@ use crate::ConfigError;
 pub const LEDGER_SCHEMA_VERSION: u32 = 1;
 
 /// Official War Thunder user-content surface managed by WT-Wingman.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ManagedSurface {
     UserSkins,
@@ -63,6 +63,12 @@ pub struct DeployedEntry {
     /// Whether `relative_path` represents a directory (e.g. a directory junction).
     #[serde(default)]
     pub is_dir: bool,
+    /// Managed library source path (file or directory) that produced this deployed entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_path: Option<PathBuf>,
+    /// Modification timestamp (Unix seconds) of `source_path` at deployment time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_mtime_secs: Option<u64>,
 }
 
 /// Tracks every path deployed by WT-Wingman into `<WT_ROOT>` so playset switches and
@@ -74,6 +80,9 @@ pub struct DeploymentLedger {
     /// The `<WT_ROOT>` directory these entries were deployed into.
     #[serde(default)]
     pub game_dir: Option<PathBuf>,
+    /// The effective `UserSights` root directory used for `ManagedSurface::UserSights` entries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_sights_dir: Option<PathBuf>,
     /// The playset ID that produced the current deployed state (`None` = Vanilla).
     #[serde(default)]
     pub active_playset_id: Option<String>,
@@ -84,6 +93,13 @@ pub struct DeploymentLedger {
     /// by WT-Wingman (e.g. `%lang/wt_wingman/NewZh_units.csv`).
     #[serde(default)]
     pub managed_blk_entries: Vec<String>,
+    /// Ordered list of localization mod IDs currently mounted in `lang/wt_wingman/`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub managed_loc_mod_ids: Vec<String>,
+    /// Per-mod source fingerprints (`"<id>:<len>:<mtime>"`) corresponding to `managed_loc_mod_ids`,
+    /// enabling diff-based reconciliation to skip `localization.blk` / CSV rebuilds when unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub managed_loc_fingerprints: Vec<String>,
 }
 
 impl Default for DeploymentLedger {
@@ -91,9 +107,12 @@ impl Default for DeploymentLedger {
         Self {
             schema_version: LEDGER_SCHEMA_VERSION,
             game_dir: None,
+            user_sights_dir: None,
             active_playset_id: None,
             entries: Vec::new(),
             managed_blk_entries: Vec::new(),
+            managed_loc_mod_ids: Vec::new(),
+            managed_loc_fingerprints: Vec::new(),
         }
     }
 }
@@ -162,6 +181,22 @@ impl DeploymentLedger {
             .collect()
     }
 
+    /// Replaces all tracked entries in O(N log N) time after validating every relative path
+    /// (avoiding O(N²) duplicate scans when deploying multi-thousand-file packs).
+    pub fn replace_entries(&mut self, entries: Vec<DeployedEntry>) -> Result<(), ConfigError> {
+        let mut seen = BTreeSet::new();
+        let mut validated = Vec::with_capacity(entries.len());
+        for mut entry in entries {
+            entry.relative_path = validate_relative_path(&entry.relative_path)?;
+            let key = normalize_for_lookup(&entry.relative_path);
+            if seen.insert(key) {
+                validated.push(entry);
+            }
+        }
+        self.entries = validated;
+        Ok(())
+    }
+
     /// Replaces the list of WT-Wingman-managed `localization.blk` `locTable` entries.
     pub fn set_managed_blk_entries(&mut self, entries: Vec<String>) {
         self.managed_blk_entries = entries;
@@ -171,6 +206,8 @@ impl DeploymentLedger {
     pub fn clear(&mut self) {
         self.entries.clear();
         self.managed_blk_entries.clear();
+        self.managed_loc_mod_ids.clear();
+        self.managed_loc_fingerprints.clear();
         self.active_playset_id = None;
     }
 }

@@ -83,6 +83,41 @@ pub fn is_read_only(path: &Path) -> Result<bool, SysError> {
     Ok(meta.permissions().readonly())
 }
 
+/// Fast file copy for immutable managed library assets (`std::fs::copy` + byte-length verification).
+///
+/// Unlike [`verified_copy`], this avoids per-file `FlushFileBuffers`/`sync_all()` barriers and
+/// double-read SHA-256 hashing, making multi-thousand-file cross-volume deployments (e.g. sight
+/// packs with 4,000+ `.blk` files or large `.bank` audio files) 10x–50x faster.
+///
+/// If `dst` already exists, it is unlinked first so an existing hardlink to a library file is
+/// never overwritten in place.
+pub fn fast_copy(src: &Path, dst: &Path) -> Result<u64, SysError> {
+    let src_meta = fs::metadata(src).map_err(|e| SysError::io(src, e))?;
+    if !src_meta.is_file() {
+        return Err(SysError::NotAFile(src.to_path_buf()));
+    }
+    if let Some(parent) = dst.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(|e| SysError::io(parent, e))?;
+    }
+    fast_copy_known_len(src, dst, src_meta.len())
+}
+
+fn fast_copy_known_len(src: &Path, dst: &Path, expected_len: u64) -> Result<u64, SysError> {
+    if dst.symlink_metadata().is_ok() {
+        let _ = fs::remove_file(dst);
+    }
+    let copied = fs::copy(src, dst).map_err(|e| SysError::io(dst, e))?;
+    if copied != expected_len {
+        let _ = fs::remove_file(dst);
+        return Err(SysError::VerificationFailed {
+            src: src.to_path_buf(),
+            dst: dst.to_path_buf(),
+            reason: format!("expected {expected_len} bytes, copied {copied} bytes"),
+        });
+    }
+    Ok(copied)
+}
+
 /// Copies `src` to `dst` atomically via a same-directory temporary file, flushing to disk and
 /// verifying both byte count and SHA-256 digest before renaming into place.
 pub fn verified_copy(src: &Path, dst: &Path) -> Result<u64, SysError> {
@@ -260,8 +295,9 @@ fn is_same_volume_existing(a: &Path, b: &Path) -> Result<bool, SysError> {
 /// Deploys a single file from `src` to `dst` using the requested [`LinkStrategy`].
 ///
 /// Under [`LinkStrategy::AutoHardlink`], creates a same-volume NTFS/POSIX hardlink when possible
-/// and transparently falls back to [`verified_copy`] if on different volumes or if hardlinking is
-/// unsupported by the target filesystem (for example FAT32/exFAT).
+/// and transparently falls back to [`fast_copy`] (`std::fs::copy` + byte-length verification) if
+/// on different volumes or if hardlinking is unsupported by the target filesystem (for example
+/// FAT32/exFAT).
 pub fn deploy_file(
     src: &Path,
     dst: &Path,
@@ -276,8 +312,23 @@ pub fn deploy_file(
         fs::create_dir_all(parent).map_err(|e| SysError::io(parent, e))?;
     }
 
-    if strategy == LinkStrategy::AutoHardlink && is_same_volume(src, dst).unwrap_or(false) {
-        if dst.exists() || dst.symlink_metadata().is_ok() {
+    let same_vol =
+        strategy == LinkStrategy::AutoHardlink && is_same_volume(src, dst).unwrap_or(false);
+    deploy_file_in_existing_dir(src, dst, strategy, same_vol, src_meta.len())
+}
+
+/// Fast batch-oriented variant of [`deploy_file`] for callers that have already created `dst`'s
+/// parent directory, resolved `same_volume` once per `(src_root, dst_root)`, and read `expected_len`
+/// from source metadata.
+pub fn deploy_file_in_existing_dir(
+    src: &Path,
+    dst: &Path,
+    strategy: LinkStrategy,
+    same_volume: bool,
+    expected_len: u64,
+) -> Result<DeployedLinkMethod, SysError> {
+    if strategy == LinkStrategy::AutoHardlink && same_volume {
+        if dst.symlink_metadata().is_ok() {
             let _ = fs::remove_file(dst);
         }
         if fs::hard_link(src, dst).is_ok() {
@@ -285,7 +336,7 @@ pub fn deploy_file(
         }
     }
 
-    verified_copy(src, dst)?;
+    fast_copy_known_len(src, dst, expected_len)?;
     Ok(DeployedLinkMethod::VerifiedCopy)
 }
 
@@ -349,7 +400,7 @@ pub fn remove_directory_junction(link: &Path) -> Result<(), SysError> {
 }
 
 /// Deploys a directory from `src` to `dst`: attempts a same-volume directory junction under
-/// [`LinkStrategy::AutoHardlink`], otherwise recursively deploys files via [`verified_copy`].
+/// [`LinkStrategy::AutoHardlink`], otherwise recursively deploys files via [`fast_copy`].
 pub fn deploy_directory(
     src: &Path,
     dst: &Path,
@@ -360,7 +411,20 @@ pub fn deploy_directory(
         return Err(SysError::NotADirectory(src.to_path_buf()));
     }
 
-    if strategy == LinkStrategy::AutoHardlink && is_same_volume(src, dst).unwrap_or(false) {
+    let same_vol =
+        strategy == LinkStrategy::AutoHardlink && is_same_volume(src, dst).unwrap_or(false);
+    deploy_directory_with_volume_hint(src, dst, strategy, same_vol)
+}
+
+/// Fast variant of [`deploy_directory`] when the caller has already determined whether `src` and
+/// `dst` live on the same volume.
+pub fn deploy_directory_with_volume_hint(
+    src: &Path,
+    dst: &Path,
+    strategy: LinkStrategy,
+    same_volume: bool,
+) -> Result<DeployedLinkMethod, SysError> {
+    if strategy == LinkStrategy::AutoHardlink && same_volume {
         if is_directory_junction(dst) {
             remove_directory_junction(dst)?;
         }
@@ -369,11 +433,11 @@ pub fn deploy_directory(
         }
     }
 
-    copy_dir_recursive_verified(src, dst)?;
+    copy_dir_recursive_fast(src, dst)?;
     Ok(DeployedLinkMethod::VerifiedCopy)
 }
 
-fn copy_dir_recursive_verified(src: &Path, dst: &Path) -> Result<(), SysError> {
+fn copy_dir_recursive_fast(src: &Path, dst: &Path) -> Result<(), SysError> {
     fs::create_dir_all(dst).map_err(|e| SysError::io(dst, e))?;
     for entry in fs::read_dir(src).map_err(|e| SysError::io(src, e))? {
         let entry = entry.map_err(|e| SysError::io(src, e))?;
@@ -383,9 +447,13 @@ fn copy_dir_recursive_verified(src: &Path, dst: &Path) -> Result<(), SysError> {
         let child_src = entry.path();
         let child_dst = dst.join(entry.file_name());
         if file_type.is_dir() {
-            copy_dir_recursive_verified(&child_src, &child_dst)?;
+            copy_dir_recursive_fast(&child_src, &child_dst)?;
         } else if file_type.is_file() {
-            verified_copy(&child_src, &child_dst)?;
+            let expected_len = entry
+                .metadata()
+                .map_err(|e| SysError::io(&child_src, e))?
+                .len();
+            fast_copy_known_len(&child_src, &child_dst, expected_len)?;
         }
     }
     Ok(())

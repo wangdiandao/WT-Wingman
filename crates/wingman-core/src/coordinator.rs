@@ -7,8 +7,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use wingman_config::{
     ConfigStore, DataPaths, DeployStrategy, DetectedGameDirRecord, GameDirSource, Language,
-    Playset, SightScope, SkinRecord, StoreNotice, UiDensity, WindowGeometry, backups_dir_for,
-    library_dir_for,
+    Playset, SightScope, SkinRecord, StoreNotice, ThemeMode, UiDensity, WindowGeometry,
+    backups_dir_for, library_dir_for,
 };
 use wingman_game::{
     ConfigBlkManager, ConfigBlkStatus, DetectedInstallation, GamePaths, InstallSource,
@@ -322,6 +322,24 @@ impl<P: ProcessChecker> WingmanCore<P> {
         Ok(())
     }
 
+    /// Updates the color scheme / theme mode preference (`System` / `Light` / `Dark`), persisting
+    /// atomically to `settings.toml` and bumping the snapshot revision.
+    pub fn set_theme_mode(&mut self, mode: ThemeMode) -> Result<(), CoreError> {
+        self.store.syncable.theme_mode = mode;
+        self.store.save_settings()?;
+        self.rebuild_snapshot();
+        Ok(())
+    }
+
+    /// Updates the theme accent seed color (ARGB `0xAARRGGBB`, default Steel Blue `0xFF2B_5E82`),
+    /// persisting atomically to `settings.toml` and bumping the snapshot revision.
+    pub fn set_theme_seed(&mut self, seed: u32) -> Result<(), CoreError> {
+        self.store.syncable.theme_seed = seed;
+        self.store.save_settings()?;
+        self.rebuild_snapshot();
+        Ok(())
+    }
+
     /// Updates the UI density preference (`Compact` / `Standard` / `Comfortable`).
     pub fn set_ui_density(&mut self, density: UiDensity) -> Result<(), CoreError> {
         self.store.local.ui_density = density;
@@ -525,18 +543,17 @@ impl<P: ProcessChecker> WingmanCore<P> {
             return Err(wingman_config::ConfigError::PlaysetNotFound(id.clone()).into());
         }
 
-        self.ensure_game_not_running()?;
-
-        let prev = self.store.syncable.active_playset_id.clone();
-        self.store
-            .syncable
-            .set_active_playset(playset_id.as_deref())?;
-
         if self.store.local.game_dir.is_some() {
+            let prev = self.store.syncable.active_playset_id.clone();
+            self.store
+                .syncable
+                .set_active_playset(playset_id.as_deref())?;
+
+            // `reconcile_active_playset` performs the game-running process check once as its first
+            // step, avoiding duplicate OS process enumeration.
             match self.reconcile_active_playset() {
                 Ok(report) => {
                     self.store.save_settings()?;
-                    self.rebuild_snapshot();
                     Ok(Some(report))
                 }
                 Err(err) => {
@@ -547,6 +564,10 @@ impl<P: ProcessChecker> WingmanCore<P> {
                 }
             }
         } else {
+            self.ensure_game_not_running()?;
+            self.store
+                .syncable
+                .set_active_playset(playset_id.as_deref())?;
             self.store.save_settings()?;
             self.rebuild_snapshot();
             Ok(None)
@@ -887,7 +908,23 @@ impl<P: ProcessChecker> WingmanCore<P> {
         )?;
 
         self.store.save_ledger()?;
-        self.refresh_environment();
+
+        // Update cached environment state incrementally without triggering redundant OS process
+        // snapshots or crawling `Documents/My Games/WarThunder/Saves` on every switch.
+        self.cached_running_processes.clear();
+        if report.config_blk_updated || self.cached_config_blk.is_none() {
+            let mgr = ConfigBlkManager::with_process_checker(
+                game_paths.root(),
+                BorrowedProcessChecker(&self.process_checker),
+            );
+            self.cached_config_blk = mgr.inspect().ok();
+        } else if let (Some(cached), Some(switches)) =
+            (self.cached_config_blk.as_mut(), &report.config_switches)
+        {
+            cached.switches = switches.clone();
+            cached.hangar_blk = switches.hangar_blk.clone();
+        }
+        self.rebuild_snapshot();
         Ok(report)
     }
 

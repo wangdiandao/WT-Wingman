@@ -18,9 +18,10 @@ pub use snapshot::{
 // Re-export key domain types so UI layers only need to depend on `wingman-core`.
 pub use wingman_blk::ConfigSwitches;
 pub use wingman_config::{
-    AppSettings, DataPaths, DeployStrategy, HangarRecord, Language, LocModRecord, LocParadigm,
-    MissionRecord, Playset, SightRecord, SightScope, SkinRecord, SoundDomainTag, SoundModRecord,
-    StoreNotice, UiDensity, VANILLA_DISPLAY_NAME_EN, VANILLA_DISPLAY_NAME_ZH, WindowGeometry,
+    AppSettings, DEFAULT_THEME_SEED, DataPaths, DeployStrategy, HangarRecord, Language,
+    LocModRecord, LocParadigm, MissionRecord, Playset, SightRecord, SightScope, SkinRecord,
+    SoundDomainTag, SoundModRecord, StoreNotice, ThemeMode, UiDensity, VANILLA_DISPLAY_NAME_EN,
+    VANILLA_DISPLAY_NAME_ZH, WindowGeometry,
 };
 pub use wingman_game::{ConfigBlkStatus, DetectedInstallation, UserSightsLocation};
 pub use wingman_mods::{

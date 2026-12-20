@@ -4,7 +4,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use wingman_config::{
     AppSettings, HangarRecord, LocModRecord, MissionRecord, SightRecord, SkinRecord,
-    SoundModRecord, StoreNotice,
+    SoundModRecord, StoreNotice, ThemeMode,
 };
 use wingman_game::{ConfigBlkStatus, DetectedInstallation, UserSightsLocation};
 use wingman_mods::{BankConflict, EffectiveBankEntry};
@@ -178,6 +178,20 @@ pub struct SettingsSlice {
     pub backups_dir: PathBuf,
     pub discovered_installations: Vec<DetectedInstallation>,
     pub notices: Vec<StoreNotice>,
+}
+
+impl SettingsSlice {
+    /// Returns the configured color scheme / theme mode (`System` / `Light` / `Dark`).
+    #[must_use]
+    pub const fn theme_mode(&self) -> ThemeMode {
+        self.settings.theme_mode
+    }
+
+    /// Returns the configured accent theme seed color (ARGB `0xAARRGGBB`).
+    #[must_use]
+    pub const fn theme_seed(&self) -> u32 {
+        self.settings.theme_seed
+    }
 }
 
 /// Immutable, domain-sliced application snapshot produced by [`crate::WingmanCore`].

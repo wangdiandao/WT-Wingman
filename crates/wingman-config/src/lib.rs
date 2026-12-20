@@ -31,8 +31,9 @@ pub use playset::{
     DeleteActiveFallback, Playset, VANILLA_DISPLAY_NAME_EN, VANILLA_DISPLAY_NAME_ZH,
 };
 pub use settings::{
-    AppSettings, CONFIG_SCHEMA_VERSION, DeployStrategy, DetectedGameDirRecord, GameDirSource,
-    Language, LocalMachineConfig, SyncableConfig, UiDensity, WindowGeometry,
+    AppSettings, CONFIG_SCHEMA_VERSION, DEFAULT_THEME_SEED, DeployStrategy, DetectedGameDirRecord,
+    GameDirSource, Language, LocalMachineConfig, SyncableConfig, ThemeMode, UiDensity,
+    WindowGeometry,
 };
 
 /// High-level persistent store aggregating dual-domain settings, playsets, mod library registry,
@@ -428,6 +429,8 @@ mod tests {
                 byte_size: 659_947,
                 deployed_at: 1_700_000_000,
                 is_dir: false,
+                source_path: None,
+                source_mtime_secs: None,
             })
             .unwrap();
         store.save_all().unwrap();
@@ -477,6 +480,8 @@ mod tests {
                 byte_size: 10,
                 deployed_at: 0,
                 is_dir: false,
+                source_path: None,
+                source_mtime_secs: None,
             }),
             Err(ConfigError::UnsafeRelativePath(_))
         ));
@@ -489,6 +494,8 @@ mod tests {
                 byte_size: 10,
                 deployed_at: 0,
                 is_dir: false,
+                source_path: None,
+                source_mtime_secs: None,
             }),
             Err(ConfigError::UnsafeRelativePath(_))
         ));
@@ -502,6 +509,8 @@ mod tests {
                 byte_size: 1024,
                 deployed_at: 1,
                 is_dir: false,
+                source_path: None,
+                source_mtime_secs: None,
             })
             .unwrap();
         ledger
@@ -513,6 +522,8 @@ mod tests {
                 byte_size: 2048,
                 deployed_at: 1,
                 is_dir: false,
+                source_path: None,
+                source_mtime_secs: None,
             })
             .unwrap();
 
@@ -663,12 +674,64 @@ mod tests {
 
         // AppSettings projection roundtrip
         let mut settings = store.app_settings();
+        assert_eq!(settings.theme_mode, ThemeMode::System);
+        assert_eq!(settings.theme_seed, DEFAULT_THEME_SEED);
         settings.language = Language::EnUs;
         settings.deploy_strategy = DeployStrategy::AlwaysCopy;
+        settings.theme_mode = ThemeMode::Dark;
+        settings.theme_seed = 0xFF1E_88E5;
         settings.active_playset_id = Some(ps_id.clone());
         settings.backup_dir = dir.path().join("CustomData");
         store.apply_app_settings(settings.clone()).unwrap();
         assert_eq!(store.app_settings(), settings);
         assert!(!store.syncable.is_vanilla());
+    }
+
+    #[test]
+    fn backwards_compatible_settings_toml_and_ledger_json_deserialization() {
+        // Legacy settings.toml without theme_mode / theme_seed must deserialize with defaults.
+        let legacy_toml = r#"
+schema_version = 1
+language = "zh-CN"
+deploy_strategy = "AutoHardlink"
+playsets = []
+"#;
+        let parsed: SyncableConfig = toml::from_str(legacy_toml).unwrap();
+        assert_eq!(parsed.theme_mode, ThemeMode::System);
+        assert_eq!(parsed.theme_seed, DEFAULT_THEME_SEED);
+
+        // Snake-case theme_mode serialization roundtrip.
+        let dark = SyncableConfig {
+            theme_mode: ThemeMode::Dark,
+            theme_seed: 0xFF33_6699,
+            ..Default::default()
+        };
+        let encoded = toml::to_string_pretty(&dark).unwrap();
+        assert!(encoded.contains("theme_mode = \"dark\""));
+        let decoded: SyncableConfig = toml::from_str(&encoded).unwrap();
+        assert_eq!(decoded.theme_mode, ThemeMode::Dark);
+        assert_eq!(decoded.theme_seed, 0xFF33_6699);
+
+        // Legacy ledger.json without source_path / source_mtime_secs / managed_loc_mod_ids.
+        let legacy_ledger = r#"{
+            "schema_version": 1,
+            "game_dir": "F:\\War Thunder",
+            "active_playset_id": "ps-1",
+            "entries": [{
+                "relative_path": "sound/mod/crew.bank",
+                "surface": "sound_mod",
+                "mod_id": "snd-1",
+                "method": "copy",
+                "byte_size": 1024,
+                "deployed_at": 1700000000,
+                "is_dir": false
+            }],
+            "managed_blk_entries": []
+        }"#;
+        let ledger: DeploymentLedger = serde_json::from_str(legacy_ledger).unwrap();
+        assert_eq!(ledger.entries.len(), 1);
+        assert_eq!(ledger.entries[0].source_path, None);
+        assert_eq!(ledger.entries[0].source_mtime_secs, None);
+        assert!(ledger.managed_loc_mod_ids.is_empty());
     }
 }

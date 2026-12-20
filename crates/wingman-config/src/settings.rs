@@ -11,6 +11,22 @@ use crate::playset::{
 /// Current schema version for `settings.toml` and `local.toml`.
 pub const CONFIG_SCHEMA_VERSION: u32 = 1;
 
+/// Default accent theme seed color (Steel Blue, ARGB `0xFF2B5E82`).
+pub const DEFAULT_THEME_SEED: u32 = 0xFF2B_5E82;
+
+/// Application color scheme / theme mode preference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeMode {
+    /// Follow the operating system's light/dark theme.
+    #[default]
+    System,
+    /// Always use the light color scheme.
+    Light,
+    /// Always use the dark color scheme.
+    Dark,
+}
+
 /// Supported UI language codes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum Language {
@@ -99,6 +115,12 @@ pub struct SyncableConfig {
     pub language: Language,
     #[serde(default)]
     pub deploy_strategy: DeployStrategy,
+    /// Color scheme mode (`system`, `light`, or `dark`).
+    #[serde(default)]
+    pub theme_mode: ThemeMode,
+    /// Accent seed color in ARGB `0xAARRGGBB` format (default Steel Blue `0xFF2B_5E82`).
+    #[serde(default = "default_theme_seed")]
+    pub theme_seed: u32,
     /// Active playset ID. `None` represents the built-in virtual **Vanilla (`纯净模式`)** state.
     #[serde(default)]
     pub active_playset_id: Option<String>,
@@ -113,6 +135,8 @@ impl Default for SyncableConfig {
             schema_version: CONFIG_SCHEMA_VERSION,
             language: Language::default(),
             deploy_strategy: DeployStrategy::default(),
+            theme_mode: ThemeMode::default(),
+            theme_seed: DEFAULT_THEME_SEED,
             active_playset_id: None,
             playsets: Vec::new(),
         }
@@ -316,6 +340,12 @@ pub struct AppSettings {
     pub known_game_dirs: Vec<DetectedGameDirRecord>,
     pub backup_dir: PathBuf,
     pub deploy_strategy: DeployStrategy,
+    /// Color scheme mode (`system`, `light`, or `dark`).
+    #[serde(default)]
+    pub theme_mode: ThemeMode,
+    /// Accent seed color in ARGB `0xAARRGGBB` format (default Steel Blue `0xFF2B_5E82`).
+    #[serde(default = "default_theme_seed")]
+    pub theme_seed: u32,
     /// `None` = Vanilla (`纯净模式`), `Some(id)` = active playset.
     pub active_playset_id: Option<String>,
     #[serde(default)]
@@ -333,6 +363,8 @@ impl AppSettings {
             known_game_dirs: local.known_game_dirs.clone(),
             backup_dir: local.backup_dir.clone(),
             deploy_strategy: syncable.deploy_strategy,
+            theme_mode: syncable.theme_mode,
+            theme_seed: syncable.theme_seed,
             active_playset_id: syncable.active_playset_id.clone(),
             ui_density: local.ui_density,
             window_geometry: local.window_geometry,
@@ -348,6 +380,8 @@ impl AppSettings {
         syncable.set_active_playset(self.active_playset_id.as_deref())?;
         syncable.language = self.language;
         syncable.deploy_strategy = self.deploy_strategy;
+        syncable.theme_mode = self.theme_mode;
+        syncable.theme_seed = self.theme_seed;
         local.game_dir = self.game_dir.clone();
         local.known_game_dirs = self.known_game_dirs.clone();
         local.backup_dir = self.backup_dir.clone();
@@ -364,4 +398,8 @@ impl AppSettings {
 
 const fn default_schema_version() -> u32 {
     CONFIG_SCHEMA_VERSION
+}
+
+const fn default_theme_seed() -> u32 {
+    DEFAULT_THEME_SEED
 }

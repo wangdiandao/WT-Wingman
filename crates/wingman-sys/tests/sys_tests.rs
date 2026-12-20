@@ -5,9 +5,9 @@ use tempfile::TempDir;
 use wingman_sys::{
     DataDirSource, DeployedLinkMethod, LinkStrategy, MockProcessChecker, ProcessChecker,
     SystemProcessChecker, atomic_write, atomic_write_str, create_directory_junction,
-    deploy_directory, deploy_file, extract_cli_data_dir, is_directory_junction, is_read_only,
-    is_same_volume, remove_directory_junction, resolve_app_paths_with, strip_verbatim_prefix,
-    verified_copy,
+    deploy_directory, deploy_file, extract_cli_data_dir, fast_copy, is_directory_junction,
+    is_read_only, is_same_volume, remove_directory_junction, resolve_app_paths_with,
+    strip_verbatim_prefix, verified_copy,
 };
 
 #[test]
@@ -197,6 +197,29 @@ fn app_paths_resolution_and_cli_parsing() {
     fb_paths.ensure_dirs().unwrap();
     assert!(fb_paths.library_dir.is_dir());
     assert!(fb_paths.backups_dir.is_dir());
+}
+
+#[test]
+fn fast_copy_preserves_existing_hardlink_source() {
+    let dir = TempDir::new().expect("tempdir");
+    let lib_a = dir.path().join("lib_a.bank");
+    let lib_b = dir.path().join("lib_b.bank");
+    fs::write(&lib_a, b"ORIGINAL_A_DATA").unwrap();
+    fs::write(&lib_b, b"REPLACEMENT_B_LONGER_DATA").unwrap();
+
+    let dst = dir.path().join("game/sound/mod/crew.bank");
+    deploy_file(&lib_a, &dst, LinkStrategy::AutoHardlink).unwrap();
+    assert_eq!(fs::read(&dst).unwrap(), b"ORIGINAL_A_DATA");
+
+    // fast_copy onto an existing hardlink must unlink dst first so lib_a is never overwritten!
+    let n = fast_copy(&lib_b, &dst).unwrap();
+    assert_eq!(n, b"REPLACEMENT_B_LONGER_DATA".len() as u64);
+    assert_eq!(fs::read(&dst).unwrap(), b"REPLACEMENT_B_LONGER_DATA");
+    assert_eq!(
+        fs::read(&lib_a).unwrap(),
+        b"ORIGINAL_A_DATA",
+        "immutable library source must never be modified through a hardlink"
+    );
 }
 
 #[test]
