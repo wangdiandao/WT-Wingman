@@ -1,18 +1,21 @@
-//! Application window shell with minimal `TitleBar`, collapsible 3-item sidebar
-//! (`Home`, `Manage`, `Settings`), feature outlet, and `SnackbarHost`.
+//! Application window shell with minimal `TitleBar`, pixel-aligned collapsible 3-item sidebar
+//! (`Home`, `Manage`, `Settings`) using native Material 3 `Button` ripple/morph motion,
+//! feature outlet, and `SnackbarHost`.
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AccessibleAction, App, AppContext, Bounds, Context, Entity, InteractiveElement, IntoElement,
-    ParentElement, Render, Role, SharedString, StatefulInteractiveElement, Styled, Subscription,
-    Window, WindowBounds, WindowOptions, div, px, size,
+    App, AppContext, Bounds, Context, Entity, InteractiveElement, IntoElement, ParentElement,
+    Render, SharedString, Styled, Subscription, Window, WindowBounds, WindowOptions, div, px, size,
 };
 use gpui_material::foundation::{animate, current_material_theme, set_material_theme};
-use gpui_material::theme::{ColorRole, MotionKind, MotionSpeed};
+use gpui_material::theme::{ColorRole, LogicalEdges, MotionKind, MotionSpeed};
 use gpui_material::window_chrome::{
     CaptionButtonLabels, TitleBar, TitleBarColors, title_bar_window_options_with_height,
 };
-use gpui_material::{ControlSize, IconButton, Snackbar, SnackbarHost, Text, Tooltip};
+use gpui_material::{
+    Button, ButtonColors, ButtonVariant, ControlSize, IconButton, Snackbar, SnackbarHost, Text,
+    Tooltip,
+};
 use gpui_material_symbols::Symbol;
 
 use crate::features::home::HomeView;
@@ -27,8 +30,12 @@ const DEFAULT_WIDTH_PX: f32 = 1120.0;
 const DEFAULT_HEIGHT_PX: f32 = 720.0;
 const MIN_WIDTH_PX: f32 = 820.0;
 const MIN_HEIGHT_PX: f32 = 520.0;
+/// Expanded sidebar outer width (includes 10px horizontal padding on each side and 1px right border).
 const SIDEBAR_EXPANDED_PX: f32 = 196.0;
-const SIDEBAR_COLLAPSED_PX: f32 = 68.0;
+/// Collapsed sidebar outer width: 10px left + 58px Material Button min-width + 10px right + 1px border = 79px,
+/// centering every icon on x = 39px to match the TitleBar toggle button (8px TitleBar inset + 7px pl + 24px).
+const SIDEBAR_COLLAPSED_PX: f32 = 79.0;
+const SIDEBAR_PAD_X_PX: f32 = 10.0;
 
 /// Returns default desktop [`WindowOptions`] configured for WT-Wingman's custom title bar.
 pub fn main_window_options(cx: &App) -> WindowOptions {
@@ -152,16 +159,18 @@ impl AppShell {
             Symbol::MENU
         };
 
+        // TitleBar adds 8px leading inset on Windows and IconButton::Small has a 48px
+        // interactive target width (40px visual circle centered inside 48px). Adding 7px here
+        // puts the target at x = [15, 63] (center x = 39px), matching the sidebar icon axis.
         let leading = div()
             .flex()
             .items_center()
             .gap(px(6.))
-            .pl(px(8.))
-            .child(Tooltip::plain(
-                "sidebar-toggle-tip",
+            .pl(px(7.))
+            .child(
                 IconButton::standard(
                     "sidebar-toggle-btn",
-                    toggle_label.clone(),
+                    toggle_label,
                     symbol_icon(toggle_symbol),
                 )
                 .size(ControlSize::Small)
@@ -171,8 +180,7 @@ impl AppShell {
                         cx.notify();
                     });
                 }),
-                toggle_label,
-            ))
+            )
             .child(
                 div()
                     .size(px(24.))
@@ -221,23 +229,27 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let active = self.route == route;
-        let weak_click = cx.entity().downgrade();
-        let weak_a11y = cx.entity().downgrade();
+        let weak = cx.entity().downgrade();
 
-        let bg = if active {
-            role_color(ColorRole::SecondaryContainer, window, cx)
+        let (variant, fg_role, colors) = if active {
+            (
+                ButtonVariant::FilledTonal,
+                ColorRole::OnSecondaryContainer,
+                ButtonColors {
+                    container: Some(role_color(ColorRole::SecondaryContainer, window, cx)),
+                    content: Some(role_color(ColorRole::OnSecondaryContainer, window, cx)),
+                    ..ButtonColors::default()
+                },
+            )
         } else {
-            gpui::transparent_black()
-        };
-        let hover_bg = if active {
-            role_color(ColorRole::SecondaryContainer, window, cx)
-        } else {
-            role_color(ColorRole::OnSurface, window, cx).opacity(0.08)
-        };
-        let fg_role = if active {
-            ColorRole::OnSecondaryContainer
-        } else {
-            ColorRole::OnSurfaceVariant
+            (
+                ButtonVariant::Text,
+                ColorRole::OnSurfaceVariant,
+                ButtonColors {
+                    content: Some(role_color(ColorRole::OnSurfaceVariant, window, cx)),
+                    ..ButtonColors::default()
+                },
+            )
         };
         let fg_color = role_color(fg_role, window, cx);
         let icon = if active {
@@ -246,55 +258,59 @@ impl AppShell {
             symbol_icon(symbol)
         };
 
-        let item = div()
-            .id(SharedString::from(format!(
-                "sidebar-item-{}",
-                route.as_id()
-            )))
-            .role(Role::Button)
-            .aria_label(label.clone())
-            .on_a11y_action(AccessibleAction::Click, move |_, _, cx| {
-                let _ = weak_a11y.update(cx, |shell, cx| {
-                    if shell.route != route {
-                        shell.route = route;
-                        cx.notify();
-                    }
-                });
-            })
-            .on_click(move |_, _, cx| {
-                let _ = weak_click.update(cx, |shell, cx| {
-                    if shell.route != route {
-                        shell.route = route;
-                        cx.notify();
-                    }
-                });
-            })
+        // 19px start inset + 20px icon puts the icon center at 10 + 19 + 10 = 39px in both
+        // expanded (175px button) and collapsed (58px capsule button) states.
+        let body = div()
             .w_full()
-            .h(px(44.))
-            .px(if expanded { px(14.) } else { px(0.) })
-            .rounded_full()
-            .bg(bg)
-            .hover(move |s| s.bg(hover_bg))
-            .cursor_pointer()
             .flex()
             .items_center()
-            .when(!expanded, |d| d.justify_center())
+            .pl(px(19.))
             .gap(px(12.))
-            .child(icon.size(px(20.)).color_override(fg_color))
+            .child(
+                div()
+                    .size(px(20.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon.size(px(20.)).color_override(fg_color)),
+            )
             .when(expanded, |d| {
                 d.child(
-                    Text::label_large(label.clone())
-                        .color(fg_role)
-                        .truncate_to_container(),
+                    div().flex_1().min_w_0().child(
+                        Text::label_large(label.clone())
+                            .color(fg_role)
+                            .truncate_to_container(),
+                    ),
                 )
             });
 
+        let button = Button::new(
+            SharedString::from(format!("sidebar-item-{}", route.as_id())),
+            label.clone(),
+        )
+        .variant(variant)
+        .size(ControlSize::Small)
+        .height(px(40.))
+        .full_width(true)
+        .content_padding(LogicalEdges::ZERO)
+        .colors(colors)
+        .content(body)
+        .on_activate(move |_, cx| {
+            let _ = weak.update(cx, |shell, cx| {
+                if shell.route != route {
+                    shell.route = route;
+                    cx.notify();
+                }
+            });
+        });
+
         if expanded {
-            item.into_any_element()
+            button.into_any_element()
         } else {
             Tooltip::plain(
                 SharedString::from(format!("sidebar-tip-{}", route.as_id())),
-                item,
+                button,
                 label,
             )
             .into_any_element()
@@ -325,7 +341,7 @@ impl AppShell {
             .bg(role_color(ColorRole::SurfaceContainerLow, window, cx))
             .border_r_1()
             .border_color(role_color(ColorRole::OutlineVariant, window, cx).opacity(0.45))
-            .px(px(10.))
+            .px(px(SIDEBAR_PAD_X_PX))
             .py(px(10.))
             .flex()
             .flex_col()
