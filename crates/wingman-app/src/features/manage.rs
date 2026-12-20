@@ -1279,7 +1279,6 @@ impl Render for ManageView {
                 selected_playset_id: manage_playset_id.as_deref(),
                 on_hero_surface: false,
                 disabled: false,
-                trigger_locked: is_locked,
                 lock_active_playset: game_running,
             },
             window,

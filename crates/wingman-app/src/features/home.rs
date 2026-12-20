@@ -228,7 +228,6 @@ impl Render for HomeView {
                 selected_playset_id: ov.active_playset_id.as_deref(),
                 on_hero_surface: true,
                 disabled: game_running,
-                trigger_locked: false,
                 lock_active_playset: false,
             },
             window,

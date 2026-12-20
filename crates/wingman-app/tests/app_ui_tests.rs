@@ -1310,8 +1310,8 @@ fn manage_locks_active_playset_and_unlocks_other_playsets_while_game_running(
         assert!(
             window
                 .try_find("manage-playset-menu-trigger-lock")
-                .is_some(),
-            "Manage playset trigger must show lock icon when viewing running active playset"
+                .is_none(),
+            "Manage playset trigger must NOT render a lock icon"
         );
         assert_ne!(
             window.find("manage-playset-menu-trigger").disabled(),
@@ -1367,8 +1367,8 @@ fn manage_locks_active_playset_and_unlocks_other_playsets_while_game_running(
             Some(true)
         );
 
-        // Open Manage playset dropdown: active playset shows lock icon + disabled delete button,
-        // while non-active playset remains deletable and selectable!
+        // Open Manage playset dropdown: active playset has its delete button disabled (no lock
+        // icon), while non-active playset remains deletable and selectable!
         window.click("manage-playset-menu-trigger", cx);
         window.render_frame(cx);
         assert!(
@@ -1376,8 +1376,8 @@ fn manage_locks_active_playset_and_unlocks_other_playsets_while_game_running(
                 .try_find(SharedString::from(format!(
                     "manage-playset-menu-lock-{ps_active_id}"
                 )))
-                .is_some(),
-            "running active playset row must show lock icon in Manage dropdown"
+                .is_none(),
+            "running active playset row must NOT render a lock icon in Manage dropdown"
         );
         assert_eq!(
             window
@@ -1405,12 +1405,6 @@ fn manage_locks_active_playset_and_unlocks_other_playsets_while_game_running(
         );
         window.render_frame(cx);
 
-        assert!(
-            window
-                .try_find("manage-playset-menu-trigger-lock")
-                .is_none(),
-            "lock icon must disappear when viewing a non-active playset"
-        );
         assert_eq!(
             store.read(cx).manage_playset_id(),
             Some(ps_other_id.as_str())
@@ -1508,11 +1502,6 @@ fn manage_locks_active_playset_and_unlocks_other_playsets_while_game_running(
             store.read(cx).manage_playset_id(),
             Some(ps_active_id.as_str()),
             "exiting the game must sync Manage back to the deployed active playset"
-        );
-        assert!(
-            window
-                .try_find("manage-playset-menu-trigger-lock")
-                .is_none()
         );
         assert_ne!(
             window

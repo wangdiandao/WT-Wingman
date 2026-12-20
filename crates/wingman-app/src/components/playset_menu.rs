@@ -8,7 +8,6 @@
 
 use std::rc::Rc;
 
-use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AccessibleAction, Anchor, App, InteractiveElement, MouseButton, ParentElement, Role,
     SharedString, StatefulInteractiveElement, Styled, Window, div, px,
@@ -56,11 +55,8 @@ pub struct PlaysetMenuOptions<'a> {
     pub on_hero_surface: bool,
     /// Disables the trigger pill (greyed out, non-interactive) and prevents opening the dropdown.
     pub disabled: bool,
-    /// Shows a subtle lock icon (`Symbol::LOCK`) on the trigger pill (Manage viewing the running
-    /// locked playset).
-    pub trigger_locked: bool,
-    /// Marks the currently deployed active playset row as locked (lock icon + disabled delete
-    /// button) while keeping all other playsets editable & deletable.
+    /// Disables the trailing delete button on the currently deployed active playset row while
+    /// keeping all other playsets editable & deletable (used in Manage while War Thunder runs).
     pub lock_active_playset: bool,
 }
 
@@ -142,21 +138,6 @@ pub fn render_playset_menu(
                 .color_override(effective_fg)
                 .truncate(px(180.)),
         )
-        .when(options.trigger_locked, |row| {
-            row.child(
-                div()
-                    .id(SharedString::from(format!("{menu_id}-trigger-lock")))
-                    .test_support()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        symbol_icon(Symbol::LOCK)
-                            .size(px(15.))
-                            .color_override(effective_fg),
-                    ),
-            )
-        })
         .child(
             symbol_icon(Symbol::ARROW_DROP_DOWN)
                 .size(px(18.))
@@ -183,37 +164,21 @@ pub fn render_playset_menu(
 
     let mut items: Vec<MenuItem> = Vec::with_capacity(overview.playsets.len() + 3);
 
-    // 1. Top item: Vanilla / 纯净模式 (no delete button; shows subtle lock icon if running Vanilla)
-    let lock_color = role_color(ColorRole::OnSurfaceVariant, window, cx);
+    // 1. Top item: Vanilla / 纯净模式 (no delete button)
     let select_vanilla = Rc::clone(&actions.on_select);
-    let mut vanilla_item = MenuItem::new(
-        SharedString::from(format!("{menu_id}-vanilla")),
-        rust_i18n::t!("playset.vanilla").into_owned(),
-    )
-    .selected(selected_is_vanilla)
-    .leading(|| symbol_icon(Symbol::SHIELD).size(px(18.)))
-    .on_activate(move |window, cx| {
-        select_vanilla(None, window, cx);
-    });
-    if options.lock_active_playset && overview.is_vanilla {
-        let vanilla_lock_id = SharedString::from(format!("{menu_id}-vanilla-lock"));
-        vanilla_item = vanilla_item.trailing(move || {
-            div()
-                .id(vanilla_lock_id.clone())
-                .test_support()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    symbol_icon(Symbol::LOCK)
-                        .size(px(15.))
-                        .color_override(lock_color),
-                )
-        });
-    }
-    items.push(vanilla_item);
+    items.push(
+        MenuItem::new(
+            SharedString::from(format!("{menu_id}-vanilla")),
+            rust_i18n::t!("playset.vanilla").into_owned(),
+        )
+        .selected(selected_is_vanilla)
+        .leading(|| symbol_icon(Symbol::SHIELD).size(px(18.)))
+        .on_activate(move |window, cx| {
+            select_vanilla(None, window, cx);
+        }),
+    );
 
-    // 2. User playsets: name on left, lock/delete controls on right
+    // 2. User playsets: name on left, delete button on right (disabled on running active playset)
     let trash_color = role_color(ColorRole::OnSurfaceVariant, window, cx);
     let trash_hover_bg = role_color(ColorRole::ErrorContainer, window, cx);
     let trash_hover_fg = role_color(ColorRole::OnErrorContainer, window, cx);
@@ -227,7 +192,6 @@ pub fn render_playset_menu(
         let delete_cb = Rc::clone(&actions.on_delete);
         let close_cb = Rc::clone(&close_for_delete);
         let delete_btn_id = SharedString::from(format!("{menu_id}-del-{}", ps.id));
-        let lock_icon_id = SharedString::from(format!("{menu_id}-lock-{}", ps.id));
         let is_selected = options.selected_playset_id == Some(ps.id.as_str());
         let is_locked_row = options.lock_active_playset && ps.is_active;
 
@@ -244,36 +208,17 @@ pub fn render_playset_menu(
         let item = if is_locked_row {
             item.trailing(move || {
                 div()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
                     .child(
-                        div()
-                            .id(lock_icon_id.clone())
-                            .test_support()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                symbol_icon(Symbol::LOCK)
-                                    .size(px(15.))
-                                    .color_override(lock_color),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                cx.stop_propagation();
-                            })
-                            .child(
-                                IconButton::standard(
-                                    delete_btn_id.clone(),
-                                    delete_a11y.clone(),
-                                    symbol_icon(Symbol::DELETE),
-                                )
-                                .size(ControlSize::ExtraSmall)
-                                .disabled(true),
-                            ),
+                        IconButton::standard(
+                            delete_btn_id.clone(),
+                            delete_a11y.clone(),
+                            symbol_icon(Symbol::DELETE),
+                        )
+                        .size(ControlSize::ExtraSmall)
+                        .disabled(true),
                     )
             })
         } else {
