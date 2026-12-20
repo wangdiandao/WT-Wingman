@@ -9,29 +9,35 @@ use gpui::{
     AppContext as _, ElementId, Role, SharedString, TestAppContext, WindowAppearance,
     WindowOptions, px,
 };
+use gpui_material::foundation::{
+    ReduceMotionPreference, current_material_theme, set_reduce_motion_preference,
+};
 use gpui_material::test::{
     TestAppContextExt as _, TestQueryExt as _, TestWindowExt as _, painted_quads,
 };
-use gpui_material::theme::ColorRole;
+use gpui_material::theme::{Appearance, ColorRole, Density};
 use gpui_material_symbols::Symbol;
 use tempfile::TempDir;
 use wingman_app::components::import_sheet::{
     ImportSession, mod_kind_label, needs_confirmation_sheet,
 };
+use wingman_app::components::playset_menu::PLAYSET_MENU_WIDTH_PX;
 use wingman_app::features::home::format_version_badge;
 use wingman_app::icons::{symbol_icon, symbol_icon_filled};
 use wingman_app::store::{commit_import_on_core, format_bytes, sniff_on_core};
 use wingman_app::theme::{
-    RUNNING_HERO_CONTAINER_DARK_ARGB, RUNNING_HERO_CONTAINER_LIGHT_ARGB, RUNNING_HERO_CONTENT_ARGB,
-    argb_hsla, hero_card_idle_color_roles, hero_card_palette, hero_card_palette_for_theme,
+    ACCENT_COLOR_PRESETS, RUNNING_HERO_CONTAINER_DARK_ARGB, RUNNING_HERO_CONTAINER_LIGHT_ARGB,
+    RUNNING_HERO_CONTENT_ARGB, argb_hsla, hero_card_idle_color_roles, hero_card_palette,
+    hero_card_palette_for_theme,
 };
 use wingman_app::{
     AppLocale, AppShell, AppStore, ManageCategory, ManageTab, apply_locale, build_theme,
-    parse_cli_data_dir,
+    build_theme_with, parse_cli_data_dir,
 };
 use wingman_core::{
     ArchiveFormat, CommitImportOptions, DataPaths, DeployStrategy, ImportVariant, Language,
-    ModKind, SightScope, SniffOutcome, SniffResult, SniffWarning, SoundDomainTag, VariantMetadata,
+    ModKind, SightScope, SniffOutcome, SniffResult, SniffWarning, SoundDomainTag, ThemeMode,
+    UiDensity, VariantMetadata,
 };
 
 #[test]
@@ -357,6 +363,7 @@ fn interactive_playset_trigger_width_delete_a11y_and_settings_language(cx: &mut 
         store
             .update(cx, |s, cx| s.switch_playset_sync(Some(p1.id.clone()), cx))
             .unwrap();
+        store.update(cx, |s, cx| s.set_manage_playset_id(Some(p1.id.clone()), cx));
         (p1.id, p2.id)
     });
 
@@ -436,10 +443,34 @@ fn interactive_playset_trigger_width_delete_a11y_and_settings_language(cx: &mut 
             Some(ps1_id.as_str())
         );
 
-        // 5. Open Manage playset dropdown and click Vanilla -> switches to Vanilla mode
+        // 5. Open Manage playset dropdown and click Vanilla -> switches ONLY Manage editing target,
+        //    leaving Home's active_playset_id untouched!
         window.click("manage-playset-menu-trigger", cx);
         window.render_frame(cx);
         window.click("manage-playset-menu-vanilla", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            store.read(cx).manage_playset_id(),
+            None,
+            "clicking Vanilla in Manage dropdown should set Manage editing target to Vanilla"
+        );
+        assert_eq!(
+            store
+                .read(cx)
+                .snapshot()
+                .overview
+                .active_playset_id
+                .as_deref(),
+            Some(ps1_id.as_str()),
+            "Manage dropdown must NOT modify Home's active playset"
+        );
+
+        // Switch Home to Vanilla via Home's dropdown -> updates active_playset_id
+        window.click("sidebar-item-home", cx);
+        window.render_frame(cx);
+        window.click("home-playset-menu-trigger", cx);
+        window.render_frame(cx);
+        window.click("home-playset-menu-vanilla", cx);
         window.render_frame(cx);
     })
     .unwrap();
@@ -449,7 +480,7 @@ fn interactive_playset_trigger_width_delete_a11y_and_settings_language(cx: &mut 
         window.render_frame(cx);
         assert!(
             store.read(cx).snapshot().overview.is_vanilla,
-            "clicking Vanilla item in dropdown should switch to Vanilla mode"
+            "clicking Vanilla item in Home dropdown should switch active playset to Vanilla"
         );
 
         // 6. Navigate to Settings and switch language zh-CN -> en-US -> zh-CN via ChoiceTile UI
@@ -832,6 +863,7 @@ fn manage_six_tabs_hangar_and_mission_cards_and_toggling(cx: &mut TestAppContext
         entity
             .update(cx, |s, cx| s.switch_playset_sync(Some(ps.id.clone()), cx))
             .unwrap();
+        entity.update(cx, |s, cx| s.set_manage_playset_id(Some(ps.id.clone()), cx));
 
         let core = entity.read(cx).core_handle();
         let opts = CommitImportOptions {
@@ -1252,6 +1284,7 @@ fn manage_locks_active_playset_and_unlocks_other_playsets_while_game_running(
             entity
                 .update(cx, |s, cx| s.switch_playset_sync(Some(p1.id.clone()), cx))
                 .unwrap();
+            entity.update(cx, |s, cx| s.set_manage_playset_id(Some(p1.id.clone()), cx));
 
             let core = entity.read(cx).core_handle();
             let enable_opts = CommitImportOptions {
@@ -1499,7 +1532,8 @@ fn manage_locks_active_playset_and_unlocks_other_playsets_while_game_running(
     })
     .unwrap();
 
-    // Game exits (`true -> false`): Manage syncs back to active playset & everything unlocks!
+    // Game exits (`true -> false`): Manage keeps its independent editing selection (`ps_other_id`),
+    // and switching Manage back to `ps_active_id` shows all controls unlocked again!
     checker.set_running(&[]);
     cx.update(|cx| {
         store.update(cx, |s, cx| s.refresh_environment(cx));
@@ -1508,8 +1542,30 @@ fn manage_locks_active_playset_and_unlocks_other_playsets_while_game_running(
         window.render_frame(cx);
         assert_eq!(
             store.read(cx).manage_playset_id(),
-            Some(ps_active_id.as_str()),
-            "exiting the game must sync Manage back to the deployed active playset"
+            Some(ps_other_id.as_str()),
+            "exiting the game must keep Manage's independent playset selection untouched"
+        );
+        assert_eq!(
+            store
+                .read(cx)
+                .snapshot()
+                .overview
+                .active_playset_id
+                .as_deref(),
+            Some(ps_active_id.as_str())
+        );
+
+        // Manually switch Manage back to `ps_active_id` -> controls are now unlocked!
+        window.click("manage-playset-menu-trigger", cx);
+        window.render_frame(cx);
+        window.click(
+            SharedString::from(format!("manage-playset-menu-ps-{ps_active_id}")),
+            cx,
+        );
+        window.render_frame(cx);
+        assert_eq!(
+            store.read(cx).manage_playset_id(),
+            Some(ps_active_id.as_str())
         );
         assert_ne!(
             window
@@ -1527,4 +1583,445 @@ fn manage_locks_active_playset_and_unlocks_other_playsets_while_game_running(
         );
     })
     .unwrap();
+}
+
+#[gpui::test]
+fn playset_menu_fixed_width_and_edge_alignment_on_home_and_manage(cx: &mut TestAppContext) {
+    let temp = TempDir::new().unwrap();
+    let paths = DataPaths::from_root(temp.path().join("WT-Wingman-Data"));
+    let initial_store = open_idle_store(paths);
+
+    let (store, long_ps_id) = cx.update(|cx| {
+        gpui_material::init(build_theme(WindowAppearance::Light), cx);
+        set_reduce_motion_preference(ReduceMotionPreference::Reduce, cx);
+        apply_locale(AppLocale::ZhCn, cx);
+        let entity = cx.new(|_| initial_store);
+        let _short = entity
+            .update(cx, |s, cx| s.create_playset("P1", cx))
+            .unwrap();
+        let long = entity
+            .update(cx, |s, cx| {
+                s.create_playset("超级无敌非常长的陆战综合语音涂装配置方案名称", cx)
+            })
+            .unwrap();
+        (entity, long.id)
+    });
+
+    let store_for_window = store.clone();
+    let (handle, _) = cx.open_material_window(WindowOptions::default(), move |window, cx| {
+        cx.new(|cx| AppShell::new(store_for_window, window, cx))
+    });
+
+    let assert_aligned =
+        |trigger: gpui::Bounds<gpui::Pixels>, menu: gpui::Bounds<gpui::Pixels>, ctx: &str| {
+            let tw = f32::from(trigger.size.width);
+            let mw = f32::from(menu.size.width);
+            let tl = f32::from(trigger.left());
+            let ml = f32::from(menu.left());
+            let tr = f32::from(trigger.right());
+            let mr = f32::from(menu.right());
+
+            assert!(
+                (tw - PLAYSET_MENU_WIDTH_PX).abs() <= 1.0,
+                "{ctx}: expected trigger width ~{PLAYSET_MENU_WIDTH_PX}px, got {tw}px"
+            );
+            assert!(
+                (mw - tw).abs() <= 1.0,
+                "{ctx}: expected menu width ({mw}px) == trigger width ({tw}px)"
+            );
+            assert!(
+                (ml - tl).abs() <= 1.0,
+                "{ctx}: expected menu left ({ml}px) == trigger left ({tl}px)"
+            );
+            assert!(
+                (mr - tr).abs() <= 1.0,
+                "{ctx}: expected menu right ({mr}px) == trigger right ({tr}px)"
+            );
+        };
+
+    // 1. Home (Vanilla selected)
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("home-playset-menu-trigger", cx);
+        window.render_frame(cx);
+        let trigger = window.find("home-playset-menu-trigger").bounds();
+        let menu = window.find("menu").bounds();
+        assert_aligned(trigger, menu, "Home (Vanilla)");
+
+        // Select the extra-long playset name on Home and re-verify alignment
+        window.click(
+            SharedString::from(format!("home-playset-menu-ps-{long_ps_id}")),
+            cx,
+        );
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("home-playset-menu-trigger", cx);
+        window.render_frame(cx);
+        let trigger = window.find("home-playset-menu-trigger").bounds();
+        let menu = window.find("menu").bounds();
+        assert_aligned(trigger, menu, "Home (long playset name)");
+
+        // Close Home menu before navigating
+        window.click("home-playset-menu-trigger", cx);
+        window.render_frame(cx);
+
+        // 2. Manage (short & long playset names)
+        window.click("sidebar-item-manage", cx);
+        window.render_frame(cx);
+        window.click("manage-playset-menu-trigger", cx);
+        window.render_frame(cx);
+        let manage_trigger = window.find("manage-playset-menu-trigger").bounds();
+        let manage_menu = window.find("menu").bounds();
+        assert_aligned(manage_trigger, manage_menu, "Manage (initial)");
+
+        // Select extra-long playset name in Manage and verify trigger & popup stay fixed-width aligned
+        window.click(
+            SharedString::from(format!("manage-playset-menu-ps-{long_ps_id}")),
+            cx,
+        );
+        window.render_frame(cx);
+        window.click("manage-playset-menu-trigger", cx);
+        window.render_frame(cx);
+        let manage_trigger_long = window.find("manage-playset-menu-trigger").bounds();
+        let manage_menu_long = window.find("menu").bounds();
+        assert_aligned(
+            manage_trigger_long,
+            manage_menu_long,
+            "Manage (long playset name)",
+        );
+    })
+    .unwrap();
+}
+
+#[gpui::test]
+fn manage_playset_selection_is_decoupled_from_home_when_idle(cx: &mut TestAppContext) {
+    let temp = TempDir::new().unwrap();
+    let wt_dir = temp.path().join("War Thunder");
+    setup_mock_wt_dir(&wt_dir, Some("2.63.0.21"));
+
+    let skin1_dir = temp.path().join("SkinOne");
+    write_file(
+        &skin1_dir.join("j_35d.blk"),
+        b"name:t=\"user\"\nreplace_tex{\n from:t=\"a*\"\n to:t=\"a.dds\"\n}\n",
+    );
+    write_file(&skin1_dir.join("a.dds"), b"SKIN1");
+
+    let skin2_dir = temp.path().join("SkinTwo");
+    write_file(
+        &skin2_dir.join("f_16a.blk"),
+        b"name:t=\"user\"\nreplace_tex{\n from:t=\"b*\"\n to:t=\"b.dds\"\n}\n",
+    );
+    write_file(&skin2_dir.join("b.dds"), b"SKIN2");
+
+    let paths = DataPaths::from_root(temp.path().join("WT-Wingman-Data"));
+    let initial_store = open_idle_store(paths);
+
+    let (store, ps_a_id, ps_b_id, skin1_id, skin2_id) = cx.update(|cx| {
+        gpui_material::init(build_theme(WindowAppearance::Light), cx);
+        set_reduce_motion_preference(ReduceMotionPreference::Reduce, cx);
+        apply_locale(AppLocale::ZhCn, cx);
+        let entity = cx.new(|_| initial_store);
+        entity
+            .update(cx, |s, cx| s.set_game_dir(wt_dir.clone(), cx))
+            .unwrap();
+        entity
+            .update(cx, |s, cx| {
+                s.set_deploy_strategy(DeployStrategy::AlwaysCopy, cx)
+            })
+            .unwrap();
+
+        let p_a = entity
+            .update(cx, |s, cx| s.create_playset("陆战A", cx))
+            .unwrap();
+        let p_b = entity
+            .update(cx, |s, cx| s.create_playset("空战B", cx))
+            .unwrap();
+        entity
+            .update(cx, |s, cx| s.switch_playset_sync(Some(p_a.id.clone()), cx))
+            .unwrap();
+        entity.update(cx, |s, cx| {
+            s.set_manage_playset_id(Some(p_a.id.clone()), cx)
+        });
+
+        let core = entity.read(cx).core_handle();
+        let p_s1 = sniff_on_core(&core, &skin1_dir).unwrap();
+        let (r_s1, _) = commit_import_on_core(
+            &core,
+            &p_s1,
+            vec![],
+            CommitImportOptions {
+                enable_in_active_playset: true,
+                ..Default::default()
+            },
+        );
+        let skin1_id = r_s1.unwrap().import_report.imported[0].id().to_owned();
+
+        let p_s2 = sniff_on_core(&core, &skin2_dir).unwrap();
+        let (r_s2, snap) = commit_import_on_core(
+            &core,
+            &p_s2,
+            vec![],
+            CommitImportOptions {
+                enable_in_active_playset: false,
+                ..Default::default()
+            },
+        );
+        let skin2_id = r_s2.unwrap().import_report.imported[0].id().to_owned();
+        entity.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+
+        (entity, p_a.id, p_b.id, skin1_id, skin2_id)
+    });
+
+    assert!(wt_dir.join("UserSkins").join(&skin1_id).is_dir());
+    assert!(!wt_dir.join("UserSkins").join(&skin2_id).exists());
+
+    let store_for_window = store.clone();
+    let (handle, _) = cx.open_material_window(WindowOptions::default(), move |window, cx| {
+        cx.new(|cx| AppShell::new(store_for_window, window, cx))
+    });
+
+    // 1. In Manage (while game is IDLE!), switch dropdown to `空战B` -> instant 0ms switch,
+    //    Home's active playset stays `陆战A` and <WT_ROOT> is NOT touched!
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("sidebar-item-manage", cx);
+        window.render_frame(cx);
+        window.click("manage-playset-menu-trigger", cx);
+        window.render_frame(cx);
+        window.click(
+            SharedString::from(format!("manage-playset-menu-ps-{ps_b_id}")),
+            cx,
+        );
+        window.render_frame(cx);
+
+        assert_eq!(store.read(cx).manage_playset_id(), Some(ps_b_id.as_str()));
+        assert_eq!(
+            store
+                .read(cx)
+                .snapshot()
+                .overview
+                .active_playset_id
+                .as_deref(),
+            Some(ps_a_id.as_str()),
+            "Manage switch must NEVER modify Home's active_playset_id even when idle"
+        );
+        assert!(wt_dir.join("UserSkins").join(&skin1_id).is_dir());
+
+        // Toggle skin2 ON in `空战B` -> mutates settings.toml only, does NOT deploy skin2 to <WT_ROOT>
+        window.click(SharedString::from(format!("mod-switch-{skin2_id}")), cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(store.read(cx).manage_snapshot().skins.enabled_count, 1);
+        assert!(wt_dir.join("UserSkins").join(&skin1_id).is_dir());
+        assert!(
+            !wt_dir.join("UserSkins").join(&skin2_id).exists(),
+            "editing non-active playset in Manage must NOT deploy to <WT_ROOT>"
+        );
+
+        // 2. Open "+ New Playset" from Manage -> no auto-activate-on-Home checkbox
+        window.click("manage-playset-menu-trigger", cx);
+        window.render_frame(cx);
+        window.click("manage-playset-menu-new", cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("create-playset-dialog").is_some(),
+            "expected create playset dialog to open from Manage"
+        );
+        assert!(
+            window.try_find("create-playset-activate").is_none(),
+            "Manage's New Playset dialog must omit the activate-on-Home checkbox"
+        );
+        window.click("cancel", cx);
+        window.render_frame(cx);
+
+        // 3. Switch Home to Vanilla -> Home updates active_playset_id to None while Manage
+        //    keeps editing `空战B`!
+        window.click("sidebar-item-home", cx);
+        window.render_frame(cx);
+        window.click("home-playset-menu-trigger", cx);
+        window.render_frame(cx);
+        window.click("home-playset-menu-vanilla", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(store.read(cx).snapshot().overview.is_vanilla);
+        assert_eq!(
+            store.read(cx).manage_playset_id(),
+            Some(ps_b_id.as_str()),
+            "switching Home to Vanilla must NOT overwrite Manage's editing playset"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui::test]
+fn sidebar_anchors_settings_at_bottom_in_expanded_and_collapsed_states(cx: &mut TestAppContext) {
+    let temp = TempDir::new().unwrap();
+    let paths = DataPaths::from_root(temp.path().join("WT-Wingman-Data"));
+    let initial_store = open_idle_store(paths);
+
+    let store = cx.update(|cx| {
+        gpui_material::init(build_theme(WindowAppearance::Light), cx);
+        set_reduce_motion_preference(ReduceMotionPreference::Reduce, cx);
+        apply_locale(AppLocale::ZhCn, cx);
+        cx.new(|_| initial_store)
+    });
+
+    let store_for_window = store.clone();
+    let (handle, _) = cx.open_material_window(WindowOptions::default(), move |window, cx| {
+        cx.new(|cx| AppShell::new(store_for_window, window, cx))
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+
+        let assert_layout = |window: &gpui::Window, label: &str| {
+            let home = window.find("sidebar-item-home").bounds();
+            let manage = window.find("sidebar-item-manage").bounds();
+            let settings = window.find("sidebar-item-settings").bounds();
+
+            assert!(
+                manage.origin.y > home.origin.y,
+                "{label}: Manage must appear below Home"
+            );
+            assert!(
+                settings.origin.y > manage.bottom() + px(100.),
+                "{label}: Settings ({:?}) must be anchored at the bottom well below Manage ({:?})",
+                settings.origin.y,
+                manage.bottom()
+            );
+            assert_eq!(
+                settings.origin.x, home.origin.x,
+                "{label}: Settings x must match Home x"
+            );
+            assert_eq!(
+                settings.size.width, home.size.width,
+                "{label}: Settings width must match Home width"
+            );
+        };
+
+        // 1. Expanded sidebar
+        assert_layout(window, "expanded");
+
+        // 2. Collapse sidebar -> Settings stays bottom-anchored & aligned
+        window.click("sidebar-toggle-btn", cx);
+        window.render_frame(cx);
+        assert_layout(window, "collapsed");
+    })
+    .unwrap();
+}
+
+#[gpui::test]
+fn settings_three_sections_and_appearance_persistence_and_live_theme(cx: &mut TestAppContext) {
+    let temp = TempDir::new().unwrap();
+    let data_root = temp.path().join("WT-Wingman-Data");
+    let paths = DataPaths::from_root(data_root.clone());
+    let initial_store = open_idle_store(paths);
+
+    let store = cx.update(|cx| {
+        gpui_material::init(build_theme(WindowAppearance::Light), cx);
+        set_reduce_motion_preference(ReduceMotionPreference::Reduce, cx);
+        apply_locale(AppLocale::ZhCn, cx);
+        cx.new(|_| initial_store)
+    });
+
+    let store_for_window = store.clone();
+    let (handle, _) = cx.open_material_window(WindowOptions::default(), move |window, cx| {
+        cx.new(|cx| AppShell::new(store_for_window, window, cx))
+    });
+
+    let olive_argb = ACCENT_COLOR_PRESETS
+        .iter()
+        .find(|p| p.id == "olive_green")
+        .expect("olive_green preset")
+        .argb;
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("sidebar-item-settings", cx);
+        window.render_frame(cx);
+
+        // 1. Verify exactly 3 consolidated sections exist
+        assert!(window.try_find("settings-directories-section").is_some());
+        assert!(window.try_find("settings-appearance-section").is_some());
+        assert!(window.try_find("settings-general-section").is_some());
+        assert!(window.try_find("settings-game-section").is_none());
+        assert!(window.try_find("settings-library-section").is_none());
+        assert!(window.try_find("settings-deploy-section").is_none());
+
+        // 2. Switch Theme Mode -> Dark -> verify persistence + live Material theme update
+        window.click("settings-theme-mode-tile", cx);
+        window.render_frame(cx);
+        window.click((ElementId::from("settings-theme-mode-tile"), "dark"), cx);
+        window.render_frame(cx);
+        assert_eq!(store.read(cx).theme_mode(), ThemeMode::Dark);
+        assert_eq!(
+            current_material_theme(window, cx).colors.appearance(),
+            Appearance::Dark
+        );
+
+        // Switch Theme Mode -> Light -> verify live update
+        window.click("settings-theme-mode-tile", cx);
+        window.render_frame(cx);
+        window.click((ElementId::from("settings-theme-mode-tile"), "light"), cx);
+        window.render_frame(cx);
+        assert_eq!(store.read(cx).theme_mode(), ThemeMode::Light);
+        assert_eq!(
+            current_material_theme(window, cx).colors.appearance(),
+            Appearance::Light
+        );
+
+        // 3. Click Olive Green accent swatch -> verify persistence + live Primary color update
+        let before_primary = current_material_theme(window, cx)
+            .colors
+            .color(ColorRole::Primary);
+        window.click("settings-accent-olive_green", cx);
+        window.render_frame(cx);
+        assert_eq!(store.read(cx).theme_seed(), olive_argb);
+        let after_primary = current_material_theme(window, cx)
+            .colors
+            .color(ColorRole::Primary);
+        let expected_primary = build_theme_with(
+            ThemeMode::Light,
+            window.appearance(),
+            olive_argb,
+            UiDensity::Standard,
+        )
+        .colors
+        .color(ColorRole::Primary);
+        assert_ne!(before_primary, after_primary);
+        assert_eq!(after_primary, expected_primary);
+
+        // 4. Switch Interface Density -> Compact -> verify persistence + live Material density
+        window.click("settings-ui-density-tile", cx);
+        window.render_frame(cx);
+        window.click((ElementId::from("settings-ui-density-tile"), "compact"), cx);
+        window.render_frame(cx);
+        assert_eq!(store.read(cx).ui_density(), UiDensity::Compact);
+        assert_eq!(
+            current_material_theme(window, cx).layout.density,
+            Density::Compact
+        );
+    })
+    .unwrap();
+
+    // 5. Reopen a brand-new AppStore on disk and verify all 3 appearance settings persisted!
+    let reopened = open_idle_store(DataPaths::from_root(data_root));
+    assert_eq!(reopened.theme_mode(), ThemeMode::Light);
+    assert_eq!(reopened.theme_seed(), olive_argb);
+    assert_eq!(reopened.ui_density(), UiDensity::Compact);
 }

@@ -15,7 +15,8 @@ use gpui::{
 use gpui_material::foundation::current_material_theme;
 use gpui_material::theme::{Appearance, ColorRole, LogicalEdges};
 use gpui_material::{
-    Button, ButtonColors, ButtonVariant, ControlSize, Menu, MenuItem, MenuItemStyle, Text,
+    Button, ButtonColors, ButtonVariant, ControlSize, Menu, MenuItem, MenuItemStyle,
+    MenuSurfaceStyle, Text,
 };
 use gpui_material_symbols::Symbol;
 use wingman_core::OverviewSlice;
@@ -25,6 +26,18 @@ use crate::theme::{
     HERO_DISABLED_TRIGGER_BG_DARK_ARGB, HERO_DISABLED_TRIGGER_BG_LIGHT_ARGB,
     HERO_DISABLED_TRIGGER_FG_ARGB, argb_hsla, role_color,
 };
+
+/// Fixed logical width shared by both the Playset pill trigger and its dropdown popup menu
+/// so their left and right edges align flush on both Home and Manage.
+pub const PLAYSET_MENU_WIDTH_PX: f32 = 196.0;
+
+// Menu rows use Material default 12dp horizontal padding (24px total) and 12px gap;
+// user playset rows add a 28px trailing delete button (+12px gap = 40px).
+const MENU_ROW_PAD_X_TOTAL_PX: f32 = 24.0;
+const MENU_ROW_TRAILING_RESERVE_PX: f32 = 40.0;
+const MENU_SIMPLE_ROW_MAX_LABEL_PX: f32 = PLAYSET_MENU_WIDTH_PX - MENU_ROW_PAD_X_TOTAL_PX;
+const MENU_PLAYSET_ROW_MAX_LABEL_PX: f32 =
+    PLAYSET_MENU_WIDTH_PX - MENU_ROW_PAD_X_TOTAL_PX - MENU_ROW_TRAILING_RESERVE_PX;
 
 /// Callback to select a playset (`None` = Vanilla, `Some(id)` = named playset).
 pub type SelectPlaysetFn = Rc<dyn Fn(Option<String>, &mut Window, &mut App)>;
@@ -123,33 +136,51 @@ pub fn render_playset_menu(
     };
 
     let trigger_body = div()
+        .w_full()
+        .min_w_0()
         .flex()
         .items_center()
+        .justify_between()
         .gap(px(8.))
         .child(
-            symbol_icon(trigger_icon)
-                .size(px(18.))
-                .color_override(effective_fg),
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    div().flex_none().child(
+                        symbol_icon(trigger_icon)
+                            .size(px(18.))
+                            .color_override(effective_fg),
+                    ),
+                )
+                .child(
+                    div().flex_1().min_w_0().child(
+                        Text::label_large(selected_label.clone())
+                            .id(SharedString::from(format!("{menu_id}-trigger-label")))
+                            .color_override(effective_fg)
+                            .truncate_to_container(),
+                    ),
+                ),
         )
         .child(
-            Text::label_large(selected_label.clone())
-                .id(SharedString::from(format!("{menu_id}-trigger-label")))
-                .color_override(effective_fg)
-                .truncate(px(180.)),
-        )
-        .child(
-            symbol_icon(Symbol::ARROW_DROP_DOWN)
-                .size(px(18.))
-                .color_override(effective_fg),
+            div().flex_none().child(
+                symbol_icon(Symbol::ARROW_DROP_DOWN)
+                    .size(px(18.))
+                    .color_override(effective_fg),
+            ),
         );
 
-    let trigger = Button::new(
+    let trigger_button = Button::new(
         SharedString::from(format!("{menu_id}-trigger")),
         selected_label,
     )
     .variant(ButtonVariant::FilledTonal)
     .size(ControlSize::Small)
     .height(px(40.))
+    .full_width(true)
     .content_padding(LogicalEdges::symmetric(14., 0.))
     .disabled(options.disabled)
     .colors(ButtonColors {
@@ -161,6 +192,11 @@ pub fn render_playset_menu(
     })
     .content(trigger_body);
 
+    let trigger = div()
+        .w(px(PLAYSET_MENU_WIDTH_PX))
+        .flex_none()
+        .child(trigger_button);
+
     let selected_item_style = MenuItemStyle {
         container: Some(ColorRole::SecondaryContainer),
         content: Some(ColorRole::OnSecondaryContainer),
@@ -171,10 +207,19 @@ pub fn render_playset_menu(
 
     // 1. Top item: Vanilla / 纯净模式 (no leading icon, no delete button; highlight via M3 style)
     let select_vanilla = Rc::clone(&actions.on_select);
+    let vanilla_label: SharedString = rust_i18n::t!("playset.vanilla").into_owned().into();
+    let vanilla_label_for_content = vanilla_label.clone();
     let mut vanilla_item = MenuItem::new(
         SharedString::from(format!("{menu_id}-vanilla")),
-        rust_i18n::t!("playset.vanilla").into_owned(),
+        vanilla_label,
     )
+    .content(move || {
+        div()
+            .max_w(px(MENU_SIMPLE_ROW_MAX_LABEL_PX))
+            .overflow_hidden()
+            .truncate()
+            .child(vanilla_label_for_content.clone())
+    })
     .on_activate(move |window, cx| {
         select_vanilla(None, window, cx);
     });
@@ -193,6 +238,7 @@ pub fn render_playset_menu(
         let ps_id_select = ps.id.clone();
         let ps_id_delete = ps.id.clone();
         let ps_name_delete = ps.name.clone();
+        let ps_name_for_content: SharedString = ps.name.clone().into();
         let delete_a11y = rust_i18n::t!("playset.delete_btn_label", name = ps.name).into_owned();
         let select_cb = Rc::clone(&actions.on_select);
         let delete_cb = Rc::clone(&actions.on_delete);
@@ -205,6 +251,13 @@ pub fn render_playset_menu(
             SharedString::from(format!("{menu_id}-ps-{}", ps.id)),
             ps.name.clone(),
         )
+        .content(move || {
+            div()
+                .max_w(px(MENU_PLAYSET_ROW_MAX_LABEL_PX))
+                .overflow_hidden()
+                .truncate()
+                .child(ps_name_for_content.clone())
+        })
         .on_activate(move |window, cx| {
             select_cb(Some(ps_id_select.clone()), window, cx);
         });
@@ -267,11 +320,23 @@ pub fn render_playset_menu(
         MenuItem::new(SharedString::from(format!("{menu_id}-new")), new_label)
             .content(move || {
                 div()
+                    .max_w(px(MENU_SIMPLE_ROW_MAX_LABEL_PX))
+                    .overflow_hidden()
                     .flex()
                     .items_center()
                     .gap(px(6.))
-                    .child(symbol_icon(Symbol::ADD).size(px(16.)))
-                    .child(new_label_for_content.clone())
+                    .child(
+                        div()
+                            .flex_none()
+                            .child(symbol_icon(Symbol::ADD).size(px(16.))),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(new_label_for_content.clone()),
+                    )
             })
             .on_activate(move |window, cx| {
                 create_cb(window, cx);
@@ -281,6 +346,10 @@ pub fn render_playset_menu(
     let disabled = options.disabled;
     Menu::new(menu_id, trigger, items)
         .anchor(Anchor::TopRight)
+        .appearance(MenuSurfaceStyle::expressive())
+        // Zero-height fixed-width rail inside the menu surface guarantees the popup width is
+        // always exactly PLAYSET_MENU_WIDTH_PX (aligned flush with both edges of the trigger).
+        .content(|| div().w(px(PLAYSET_MENU_WIDTH_PX)).h(px(0.)))
         .disabled(disabled)
         .open(open && !disabled)
         .accessible_label(rust_i18n::t!("playset.switcher_label").into_owned())

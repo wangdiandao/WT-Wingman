@@ -42,7 +42,7 @@ use crate::store::{
     AppStore, ManageCategory, SidebarRoute, adopt_skins_on_core, commit_import_on_core,
     format_core_error, lock_and_run, sniff_on_core,
 };
-use crate::theme::{build_theme, role_color};
+use crate::theme::{build_theme_with, role_color};
 
 const TITLE_BAR_HEIGHT_PX: f32 = 44.0;
 const DEFAULT_WIDTH_PX: f32 = 1120.0;
@@ -73,6 +73,13 @@ pub fn main_window_options(cx: &App) -> WindowOptions {
     options
 }
 
+/// Where the "New Playset" dialog was opened from so Home and Manage stay decoupled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CreatePlaysetOrigin {
+    Home,
+    Manage,
+}
+
 /// Root desktop shell owning navigation, sidebar state, [`AppStore`], feature views,
 /// global playset & deletion dialogs, import confirmation side sheet, and [`SnackbarHost`].
 pub struct AppShell {
@@ -87,6 +94,7 @@ pub struct AppShell {
     // New Playset dialog state
     create_playset_dialog: Entity<DialogState>,
     create_playset_input: Entity<TextFieldState>,
+    create_playset_origin: CreatePlaysetOrigin,
     create_playset_activate: bool,
     create_playset_error: Option<SharedString>,
 
@@ -117,8 +125,25 @@ pub struct AppShell {
 impl AppShell {
     /// Constructs the desktop shell bound to an initialized [`AppStore`].
     pub fn new(store: Entity<AppStore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let initial_locale = store.read(cx).locale();
+        let (initial_locale, initial_mode, initial_seed, initial_density) = {
+            let s = store.read(cx);
+            (s.locale(), s.theme_mode(), s.theme_seed(), s.ui_density())
+        };
         apply_locale(initial_locale, cx);
+        if initial_mode != wingman_core::ThemeMode::System
+            || initial_seed != crate::theme::DEFAULT_SEED_ARGB
+            || initial_density != wingman_core::UiDensity::Standard
+        {
+            set_material_theme(
+                build_theme_with(
+                    initial_mode,
+                    window.appearance(),
+                    initial_seed,
+                    initial_density,
+                ),
+                cx,
+            );
+        }
 
         let snackbar = cx.new(|_| SnackbarHost::default());
         let create_playset_dialog = cx.new(DialogState::new);
@@ -153,7 +178,7 @@ impl AppShell {
                 let weak = weak_shell.clone();
                 Rc::new(move |window, cx| {
                     let _ = weak.update(cx, |shell, cx| {
-                        shell.open_create_playset_dialog(window, cx);
+                        shell.open_create_playset_dialog(CreatePlaysetOrigin::Home, window, cx);
                     });
                 })
             },
@@ -169,13 +194,20 @@ impl AppShell {
         let manage_playset_actions = PlaysetMenuActions {
             on_select: {
                 let weak = weak_shell.clone();
-                Rc::new(move |id, window, cx| {
+                Rc::new(move |id, _window, cx| {
                     let _ = weak.update(cx, |shell, cx| {
-                        shell.select_manage_playset(id, window, cx);
+                        shell.select_manage_playset(id, cx);
                     });
                 })
             },
-            on_create: Rc::clone(&home_playset_actions.on_create),
+            on_create: {
+                let weak = weak_shell.clone();
+                Rc::new(move |window, cx| {
+                    let _ = weak.update(cx, |shell, cx| {
+                        shell.open_create_playset_dialog(CreatePlaysetOrigin::Manage, window, cx);
+                    });
+                })
+            },
             on_delete: Rc::clone(&home_playset_actions.on_delete),
         };
 
@@ -310,8 +342,15 @@ impl AppShell {
             this.settings.update(cx, |_, cx| cx.notify());
             cx.notify();
         }));
-        subscriptions.push(cx.observe_window_appearance(window, |_, window, cx| {
-            set_material_theme(build_theme(window.appearance()), cx);
+        subscriptions.push(cx.observe_window_appearance(window, |this, window, cx| {
+            let (mode, seed, density) = {
+                let s = this.store.read(cx);
+                (s.theme_mode(), s.theme_seed(), s.ui_density())
+            };
+            set_material_theme(
+                build_theme_with(mode, window.appearance(), seed, density),
+                cx,
+            );
         }));
         subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
@@ -356,6 +395,7 @@ impl AppShell {
             snackbar,
             create_playset_dialog,
             create_playset_input,
+            create_playset_origin: CreatePlaysetOrigin::Home,
             create_playset_activate: true,
             create_playset_error: None,
             delete_playset_dialog,
@@ -430,7 +470,7 @@ impl AppShell {
                 rust_i18n::t!("playset.new_action").into_owned(),
                 move |window, cx| {
                     let _ = weak.update(cx, |shell, cx| {
-                        shell.open_create_playset_dialog(window, cx);
+                        shell.open_create_playset_dialog(CreatePlaysetOrigin::Manage, window, cx);
                     });
                 },
             )
@@ -453,9 +493,15 @@ impl AppShell {
     // Playset CRUD & Switching
     // -------------------------------------------------------------------------
 
-    fn open_create_playset_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_create_playset_dialog(
+        &mut self,
+        origin: CreatePlaysetOrigin,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.create_playset_origin = origin;
         self.create_playset_error = None;
-        self.create_playset_activate = true;
+        self.create_playset_activate = origin == CreatePlaysetOrigin::Home;
         self.create_playset_input.update(cx, |input, cx| {
             input.set_value("", window, cx);
         });
@@ -480,13 +526,18 @@ impl AppShell {
                 self.create_playset_error = None;
                 let msg = rust_i18n::t!("playset.created_toast", name = created.name).into_owned();
                 self.show_toast(msg, window, cx);
-                if game_running {
-                    // While War Thunder is running, never attempt to deploy; switch Manage's
-                    // editing view straight to the new playset so the user can edit it right away.
-                    self.store
-                        .update(cx, |s, cx| s.set_manage_playset_id(Some(created.id), cx));
-                } else if self.create_playset_activate {
-                    self.switch_playset(Some(created.id), window, cx);
+                match self.create_playset_origin {
+                    CreatePlaysetOrigin::Manage => {
+                        // Switch only Manage's editing selection to the new playset so the user
+                        // can immediately configure it without altering Home's deployed playset.
+                        self.store
+                            .update(cx, |s, cx| s.set_manage_playset_id(Some(created.id), cx));
+                    }
+                    CreatePlaysetOrigin::Home => {
+                        if !game_running && self.create_playset_activate {
+                            self.switch_playset(Some(created.id), window, cx);
+                        }
+                    }
                 }
                 true
             }
@@ -541,21 +592,11 @@ impl AppShell {
         .detach();
     }
 
-    fn select_manage_playset(
-        &mut self,
-        playset_id: Option<String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let game_running = self.store.read(cx).snapshot().overview.game_running;
-        if game_running {
-            // While War Thunder is running, selecting a playset in Manage switches only the
-            // editing view without touching the running game or deploying anything.
-            self.store
-                .update(cx, |s, cx| s.set_manage_playset_id(playset_id, cx));
-        } else {
-            self.switch_playset(playset_id, window, cx);
-        }
+    fn select_manage_playset(&mut self, playset_id: Option<String>, cx: &mut Context<Self>) {
+        // Switching playsets in Manage ONLY changes the editing target without calling
+        // switch_playset, modifying Home's active_playset_id, or deploying to <WT_ROOT>.
+        self.store
+            .update(cx, |s, cx| s.set_manage_playset_id(playset_id, cx));
     }
 
     fn switch_playset(
@@ -1377,6 +1418,7 @@ impl AppShell {
                 window,
                 cx,
             ))
+            .child(div().flex_1())
             .child(self.render_sidebar_item(
                 SidebarRoute::Settings,
                 rust_i18n::t!("nav.settings").into_owned(),
@@ -1404,6 +1446,8 @@ impl AppShell {
             field = field.error(err.clone());
         }
 
+        let show_activate_checkbox =
+            self.create_playset_origin == CreatePlaysetOrigin::Home && !game_running;
         let body = div()
             .w_full()
             .flex()
@@ -1411,7 +1455,7 @@ impl AppShell {
             .gap(px(14.))
             .pt(px(4.))
             .child(field)
-            .when(!game_running, |col| {
+            .when(show_activate_checkbox, |col| {
                 col.child(
                     Checkbox::new(
                         "create-playset-activate",

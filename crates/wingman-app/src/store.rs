@@ -11,7 +11,7 @@ use gpui::Context;
 use wingman_core::{
     AppSnapshot, CommitImportOptions, CommitImportReport, CoreError, DataPaths, DeployStrategy,
     DetectedInstallation, Language, ModKind, Playset, ReconcileReport, SkinRecord, SniffResult,
-    StoreNotice, WingmanCore,
+    StoreNotice, ThemeMode, UiDensity, WingmanCore,
 };
 use wingman_sys::{ProcessChecker, SystemProcessChecker};
 
@@ -175,8 +175,21 @@ impl AppStore {
             WingmanCore::open_with_process_checker(paths, process_checker).map_err(Box::new)?;
         let startup_notices = core.take_store_notices();
         let snapshot = core.snapshot();
-        let manage_playset_id = snapshot.overview.active_playset_id.clone();
-        let manage_snapshot = snapshot.clone();
+        // Initialize Manage's independent editing playset sensibly at startup: prefer the active
+        // playset, or the first user playset when Home starts in Vanilla and playsets exist.
+        let manage_playset_id = snapshot
+            .overview
+            .active_playset_id
+            .clone()
+            .or_else(|| snapshot.overview.playsets.first().map(|ps| ps.id.clone()));
+        let manage_snapshot = if manage_playset_id == snapshot.overview.active_playset_id {
+            snapshot.clone()
+        } else {
+            let mut m_snap = core.snapshot_for_playset(manage_playset_id.as_deref());
+            m_snap.overview = Arc::clone(&snapshot.overview);
+            m_snap.revision = snapshot.revision;
+            m_snap
+        };
         Ok(Self {
             core: Arc::new(Mutex::new(core)),
             snapshot,
@@ -201,11 +214,11 @@ impl AppStore {
         &self.manage_snapshot
     }
 
-    /// Playset ID currently selected on the Manage page (`None` = Vanilla).
+    /// Playset ID currently selected for editing on the Manage page (`None` = Vanilla).
     ///
-    /// While War Thunder is idle this always equals `active_playset_id`; while War Thunder is
-    /// running, the user may switch this to any other playset to edit it without touching the
-    /// deployed game state.
+    /// Completely decoupled from Home's deployed `active_playset_id`: switching playsets in Manage
+    /// changes only the editing target without modifying the deployed playset or touching
+    /// `<WT_ROOT>`.
     pub fn manage_playset_id(&self) -> Option<&str> {
         self.manage_playset_id.as_deref()
     }
@@ -229,7 +242,7 @@ impl AppStore {
     }
 
     /// Switches only the Manage page's viewed/edited playset without deploying or touching
-    /// `<WT_ROOT>` (used when War Thunder is running).
+    /// `<WT_ROOT>` (instant 0ms switch).
     pub fn set_manage_playset_id(&mut self, playset_id: Option<String>, cx: &mut Context<Self>) {
         let validated = playset_id.filter(|id| {
             self.snapshot
@@ -254,6 +267,21 @@ impl AppStore {
     /// Active UI locale derived from persisted settings.
     pub fn locale(&self) -> AppLocale {
         AppLocale::from_language(self.snapshot.settings.settings.language)
+    }
+
+    /// Persisted color scheme / theme mode preference (`System` / `Light` / `Dark`).
+    pub fn theme_mode(&self) -> ThemeMode {
+        self.snapshot.settings.theme_mode()
+    }
+
+    /// Persisted Material 3 accent seed color (`0xFFRRGGBB`).
+    pub fn theme_seed(&self) -> u32 {
+        self.snapshot.settings.theme_seed()
+    }
+
+    /// Persisted UI density preference (`Compact` / `Standard` / `Comfortable`).
+    pub fn ui_density(&self) -> UiDensity {
+        self.snapshot.settings.settings.ui_density
     }
 
     /// Any startup recovery notices collected during store initialization.
@@ -281,24 +309,23 @@ impl AppStore {
     }
 
     /// Replaces the cached snapshot after a background [`WingmanCore`] operation finishes and
-    /// synchronizes [`Self::manage_playset_id`] + [`Self::manage_snapshot`].
+    /// refreshes [`Self::manage_snapshot`].
+    ///
+    /// Keeps [`Self::manage_playset_id`] independent of Home's `active_playset_id` and
+    /// `game_running` transitions; only falls back if the playset Manage was viewing was deleted.
     pub fn apply_snapshot(&mut self, snapshot: AppSnapshot, cx: &mut Context<Self>) {
-        let next_running = snapshot.overview.game_running;
-        let next_active = snapshot.overview.active_playset_id.clone();
-
-        if !next_running {
-            // While idle (including on running -> idle transition), always keep Manage synced to
-            // the deployed active playset so the user immediately sees what is deployed.
-            self.manage_playset_id = next_active;
-        } else if let Some(ref viewed_id) = self.manage_playset_id
+        if let Some(ref viewed_id) = self.manage_playset_id
             && !snapshot
                 .overview
                 .playsets
                 .iter()
                 .any(|ps| ps.id == *viewed_id)
         {
-            // Viewed inactive playset was deleted while running -> fall back to active playset.
-            self.manage_playset_id = next_active;
+            self.manage_playset_id = snapshot
+                .overview
+                .active_playset_id
+                .clone()
+                .or_else(|| snapshot.overview.playsets.first().map(|ps| ps.id.clone()));
         }
 
         self.snapshot = snapshot;
@@ -346,6 +373,43 @@ impl AppStore {
         let snap = {
             let mut guard = self.core.lock().expect("WingmanCore mutex poisoned");
             guard.set_language(language).map_err(Box::new)?;
+            guard.snapshot()
+        };
+        self.apply_snapshot(snap, cx);
+        Ok(())
+    }
+
+    /// Persists the color scheme / theme mode preference synchronously and notifies observers.
+    pub fn set_theme_mode(&mut self, mode: ThemeMode, cx: &mut Context<Self>) -> StoreResult<()> {
+        let snap = {
+            let mut guard = self.core.lock().expect("WingmanCore mutex poisoned");
+            guard.set_theme_mode(mode).map_err(Box::new)?;
+            guard.snapshot()
+        };
+        self.apply_snapshot(snap, cx);
+        Ok(())
+    }
+
+    /// Persists the Material 3 accent seed color synchronously and notifies observers.
+    pub fn set_theme_seed(&mut self, seed: u32, cx: &mut Context<Self>) -> StoreResult<()> {
+        let snap = {
+            let mut guard = self.core.lock().expect("WingmanCore mutex poisoned");
+            guard.set_theme_seed(seed).map_err(Box::new)?;
+            guard.snapshot()
+        };
+        self.apply_snapshot(snap, cx);
+        Ok(())
+    }
+
+    /// Persists the UI density preference synchronously and notifies observers.
+    pub fn set_ui_density(
+        &mut self,
+        density: UiDensity,
+        cx: &mut Context<Self>,
+    ) -> StoreResult<()> {
+        let snap = {
+            let mut guard = self.core.lock().expect("WingmanCore mutex poisoned");
+            guard.set_ui_density(density).map_err(Box::new)?;
             guard.snapshot()
         };
         self.apply_snapshot(snap, cx);

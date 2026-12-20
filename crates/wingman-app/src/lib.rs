@@ -17,4 +17,4 @@ pub use shell::{AppShell, main_window_options};
 pub use store::{
     AppStore, ManageCategory, ManageTab, SidebarRoute, StatusFilter, parse_cli_data_dir,
 };
-pub use theme::build_theme;
+pub use theme::{ACCENT_COLOR_PRESETS, AccentColorPreset, build_theme, build_theme_with};
