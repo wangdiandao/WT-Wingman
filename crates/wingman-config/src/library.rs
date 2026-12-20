@@ -6,6 +6,18 @@ use serde::{Deserialize, Serialize};
 /// Current schema version for `library.json`.
 pub const LIBRARY_SCHEMA_VERSION: u32 = 1;
 
+/// Supported War Thunder managed mod category.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModKind {
+    Skin,
+    Sound,
+    Sight,
+    Localization,
+    Hangar,
+    Mission,
+}
+
 /// Managed UserSkin record storing only real metadata extracted from skin files/archives.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkinRecord {
@@ -123,6 +135,52 @@ pub struct LocModRecord {
     pub pack_json_kind: Option<String>,
 }
 
+/// Managed custom hangar record storing only real metadata extracted from hangar files/archives.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HangarRecord {
+    pub id: String,
+    pub display_name: String,
+    pub stored_path: PathBuf,
+    #[serde(alias = "size_bytes")]
+    pub byte_size: u64,
+    pub imported_at: u64,
+    /// Root hangar entry `.blk` filename (e.g. `island_block_v2.blk` or `testsite_hangar.blk`).
+    pub entry_blk: String,
+    /// Optional sibling hangar mission `.blk` filename (e.g. `testsite_hangar_mission.blk`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mission_blk: Option<String>,
+    /// Whether this hangar bundles custom `content/` assets (e.g. `content/pkg_local/`).
+    #[serde(default)]
+    pub has_custom_content: bool,
+    /// Total number of managed files in this hangar package.
+    #[serde(default)]
+    pub file_count: usize,
+}
+
+/// Managed custom user mission / test-drive record storing only real metadata extracted from
+/// mission files/archives.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MissionRecord {
+    pub id: String,
+    pub display_name: String,
+    pub stored_path: PathBuf,
+    #[serde(alias = "size_bytes")]
+    pub byte_size: u64,
+    pub imported_at: u64,
+    /// Relative `.blk` mission filenames inside this mission package.
+    #[serde(default)]
+    pub mission_blks: Vec<String>,
+    /// Whether this mission bundles custom localization CSV file(s) (`usr_*.csv`).
+    #[serde(default)]
+    pub has_loc_csv: bool,
+    /// Whether this mission bundles custom `content/` assets.
+    #[serde(default)]
+    pub has_custom_content: bool,
+    /// Total number of managed files in this mission package.
+    #[serde(default)]
+    pub file_count: usize,
+}
+
 /// Persistent registry of all managed mods in the WT-Wingman library (`library.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModLibrary {
@@ -136,6 +194,10 @@ pub struct ModLibrary {
     pub sights: Vec<SightRecord>,
     #[serde(default)]
     pub locs: Vec<LocModRecord>,
+    #[serde(default)]
+    pub hangars: Vec<HangarRecord>,
+    #[serde(default)]
+    pub missions: Vec<MissionRecord>,
 }
 
 impl Default for ModLibrary {
@@ -146,6 +208,8 @@ impl Default for ModLibrary {
             sounds: Vec::new(),
             sights: Vec::new(),
             locs: Vec::new(),
+            hangars: Vec::new(),
+            missions: Vec::new(),
         }
     }
 }
@@ -231,19 +295,64 @@ impl ModLibrary {
         self.locs.iter().find(|r| r.id == id)
     }
 
+    /// Inserts or updates a hangar record by `id`.
+    pub fn upsert_hangar(&mut self, record: HangarRecord) {
+        if let Some(slot) = self.hangars.iter_mut().find(|r| r.id == record.id) {
+            *slot = record;
+        } else {
+            self.hangars.push(record);
+        }
+    }
+
+    /// Removes a hangar record by `id`, returning it if found.
+    pub fn remove_hangar(&mut self, id: &str) -> Option<HangarRecord> {
+        let pos = self.hangars.iter().position(|r| r.id == id)?;
+        Some(self.hangars.remove(pos))
+    }
+
+    /// Gets a hangar record by `id`.
+    pub fn get_hangar(&self, id: &str) -> Option<&HangarRecord> {
+        self.hangars.iter().find(|r| r.id == id)
+    }
+
+    /// Inserts or updates a mission record by `id`.
+    pub fn upsert_mission(&mut self, record: MissionRecord) {
+        if let Some(slot) = self.missions.iter_mut().find(|r| r.id == record.id) {
+            *slot = record;
+        } else {
+            self.missions.push(record);
+        }
+    }
+
+    /// Removes a mission record by `id`, returning it if found.
+    pub fn remove_mission(&mut self, id: &str) -> Option<MissionRecord> {
+        let pos = self.missions.iter().position(|r| r.id == id)?;
+        Some(self.missions.remove(pos))
+    }
+
+    /// Gets a mission record by `id`.
+    pub fn get_mission(&self, id: &str) -> Option<&MissionRecord> {
+        self.missions.iter().find(|r| r.id == id)
+    }
+
     /// Returns total managed byte size across all registered mods.
     pub fn total_byte_size(&self) -> u64 {
         let skins: u64 = self.skins.iter().map(|r| r.byte_size).sum();
         let sounds: u64 = self.sounds.iter().map(|r| r.byte_size).sum();
         let sights: u64 = self.sights.iter().map(|r| r.byte_size).sum();
         let locs: u64 = self.locs.iter().map(|r| r.byte_size).sum();
-        skins + sounds + sights + locs
+        let hangars: u64 = self.hangars.iter().map(|r| r.byte_size).sum();
+        let missions: u64 = self.missions.iter().map(|r| r.byte_size).sum();
+        skins + sounds + sights + locs + hangars + missions
     }
 
     /// Returns sets of all valid IDs per mod category for pruning stale playset references.
+    #[allow(clippy::type_complexity)]
     pub fn valid_id_sets(
         &self,
     ) -> (
+        BTreeSet<String>,
+        BTreeSet<String>,
         BTreeSet<String>,
         BTreeSet<String>,
         BTreeSet<String>,
@@ -254,6 +363,8 @@ impl ModLibrary {
             self.sounds.iter().map(|r| r.id.clone()).collect(),
             self.sights.iter().map(|r| r.id.clone()).collect(),
             self.locs.iter().map(|r| r.id.clone()).collect(),
+            self.hangars.iter().map(|r| r.id.clone()).collect(),
+            self.missions.iter().map(|r| r.id.clone()).collect(),
         )
     }
 }

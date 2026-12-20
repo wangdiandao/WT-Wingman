@@ -160,12 +160,24 @@ fn game_paths_enforces_strict_surface_whitelist() {
     assert!(paths.is_within_allowed_surface(&paths.user_skins_dir().join("my_skin/skin.blk")));
     assert!(paths.is_within_allowed_surface(&paths.sound_mod_dir().join("masterbank.bank")));
     assert!(paths.is_within_allowed_surface(&paths.user_sights_dir().join("all_tanks/s.blk")));
+    assert!(paths.is_within_allowed_surface(&paths.user_missions_dir().join("m1/mission.blk")));
     assert!(paths.is_within_allowed_surface(&paths.lang_dir().join("menu.csv")));
+    assert!(paths.is_within_allowed_surface(&root.join("island_block_v2.blk")));
+    assert!(paths.is_within_allowed_surface(&root.join("testsite_hangar_mission.blk")));
+    assert!(
+        paths.is_within_allowed_surface(
+            &paths
+                .content_pkg_local_dir()
+                .join("levels/asdasdasdd22.bin")
+        )
+    );
 
     // Disallowed game engine paths & traversal attempts.
     assert!(!paths.is_within_allowed_surface(&root.join("win64/aces.exe")));
     assert!(!paths.is_within_allowed_surface(&root.join("content/pkg_main.ver")));
+    assert!(!paths.is_within_allowed_surface(&root.join("content/pkg_main/levels/a.bin")));
     assert!(!paths.is_within_allowed_surface(&root.join("sound/masterbank.bank")));
+    assert!(!paths.is_within_allowed_surface(&root.join("READ ME!.txt")));
     assert!(!paths.is_within_allowed_surface(&root.join("UserSkins/../win64/aces.exe")));
     assert!(!paths.is_within_allowed_surface(&PathBuf::from(r"C:\Windows\System32\cmd.exe")));
 }
@@ -225,12 +237,20 @@ fn config_blk_manager_enforces_process_guard_readonly_and_backup() {
         .apply_patch(&ConfigPatchRequest {
             enable_sound_mod: Some(true),
             test_localization: Some(true),
+            hangar_blk: Some(Some("island_block_v2.blk".into())),
         })
         .expect("patch config.blk");
     assert!(outcome.changed);
     assert!(outcome.backup_created);
     assert_eq!(outcome.switches.enable_sound_mod, Some(true));
     assert_eq!(outcome.switches.test_localization, Some(true));
+    assert_eq!(
+        outcome.switches.hangar_blk.as_deref(),
+        Some("island_block_v2.blk")
+    );
+
+    let inspected = idle_mgr.inspect().unwrap();
+    assert_eq!(inspected.hangar_blk.as_deref(), Some("island_block_v2.blk"));
 
     let backup_text = fs::read_to_string(&outcome.backup_path).unwrap();
     assert_eq!(backup_text, original);
@@ -239,18 +259,37 @@ fn config_blk_manager_enforces_process_guard_readonly_and_backup() {
     assert!(patched_text.contains("// Original player config\n"));
     assert!(patched_text.contains("enable_mod:b=yes"));
     assert!(patched_text.contains("testLocalization:b=yes"));
+    assert!(patched_text.contains("hangarBlk:t=\"island_block_v2.blk\""));
 
     // 4. Re-applying identical switches is a no-op.
     let noop = idle_mgr
         .apply_patch(&ConfigPatchRequest {
             enable_sound_mod: Some(true),
             test_localization: Some(true),
+            hangar_blk: Some(Some("island_block_v2.blk".into())),
         })
         .expect("idempotent patch");
     assert!(!noop.changed);
     assert!(!noop.backup_created);
 
-    // 5. Restores cleanly from backup.
+    // 5. Update and remove hangarBlk via set_hangar_blk helper cleanly.
+    let updated_hangar = idle_mgr
+        .set_hangar_blk(Some("testsite_hangar.blk"))
+        .expect("update hangar");
+    assert!(updated_hangar.changed);
+    assert_eq!(
+        updated_hangar.switches.hangar_blk.as_deref(),
+        Some("testsite_hangar.blk")
+    );
+
+    let removed_hangar = idle_mgr.set_hangar_blk(None).expect("remove hangar");
+    assert!(removed_hangar.changed);
+    assert_eq!(removed_hangar.switches.hangar_blk, None);
+    assert_eq!(idle_mgr.inspect().unwrap().hangar_blk, None);
+
+    // 6. Restores cleanly from backup (note: latest backup was before removing hangarBlk; write
+    //    original back to test restore_from_backup deterministically).
+    fs::write(&outcome.backup_path, original).unwrap();
     idle_mgr.restore_from_backup().expect("restore backup");
     assert_eq!(fs::read_to_string(&config_path).unwrap(), original);
 }

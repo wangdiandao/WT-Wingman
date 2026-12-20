@@ -3,7 +3,8 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use wingman_config::{
-    AppSettings, LocModRecord, SightRecord, SkinRecord, SoundModRecord, StoreNotice,
+    AppSettings, HangarRecord, LocModRecord, MissionRecord, SightRecord, SkinRecord,
+    SoundModRecord, StoreNotice,
 };
 use wingman_game::{ConfigBlkStatus, DetectedInstallation, UserSightsLocation};
 use wingman_mods::{BankConflict, EffectiveBankEntry};
@@ -19,6 +20,8 @@ pub struct PlaysetSummary {
     pub enabled_sounds_count: usize,
     pub enabled_sights_count: usize,
     pub enabled_locs_count: usize,
+    pub enabled_hangars_count: usize,
+    pub enabled_missions_count: usize,
 }
 
 /// Overview domain snapshot (`overview` page).
@@ -29,6 +32,8 @@ pub struct OverviewSlice {
     pub game_running: bool,
     pub running_processes: Vec<String>,
     pub config_blk: Option<ConfigBlkStatus>,
+    /// Current `hangarBlk:t="..."` configured in `<WT_ROOT>/config.blk`, if any.
+    pub hangar_blk: Option<String>,
     /// `None` represents the built-in virtual Vanilla (`纯净模式`) state.
     pub active_playset_id: Option<String>,
     pub active_playset_name: Option<String>,
@@ -42,6 +47,10 @@ pub struct OverviewSlice {
     pub enabled_sights: usize,
     pub total_locs: usize,
     pub enabled_locs: usize,
+    pub hangars_total: usize,
+    pub hangars_enabled: usize,
+    pub missions_total: usize,
+    pub missions_enabled: usize,
     pub sound_conflict_count: usize,
     pub library_total_bytes: u64,
     pub deployed_entry_count: usize,
@@ -120,6 +129,46 @@ pub struct LocSlice {
     pub enabled_count: usize,
 }
 
+/// Read projection of a single managed custom hangar for the `hangars` slice.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HangarItem {
+    pub record: HangarRecord,
+    pub enabled: bool,
+}
+
+/// Alias matching `*ViewItem` naming across other slices.
+pub type HangarViewItem = HangarItem;
+
+/// Hangars domain snapshot (`hangars` page).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HangarsSlice {
+    pub items: Vec<HangarItem>,
+    /// ID of the currently enabled hangar in the active playset (at most one).
+    pub active_hangar_id: Option<String>,
+    /// Current `hangarBlk:t="..."` value configured in `<WT_ROOT>/config.blk`.
+    pub active_hangar_blk: Option<String>,
+    pub total_count: usize,
+    pub enabled_count: usize,
+}
+
+/// Read projection of a single managed custom user mission / test drive for the `missions` slice.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MissionItem {
+    pub record: MissionRecord,
+    pub enabled: bool,
+}
+
+/// Alias matching `*ViewItem` naming across other slices.
+pub type MissionViewItem = MissionItem;
+
+/// Missions domain snapshot (`missions` page).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MissionsSlice {
+    pub items: Vec<MissionItem>,
+    pub total_count: usize,
+    pub enabled_count: usize,
+}
+
 /// Settings & environment domain snapshot (`settings` page).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SettingsSlice {
@@ -142,5 +191,7 @@ pub struct AppSnapshot {
     pub sounds: Arc<SoundsSlice>,
     pub sights: Arc<SightsSlice>,
     pub localization: Arc<LocSlice>,
+    pub hangars: Arc<HangarsSlice>,
+    pub missions: Arc<MissionsSlice>,
     pub settings: Arc<SettingsSlice>,
 }

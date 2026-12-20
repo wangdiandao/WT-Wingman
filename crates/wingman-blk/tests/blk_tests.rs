@@ -5,8 +5,9 @@ use wingman_blk::{
     BinaryBlkFormat, BlkError, BlkKind, TextEncoding, classify_blk_bytes, decode_blk_bytes,
     detect_binary_blk, extract_vehicle_id_from_skin_filename, parse_blk, parse_blk_bytes,
     parse_sight_geometry, parse_sight_geometry_from_bytes, patch_config_blk,
-    patch_debug_test_localization, patch_localization_blk_tables, patch_root_string,
-    patch_sound_enable_mod, read_config_switches,
+    patch_debug_test_localization, patch_hangar_blk, patch_localization_blk_tables,
+    patch_root_string, patch_sound_enable_mod, read_config_switches, read_root_string,
+    remove_root_key,
 };
 
 #[test]
@@ -124,6 +125,61 @@ fn creates_missing_blocks_and_handles_single_line_empty_blocks() {
         patch_root_string(&patched, "hangarBlk", "island_block_v2.blk").expect("hangar");
     let switches2 = read_config_switches(&with_hangar).expect("switches2");
     assert_eq!(switches2.hangar_blk.as_deref(), Some("island_block_v2.blk"));
+}
+
+#[test]
+fn patches_updates_and_removes_hangar_blk_losslessly() {
+    let src = concat!(
+        "// Player config header\r\n",
+        "forcedLauncher:i=0\r\n",
+        "// hangarBlk:t=\"commented_out.blk\"\r\n",
+        "renderer3:t=\"auto\"\r\n",
+        "\r\n",
+        "sound{\r\n",
+        "  enable_mod:b=yes\r\n",
+        "}\r\n",
+    );
+
+    assert_eq!(read_root_string(src, "hangarBlk").unwrap(), None);
+    assert_eq!(read_config_switches(src).unwrap().hangar_blk, None);
+
+    // 1. Set hangarBlk when absent.
+    let set_one = patch_hangar_blk(src, Some("island_block_v2.blk")).expect("set hangarBlk");
+    assert!(set_one.contains("// Player config header\r\n"));
+    assert!(set_one.contains("// hangarBlk:t=\"commented_out.blk\"\r\n"));
+    assert!(set_one.contains("hangarBlk:t=\"island_block_v2.blk\"\r\n"));
+    assert_eq!(
+        read_root_string(&set_one, "hangarBlk").unwrap().as_deref(),
+        Some("island_block_v2.blk")
+    );
+    assert_eq!(
+        read_config_switches(&set_one)
+            .unwrap()
+            .hangar_blk
+            .as_deref(),
+        Some("island_block_v2.blk")
+    );
+
+    // 2. Update hangarBlk in place.
+    let updated =
+        patch_hangar_blk(&set_one, Some("testsite_hangar.blk")).expect("update hangarBlk");
+    assert!(!updated.contains("island_block_v2.blk"));
+    assert!(updated.contains("hangarBlk:t=\"testsite_hangar.blk\"\r\n"));
+    assert!(updated.contains("// hangarBlk:t=\"commented_out.blk\"\r\n"));
+    assert!(updated.contains("enable_mod:b=yes\r\n"));
+    assert_eq!(
+        read_root_string(&updated, "hangarBlk").unwrap().as_deref(),
+        Some("testsite_hangar.blk")
+    );
+
+    // 3. Remove hangarBlk cleanly -> returns exact original text!
+    let removed = patch_hangar_blk(&updated, None).expect("remove hangarBlk");
+    assert_eq!(removed, src);
+    assert_eq!(read_root_string(&removed, "hangarBlk").unwrap(), None);
+    assert_eq!(read_config_switches(&removed).unwrap().hangar_blk, None);
+
+    // 4. Removing again is an exact no-op.
+    assert_eq!(remove_root_key(&removed, "hangarBlk").unwrap(), src);
 }
 
 #[test]

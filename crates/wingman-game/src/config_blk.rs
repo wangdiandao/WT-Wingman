@@ -2,7 +2,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use wingman_blk::{ConfigSwitches, decode_blk_bytes, patch_config_blk, read_config_switches};
+use wingman_blk::{
+    ConfigSwitches, decode_blk_bytes, patch_config_blk, patch_hangar_blk, read_config_switches,
+};
 use wingman_sys::{ProcessChecker, SystemProcessChecker, atomic_write, is_read_only};
 
 use crate::error::GameError;
@@ -25,6 +27,9 @@ pub struct ConfigBlkStatus {
     pub has_backup: bool,
     /// Currently parsed War Thunder mod switches.
     pub switches: ConfigSwitches,
+    /// Top-level `hangarBlk:t="..."` value if configured.
+    #[serde(default)]
+    pub hangar_blk: Option<String>,
 }
 
 /// Requested changes to apply to `<WT_ROOT>/config.blk`.
@@ -34,6 +39,11 @@ pub struct ConfigPatchRequest {
     pub enable_sound_mod: Option<bool>,
     /// Set `debug { testLocalization:b=yes/no }` when `Some`.
     pub test_localization: Option<bool>,
+    /// When `Some(Some(val))`, sets/updates root `hangarBlk:t="<val>"`.
+    /// When `Some(None)`, removes any root `hangarBlk` line cleanly.
+    /// When `None`, leaves `hangarBlk` untouched.
+    #[serde(default)]
+    pub hangar_blk: Option<Option<String>>,
 }
 
 /// Outcome returned after applying a [`ConfigPatchRequest`].
@@ -104,6 +114,7 @@ impl<P: ProcessChecker> ConfigBlkManager<P> {
                 is_read_only: false,
                 has_backup,
                 switches: ConfigSwitches::default(),
+                hangar_blk: None,
             });
         }
 
@@ -111,6 +122,7 @@ impl<P: ProcessChecker> ConfigBlkManager<P> {
         let raw = fs::read(&path).map_err(|e| GameError::io(&path, e))?;
         let decoded = decode_blk_bytes(&raw)?;
         let switches = read_config_switches(&decoded.text)?;
+        let hangar_blk = switches.hangar_blk.clone();
 
         Ok(ConfigBlkStatus {
             path,
@@ -119,6 +131,7 @@ impl<P: ProcessChecker> ConfigBlkManager<P> {
             is_read_only: ro,
             has_backup,
             switches,
+            hangar_blk,
         })
     }
 
@@ -142,8 +155,11 @@ impl<P: ProcessChecker> ConfigBlkManager<P> {
 
         let original_bytes = fs::read(&config_path).map_err(|e| GameError::io(&config_path, e))?;
         let decoded = decode_blk_bytes(&original_bytes)?;
-        let patched_text =
+        let mut patched_text =
             patch_config_blk(&decoded.text, req.enable_sound_mod, req.test_localization)?;
+        if let Some(hangar_opt) = &req.hangar_blk {
+            patched_text = patch_hangar_blk(&patched_text, hangar_opt.as_deref())?;
+        }
         let switches = read_config_switches(&patched_text)?;
 
         if patched_text == decoded.text {
@@ -182,6 +198,7 @@ impl<P: ProcessChecker> ConfigBlkManager<P> {
         self.apply_patch(&ConfigPatchRequest {
             enable_sound_mod: Some(enabled),
             test_localization: None,
+            hangar_blk: None,
         })
     }
 
@@ -193,6 +210,19 @@ impl<P: ProcessChecker> ConfigBlkManager<P> {
         self.apply_patch(&ConfigPatchRequest {
             enable_sound_mod: None,
             test_localization: Some(enabled),
+            hangar_blk: None,
+        })
+    }
+
+    /// Convenience helper to set, update, or remove root `hangarBlk:t="..."`.
+    pub fn set_hangar_blk(
+        &self,
+        hangar_blk: Option<&str>,
+    ) -> Result<ConfigPatchOutcome, GameError> {
+        self.apply_patch(&ConfigPatchRequest {
+            enable_sound_mod: None,
+            test_localization: None,
+            hangar_blk: Some(hangar_blk.map(str::to_owned)),
         })
     }
 

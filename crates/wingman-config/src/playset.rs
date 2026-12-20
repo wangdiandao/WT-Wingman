@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ConfigError;
 use crate::atomic::unix_timestamp_secs;
+use crate::library::ModKind;
 
 /// Display constant for the built-in virtual Vanilla (纯净模式) state.
 ///
@@ -39,6 +40,12 @@ pub struct Playset {
     /// Enabled localization mod IDs, ordered by overlay priority.
     #[serde(default)]
     pub enabled_locs: Vec<String>,
+    /// Enabled custom hangar mod ID (mutually exclusive — War Thunder supports only one `hangarBlk` at a time).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled_hangar: Option<String>,
+    /// Enabled custom user mission / test-drive mod IDs (multi-select).
+    #[serde(default)]
+    pub enabled_missions: Vec<String>,
 }
 
 impl Playset {
@@ -53,6 +60,8 @@ impl Playset {
             disabled_sound_banks: BTreeMap::new(),
             enabled_sights: Vec::new(),
             enabled_locs: Vec::new(),
+            enabled_hangar: None,
+            enabled_missions: Vec::new(),
         }
     }
 
@@ -131,6 +140,35 @@ impl Playset {
         move_vec_id(&mut self.enabled_locs, mod_id, target_index)
     }
 
+    /// Enables or disables a custom hangar inside this playset.
+    ///
+    /// Hangars are mutually exclusive: enabling sets `enabled_hangar = Some(mod_id)` (replacing any
+    /// previously enabled hangar); disabling clears `enabled_hangar = None` if it matches `mod_id`.
+    pub fn set_hangar_enabled(&mut self, mod_id: &str, enabled: bool) {
+        if enabled {
+            self.enabled_hangar = Some(mod_id.to_string());
+        } else if self.enabled_hangar.as_deref() == Some(mod_id) {
+            self.enabled_hangar = None;
+        }
+    }
+
+    /// Enables or disables a custom mission / test drive inside this playset (multi-select).
+    pub fn set_mission_enabled(&mut self, mod_id: &str, enabled: bool) {
+        toggle_vec_id(&mut self.enabled_missions, mod_id, enabled);
+    }
+
+    /// Enables or disables any mod by [`ModKind`] inside this playset.
+    pub fn toggle_mod(&mut self, kind: ModKind, mod_id: &str, enabled: bool) {
+        match kind {
+            ModKind::Skin => self.set_skin_enabled(mod_id, enabled),
+            ModKind::Sound => self.set_sound_enabled(mod_id, enabled),
+            ModKind::Sight => self.set_sight_enabled(mod_id, enabled),
+            ModKind::Localization => self.set_loc_enabled(mod_id, enabled),
+            ModKind::Hangar => self.set_hangar_enabled(mod_id, enabled),
+            ModKind::Mission => self.set_mission_enabled(mod_id, enabled),
+        }
+    }
+
     /// Removes references to mod IDs that no longer exist in the library.
     pub fn prune_missing_mods(
         &mut self,
@@ -138,6 +176,8 @@ impl Playset {
         valid_sounds: &BTreeSet<String>,
         valid_sights: &BTreeSet<String>,
         valid_locs: &BTreeSet<String>,
+        valid_hangars: &BTreeSet<String>,
+        valid_missions: &BTreeSet<String>,
     ) {
         self.enabled_skins.retain(|id| valid_skins.contains(id));
         self.enabled_sounds.retain(|id| valid_sounds.contains(id));
@@ -145,6 +185,13 @@ impl Playset {
             .retain(|id, _| valid_sounds.contains(id));
         self.enabled_sights.retain(|id| valid_sights.contains(id));
         self.enabled_locs.retain(|id| valid_locs.contains(id));
+        if let Some(id) = &self.enabled_hangar
+            && !valid_hangars.contains(id)
+        {
+            self.enabled_hangar = None;
+        }
+        self.enabled_missions
+            .retain(|id| valid_missions.contains(id));
     }
 
     /// Total number of enabled mods across all categories.
@@ -153,6 +200,8 @@ impl Playset {
             + self.enabled_sounds.len()
             + self.enabled_sights.len()
             + self.enabled_locs.len()
+            + usize::from(self.enabled_hangar.is_some())
+            + self.enabled_missions.len()
     }
 }
 

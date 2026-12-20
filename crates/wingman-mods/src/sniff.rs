@@ -3,7 +3,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use wingman_blk::{BlkKind, SightBlkInfo, SkinBlkInfo, classify_blk_bytes};
+use wingman_blk::{
+    BlkKind, HangarBlkInfo, MissionBlkInfo, SightBlkInfo, SkinBlkInfo, classify_blk_bytes,
+};
+pub use wingman_config::ModKind;
 use wingman_config::{LocParadigm, SightScope, SoundDomainTag};
 use wingman_loc::{LocError, inspect_loc_directory};
 
@@ -12,16 +15,6 @@ use crate::archive::{
 };
 use crate::error::ModsError;
 use crate::sound::classify_bank_domains;
-
-/// Supported War Thunder managed mod category.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ModKind {
-    Skin,
-    Sound,
-    Sight,
-    Localization,
-}
 
 /// Reason why a source was rejected by security or safety checks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,6 +97,18 @@ pub enum VariantMetadata {
         pack_json_kind: Option<String>,
         pack_json_author: Option<String>,
         selected_csv_rel_path: Option<String>,
+    },
+    Hangar {
+        entry_blk: String,
+        mission_blk: Option<String>,
+        has_custom_content: bool,
+        file_count: usize,
+    },
+    Mission {
+        mission_blks: Vec<String>,
+        has_loc_csv: bool,
+        has_custom_content: bool,
+        file_count: usize,
     },
 }
 
@@ -251,18 +256,30 @@ pub fn sniff_extracted(extracted: &ExtractedSource) -> SniffResult {
     // Classify `.blk` files cleanly (with smart cap for huge UserSights packs like #7706 with 4,103 .blks).
     let classified_blks = classify_blks_smart(&blk_files);
 
-    // Priority 2: Hangar `.blk` (e.g. `#3133`, `#9069`) -> Unsupported(Hangar)
-    if let Some((file, _)) = classified_blks
+    // Priority 2: Hangar `.blk` (e.g. `#9069`, `#3133`) -> Ready(Hangar)
+    let hangar_blks: Vec<(&ExtractedFile, &HangarBlkInfo)> = classified_blks
         .iter()
-        .find(|(_, kind)| matches!(kind, BlkKind::Hangar(_)))
-    {
+        .filter_map(|(f, k)| match k {
+            BlkKind::Hangar(info) => Some((*f, info)),
+            _ => None,
+        })
+        .collect();
+
+    if !hangar_blks.is_empty() {
+        let variant = build_hangar_variant(
+            &display_name,
+            &hangar_blks,
+            &classified_blks,
+            &extracted.files,
+        );
         return SniffResult {
             source_path: extracted.source_path.clone(),
             display_name,
             format: extracted.format,
-            outcome: SniffOutcome::Unsupported {
-                kind: UnsupportedKind::Hangar,
-                detail: format!("Detected custom hangar definition: {}", file.relative_path),
+            outcome: SniffOutcome::Ready {
+                kind: ModKind::Hangar,
+                variants: vec![variant],
+                mutually_exclusive: false,
             },
             warnings,
             total_files,
@@ -271,20 +288,24 @@ pub fn sniff_extracted(extracted: &ExtractedSource) -> SniffResult {
     }
 
     // Priority 3: Mission / TestDrive `.blk` (even if `usr_*.csv` is present! e.g. `#7190`, `#677`)
-    if let Some((file, _)) = classified_blks
+    let mission_blks: Vec<(&ExtractedFile, &MissionBlkInfo)> = classified_blks
         .iter()
-        .find(|(_, kind)| matches!(kind, BlkKind::Mission(_)))
-    {
+        .filter_map(|(f, k)| match k {
+            BlkKind::Mission(info) => Some((*f, info)),
+            _ => None,
+        })
+        .collect();
+
+    if !mission_blks.is_empty() {
+        let variant = build_mission_variant(&display_name, &extracted.files);
         return SniffResult {
             source_path: extracted.source_path.clone(),
             display_name,
             format: extracted.format,
-            outcome: SniffOutcome::Unsupported {
-                kind: UnsupportedKind::MissionOrTestDrive,
-                detail: format!(
-                    "Detected custom mission / test-drive definition: {}",
-                    file.relative_path
-                ),
+            outcome: SniffOutcome::Ready {
+                kind: ModKind::Mission,
+                variants: vec![variant],
+                mutually_exclusive: false,
             },
             warnings,
             total_files,
@@ -461,10 +482,18 @@ fn classify_blks_smart<'a>(blk_files: &[&'a ExtractedFile]) -> Vec<(&'a Extracte
 
     // For large packs, prioritize top-level / non-usersights / hangar / mission / localization .blks first,
     // plus a representative sample of usersights .blks.
+    let mut ordered: Vec<&'a ExtractedFile> = blk_files.to_vec();
+    ordered.sort_by_key(|f| {
+        let lower = f.relative_path.to_ascii_lowercase();
+        let depth = lower.matches('/').count();
+        let in_content = has_path_segment_ci(&lower, "content");
+        (in_content, depth, lower)
+    });
+
     let mut sampled_usersights = 0usize;
     let mut sampled_other = 0usize;
 
-    for &file in blk_files {
+    for file in ordered {
         let lower = file.relative_path.to_ascii_lowercase();
         let is_in_usersights = has_usersights_segment(&lower);
         let is_priority_name = lower.contains("hangar")
@@ -487,16 +516,223 @@ fn classify_blks_smart<'a>(blk_files: &[&'a ExtractedFile]) -> Vec<(&'a Extracte
 
         if let Ok(bytes) = fs::read(&file.disk_path) {
             let kind = classify_blk_bytes(&bytes, Some(&file.relative_path));
-            let is_hangar = matches!(kind, BlkKind::Hangar(_));
+            let is_root_hangar =
+                matches!(kind, BlkKind::Hangar(_)) && !has_path_segment_ci(&lower, "content");
             results.push((file, kind));
-            // Hangar is highest priority among BLKs; no need to parse hundreds more.
-            if is_hangar && is_large {
+            // Root hangar is highest priority among BLKs; no need to parse hundreds more.
+            if is_root_hangar && is_large {
                 break;
             }
         }
     }
 
     results
+}
+
+fn build_hangar_variant(
+    display_name: &str,
+    hangar_blks: &[(&ExtractedFile, &HangarBlkInfo)],
+    classified_blks: &[(&ExtractedFile, BlkKind)],
+    all_files: &[ExtractedFile],
+) -> ImportVariant {
+    // Select primary root hangar entry `.blk` (never preferring `content/pkg_local/levels/*.blk`
+    // custom-level files over the top-level hangar `.blk`).
+    let &(entry_file, entry_info) = hangar_blks
+        .iter()
+        .min_by_key(|(f, info)| {
+            let lower = f.relative_path.to_ascii_lowercase();
+            let in_content = has_path_segment_ci(&lower, "content");
+            let level_map_only = info.custom_level_map.is_some() && info.hangar_mission.is_none();
+            let depth = lower.matches('/').count();
+            let has_hangar_name = file_name_str(&lower).contains("hangar");
+            (in_content, level_map_only, depth, !has_hangar_name, lower)
+        })
+        .expect("hangar_blks is non-empty");
+
+    let hangar_root = parent_rel_dir(&entry_file.relative_path);
+    let entry_blk = file_name_str(&entry_file.relative_path).to_string();
+
+    // Resolve optional sibling hangar mission `.blk` referenced by `hangarMission:t=...` or
+    // sitting next to `entry_blk` at the hangar root.
+    let mut mission_blk: Option<String> = None;
+    if let Some(raw_ref) = &entry_info.hangar_mission {
+        let norm_ref = raw_ref.replace('\\', "/");
+        let ref_base = file_name_str(&norm_ref);
+        for f in all_files {
+            let Some(sub) = strip_rel_prefix(&f.relative_path, &hangar_root) else {
+                continue;
+            };
+            if sub.eq_ignore_ascii_case(&norm_ref)
+                || (!sub.contains('/') && sub.eq_ignore_ascii_case(ref_base))
+            {
+                mission_blk = Some(sub.to_string());
+                break;
+            }
+        }
+    }
+    if mission_blk.is_none() {
+        for (f, kind) in classified_blks {
+            if matches!(kind, BlkKind::Mission(_))
+                && parent_rel_dir(&f.relative_path).eq_ignore_ascii_case(&hangar_root)
+            {
+                let fname = file_name_str(&f.relative_path);
+                if !fname.eq_ignore_ascii_case(&entry_blk) {
+                    mission_blk = Some(fname.to_string());
+                    break;
+                }
+            }
+        }
+    }
+
+    let payload =
+        collect_hangar_payload_files(all_files, &hangar_root, &entry_blk, mission_blk.as_deref());
+    let has_custom_content = payload
+        .iter()
+        .any(|(_, mapped)| starts_with_content_dir(mapped));
+    let byte_size: u64 = payload.iter().map(|(f, _)| f.byte_size).sum();
+    let file_count = payload.len();
+
+    ImportVariant {
+        id: "hangar-0".to_string(),
+        label: display_name.to_string(),
+        kind: ModKind::Hangar,
+        relative_root: PathBuf::from(&hangar_root),
+        byte_size,
+        file_count,
+        selected_by_default: true,
+        metadata: VariantMetadata::Hangar {
+            entry_blk,
+            mission_blk,
+            has_custom_content,
+            file_count,
+        },
+    }
+}
+
+/// Collects the managed files belonging to a hangar package as `(source_file, mapped_relative_path)`.
+///
+/// Includes `<entry_blk>`, optional `<mission_blk>`, any sibling root `.blk` files, and any
+/// `content/...` custom assets while excluding unrelated root readme/txt clutter.
+pub(crate) fn collect_hangar_payload_files<'a>(
+    all_files: &'a [ExtractedFile],
+    hangar_root: &str,
+    entry_blk: &str,
+    mission_blk: Option<&str>,
+) -> Vec<(&'a ExtractedFile, String)> {
+    let mut out = Vec::new();
+    for f in all_files {
+        let Some(sub) = strip_rel_prefix(&f.relative_path, hangar_root) else {
+            continue;
+        };
+        let include = starts_with_content_dir(sub)
+            || sub.eq_ignore_ascii_case(entry_blk)
+            || mission_blk.is_some_and(|m| sub.eq_ignore_ascii_case(m))
+            || (!sub.contains('/') && sub.to_ascii_lowercase().ends_with(".blk"));
+        if include {
+            out.push((f, sub.to_string()));
+        }
+    }
+    out.sort_by_key(|a| a.1.to_ascii_lowercase());
+    out
+}
+
+fn build_mission_variant(display_name: &str, all_files: &[ExtractedFile]) -> ImportVariant {
+    let (relative_root, payload) = collect_mission_payload_files(all_files);
+
+    let mut mission_blks = Vec::new();
+    let mut has_loc_csv = false;
+    let mut has_custom_content = false;
+    let mut byte_size = 0u64;
+
+    for (f, mapped) in &payload {
+        byte_size = byte_size.saturating_add(f.byte_size);
+        if starts_with_content_dir(mapped) {
+            has_custom_content = true;
+            continue;
+        }
+        let lower = mapped.to_ascii_lowercase();
+        if lower.ends_with(".blk") {
+            mission_blks.push(mapped.clone());
+        } else if lower.ends_with(".csv") {
+            has_loc_csv = true;
+        }
+    }
+    mission_blks.sort_by_key(|s| s.to_ascii_lowercase());
+    let file_count = payload.len();
+
+    ImportVariant {
+        id: "mission-0".to_string(),
+        label: display_name.to_string(),
+        kind: ModKind::Mission,
+        relative_root: PathBuf::from(relative_root),
+        byte_size,
+        file_count,
+        selected_by_default: true,
+        metadata: VariantMetadata::Mission {
+            mission_blks,
+            has_loc_csv,
+            has_custom_content,
+            file_count,
+        },
+    }
+}
+
+/// Collects the managed files belonging to a custom mission / test-drive package as
+/// `(source_file, mapped_relative_path)` along with the detected package root prefix.
+///
+/// Unwrapping rules:
+/// - If a `UserMissions/` segment is present (e.g. `#7190` `UserMissions/NazisDownfall.blk` or
+///   `Pack/UserMissions/...` + sibling `Pack/content/...`), unwraps `UserMissions/` so mission
+///   `.blk` and `usr_*.csv` files sit cleanly at the library root while keeping sibling `content/`
+///   assets under `content/...` and skipping root readme files outside `UserMissions/`.
+/// - Otherwise, unwraps a redundant single top-level wrapper folder (e.g. `#677` `TankPolygon/...`),
+///   preserving nested subdirectories (`_All tiers/`, etc.) and any `content/...` subtree.
+pub(crate) fn collect_mission_payload_files(
+    all_files: &[ExtractedFile],
+) -> (String, Vec<(&ExtractedFile, String)>) {
+    // 1. Check for an explicit `UserMissions/` directory segment.
+    let um_prefix: Option<String> = all_files.iter().find_map(|f| {
+        split_at_segment_ci(&f.relative_path, "usermissions").map(|(prefix, _)| prefix)
+    });
+
+    if let Some(prefix) = um_prefix {
+        let mut out = Vec::new();
+        for f in all_files {
+            if let Some((p, after_um)) = split_at_segment_ci(&f.relative_path, "usermissions")
+                && p.eq_ignore_ascii_case(&prefix)
+            {
+                out.push((f, after_um.to_string()));
+                continue;
+            }
+            if let Some(sub) = strip_rel_prefix(&f.relative_path, &prefix)
+                && starts_with_content_dir(sub)
+            {
+                out.push((f, sub.to_string()));
+            }
+        }
+        out.sort_by_key(|a| a.1.to_ascii_lowercase());
+        return (prefix, out);
+    }
+
+    // 2. Otherwise unwrap a single common wrapper folder if all files share one (and it's not `content`).
+    let single_wrapper =
+        detect_single_wrapper_dir(all_files).filter(|w| !w.eq_ignore_ascii_case("content"));
+    let root_prefix = single_wrapper.unwrap_or_default();
+
+    let mut out = Vec::new();
+    for f in all_files {
+        let Some(sub) = strip_rel_prefix(&f.relative_path, &root_prefix) else {
+            continue;
+        };
+        // Skip loose root readme/link clutter while preserving all `.blk`, `.csv`, nested folders,
+        // and `content/...` assets.
+        if !sub.contains('/') && is_root_readme_clutter(sub) {
+            continue;
+        }
+        out.push((f, sub.to_string()));
+    }
+    out.sort_by_key(|a| a.1.to_ascii_lowercase());
+    (root_prefix, out)
 }
 
 fn build_sound_variants(
@@ -978,6 +1214,74 @@ fn has_usersights_segment(lower_rel: &str) -> bool {
     lower_rel
         .split('/')
         .any(|seg| seg.eq_ignore_ascii_case("usersights"))
+}
+
+fn has_path_segment_ci(rel: &str, segment: &str) -> bool {
+    rel.split('/').any(|seg| seg.eq_ignore_ascii_case(segment))
+}
+
+fn starts_with_content_dir(rel: &str) -> bool {
+    rel.split_once('/')
+        .is_some_and(|(first, rest)| first.eq_ignore_ascii_case("content") && !rest.is_empty())
+}
+
+fn strip_rel_prefix<'a>(rel: &'a str, prefix: &str) -> Option<&'a str> {
+    if prefix.is_empty() {
+        Some(rel)
+    } else if rel.len() > prefix.len()
+        && rel.as_bytes()[prefix.len()] == b'/'
+        && rel[..prefix.len()].eq_ignore_ascii_case(prefix)
+    {
+        Some(&rel[prefix.len() + 1..])
+    } else {
+        None
+    }
+}
+
+/// Splits `a/b/UserMissions/foo.blk` into `("a/b", "foo.blk")`, or `UserMissions/foo.blk` into
+/// `("", "foo.blk")`.
+fn split_at_segment_ci<'a>(rel: &'a str, target: &str) -> Option<(String, &'a str)> {
+    let mut offset = 0usize;
+    for seg in rel.split('/') {
+        let seg_end = offset + seg.len();
+        if seg.eq_ignore_ascii_case(target) {
+            let after = rel.get(seg_end + 1..)?;
+            if !after.is_empty() {
+                let before = if offset == 0 {
+                    String::new()
+                } else {
+                    rel[..offset - 1].to_string()
+                };
+                return Some((before, after));
+            }
+        }
+        offset = seg_end + 1;
+    }
+    None
+}
+
+fn detect_single_wrapper_dir(all_files: &[ExtractedFile]) -> Option<String> {
+    let mut common: Option<&str> = None;
+    for f in all_files {
+        let (first, rest) = f.relative_path.split_once('/')?;
+        if first.is_empty() || rest.is_empty() {
+            return None;
+        }
+        match common {
+            None => common = Some(first),
+            Some(existing) if existing.eq_ignore_ascii_case(first) => {}
+            Some(_) => return None,
+        }
+    }
+    common.map(str::to_string)
+}
+
+fn is_root_readme_clutter(fname: &str) -> bool {
+    let lower = fname.to_ascii_lowercase();
+    lower.ends_with(".txt")
+        || lower.ends_with(".md")
+        || lower.ends_with(".url")
+        || lower.ends_with(".lnk")
 }
 
 /// Splits `a/b/UserSights/germ_leo/foo.blk` into `("a/b/UserSights", "germ_leo/foo.blk")`.

@@ -47,6 +47,7 @@ fn setup_simulated_wt_dir(root: &Path) {
     fs::create_dir_all(root.join("content")).unwrap();
     fs::create_dir_all(root.join("lang")).unwrap();
     fs::create_dir_all(root.join("UserSkins/player_private_skin")).unwrap();
+    fs::create_dir_all(root.join("UserMissions/player_private_mission")).unwrap();
 
     fs::write(root.join("content/pkg_main.ver"), "2.59.0.73\n").unwrap();
     fs::write(
@@ -70,6 +71,11 @@ fn setup_simulated_wt_dir(root: &Path) {
     fs::write(
         root.join("UserSkins/player_private_skin/a.dds"),
         b"PRIVATE_SKIN_BYTES",
+    )
+    .unwrap();
+    fs::write(
+        root.join("UserMissions/player_private_mission/private.blk"),
+        b"PRIVATE_MISSION_BYTES",
     )
     .unwrap();
 }
@@ -386,4 +392,340 @@ fn full_e2e_import_playset_conflicts_vanilla_rollback_and_delete() {
     core.remove_mod_from_library(ModKind::Skin, &skin_id)
         .unwrap();
     assert_eq!(core.snapshot().skins.total_count, 0);
+}
+
+#[test]
+fn e2e_hangars_and_missions_real_samples_deploy_switch_and_vanilla_rollback() {
+    let tmp = TempDir::new().unwrap();
+    let wt_root = tmp.path().join("War Thunder");
+    setup_simulated_wt_dir(&wt_root);
+
+    let data_paths = DataPaths::from_root(tmp.path().join("WT-Wingman-Data"));
+    let proc_checker = ToggleProcessChecker::default();
+    let mut core =
+        WingmanCore::open_with_process_checker(data_paths, proc_checker.clone()).unwrap();
+
+    core.set_game_dir(wt_root.clone()).unwrap();
+    core.set_deploy_strategy(DeployStrategy::AlwaysCopy)
+        .unwrap();
+
+    let samples = PathBuf::from(SAMPLES_ROOT);
+    let use_real = samples.is_dir();
+
+    let (hangar_9069_src, hangar_3133_src, mission_7190_src, mission_677_src) = if use_real {
+        (
+            samples.join("hangar/9069/Testsite.zip"),
+            samples.join("hangar/3133/block_island_v2.rar"),
+            samples.join("mission/7190/NazisDownfall.zip"),
+            samples.join("testdrive/677/TankPolygon+Update+Pack+2.1.2.zip"),
+        )
+    } else {
+        let h1 = tmp.path().join("Testsite.zip");
+        make_synthetic_zip(
+            &h1,
+            &[
+                (
+                    "Testsite/testsite_hangar.blk",
+                    b"hangarMission:t=\"testsite_hangar_mission.blk\"\ncameraPlanes:p2=1,13000\n",
+                ),
+                (
+                    "Testsite/testsite_hangar_mission.blk",
+                    b"selected_tag:t=\"\"\nmission_settings{\n  mission{\n    type:t=\"singleMission\"\n  }\n}\n",
+                ),
+            ],
+        );
+        let h2 = tmp.path().join("block_island_v2.zip");
+        make_synthetic_zip(
+            &h2,
+            &[
+                (
+                    "block_island_v2/island_block_v2.blk",
+                    b"objectSphereDefaultScreenAspectRatio:r=1.77\nadditionalHangarCameraBias:r=0.13\n",
+                ),
+                (
+                    "block_island_v2/content/pkg_local/levels/asdasdasdd22.blk",
+                    b"customLevelMap:t=\"levels\\asdasdasdd22.jpg\"\n",
+                ),
+                (
+                    "block_island_v2/content/pkg_local/levels/asdasdasdd22.bin",
+                    b"LEVELBIN",
+                ),
+                (
+                    "block_island_v2/content/pkg_local/levels/asdasdasdd22.jpg",
+                    b"JPGDATA",
+                ),
+                (
+                    "block_island_v2/content/pkg_local/res/pkg_local_/asdasdasd.dxp.bin",
+                    b"DXPDATA",
+                ),
+                ("block_island_v2/READ ME!.txt", b"readme"),
+            ],
+        );
+        let m1 = tmp.path().join("NazisDownfall.zip");
+        make_synthetic_zip(
+            &m1,
+            &[
+                (
+                    "UserMissions/NazisDownfall.blk",
+                    b"selected_tag:t=\"\"\nmission_settings{\n  mission{\n    type:t=\"event\"\n  }\n}\n",
+                ),
+                (
+                    "UserMissions/NazisDownfall_94km.blk",
+                    b"selected_tag:t=\"\"\nmission_settings{\n  mission{\n    type:t=\"event\"\n  }\n}\n",
+                ),
+                (
+                    "UserMissions/NazisDownfall_is2.blk",
+                    b"selected_tag:t=\"\"\nmission_settings{\n  mission{\n    type:t=\"event\"\n  }\n}\n",
+                ),
+                (
+                    "UserMissions/usr_NazisDownfall.csv",
+                    b"\"<ID|readonly|noverify>\";\"<English>\"\r\n\"missions/nd\";\"Nazis Downfall\"\r\n",
+                ),
+                ("readme.txt", b"usage"),
+            ],
+        );
+        let m2 = tmp.path().join("TankPolygon.zip");
+        make_synthetic_zip(
+            &m2,
+            &[
+                (
+                    "TankPolygon/TankPolygon_Base.blk",
+                    b"selected_tag:t=\"\"\nmission_settings{\n  mission{\n    type:t=\"singleMission\"\n  }\n}\n",
+                ),
+                (
+                    "TankPolygon/_All tiers/TankPolygon_Main.blk",
+                    b"selected_tag:t=\"\"\nmission_settings{\n  mission{\n    type:t=\"singleMission\"\n  }\n}\n",
+                ),
+                (
+                    "TankPolygon/usr_TankPolygon_Base.csv",
+                    b"\"<ID|readonly|noverify>\";\"<English>\"\r\n\"missions/tp\";\"Tank Polygon\"\r\n",
+                ),
+            ],
+        );
+        (h1, h2, m1, m2)
+    };
+
+    // Create & activate a playset
+    let playset = core.create_playset("机库与试车场").unwrap();
+    core.switch_playset(Some(playset.id.clone())).unwrap();
+
+    let commit_enable = CommitImportOptions {
+        enable_in_active_playset: true,
+        ..Default::default()
+    };
+
+    // 1. Sniff, import & deploy Hangar #9069 (Testsite)
+    let p_h1 = core.sniff_path(&hangar_9069_src).unwrap();
+    let r_h1 = core
+        .commit_import(&p_h1, vec![], commit_enable.clone())
+        .unwrap();
+    let h1_id = r_h1.import_report.imported[0].id().to_string();
+
+    let snap1 = core.snapshot();
+    assert_eq!(snap1.overview.hangars_total, 1);
+    assert_eq!(snap1.overview.hangars_enabled, 1);
+    assert_eq!(
+        snap1.overview.hangar_blk.as_deref(),
+        Some("testsite_hangar.blk")
+    );
+    assert_eq!(
+        snap1.hangars.active_hangar_id.as_deref(),
+        Some(h1_id.as_str())
+    );
+    assert_eq!(
+        snap1.hangars.active_hangar_blk.as_deref(),
+        Some("testsite_hangar.blk")
+    );
+    assert!(wt_root.join("testsite_hangar.blk").is_file());
+    assert!(wt_root.join("testsite_hangar_mission.blk").is_file());
+    assert!(
+        fs::read_to_string(wt_root.join("config.blk"))
+            .unwrap()
+            .contains("hangarBlk:t=\"testsite_hangar.blk\"")
+    );
+
+    // 2. Sniff, import & deploy Hangar #3133 (RAR5 custom-content hangar) -> replaces #9069!
+    let p_h2 = core.sniff_path(&hangar_3133_src).unwrap();
+    let r_h2 = core
+        .commit_import(&p_h2, vec![], commit_enable.clone())
+        .unwrap();
+    let h2_id = r_h2.import_report.imported[0].id().to_string();
+
+    let snap2 = core.snapshot();
+    assert_eq!(snap2.overview.hangars_total, 2);
+    assert_eq!(snap2.overview.hangars_enabled, 1);
+    assert_eq!(
+        snap2.overview.hangar_blk.as_deref(),
+        Some("island_block_v2.blk")
+    );
+    assert_eq!(
+        snap2.hangars.active_hangar_id.as_deref(),
+        Some(h2_id.as_str())
+    );
+    // Previous hangar files cleanly removed!
+    assert!(!wt_root.join("testsite_hangar.blk").exists());
+    assert!(!wt_root.join("testsite_hangar_mission.blk").exists());
+    // New hangar entry + custom content deployed cleanly without README clutter!
+    assert!(wt_root.join("island_block_v2.blk").is_file());
+    assert!(
+        wt_root
+            .join("content/pkg_local/levels/asdasdasdd22.bin")
+            .is_file()
+    );
+    assert!(
+        wt_root
+            .join("content/pkg_local/res/pkg_local_/asdasdasd.dxp.bin")
+            .is_file()
+    );
+    assert!(!wt_root.join("READ ME!.txt").exists());
+    assert!(
+        fs::read_to_string(wt_root.join("config.blk"))
+            .unwrap()
+            .contains("hangarBlk:t=\"island_block_v2.blk\"")
+    );
+
+    // 3. Sniff, import & deploy BOTH Missions (#7190 PvE + #677 TankPolygon 703-BLK!)
+    let p_m1 = core.sniff_path(&mission_7190_src).unwrap();
+    let r_m1 = core
+        .commit_import(&p_m1, vec![], commit_enable.clone())
+        .unwrap();
+    let m1_id = r_m1.import_report.imported[0].id().to_string();
+
+    let p_m2 = core.sniff_path(&mission_677_src).unwrap();
+    let r_m2 = core
+        .commit_import(&p_m2, vec![], commit_enable.clone())
+        .unwrap();
+    let m2_id = r_m2.import_report.imported[0].id().to_string();
+
+    let snap3 = core.snapshot();
+    assert_eq!(snap3.overview.missions_total, 2);
+    assert_eq!(snap3.overview.missions_enabled, 2);
+    assert_eq!(snap3.missions.total_count, 2);
+    assert_eq!(snap3.missions.enabled_count, 2);
+    assert!(
+        wt_root
+            .join("UserMissions")
+            .join(&m1_id)
+            .join("NazisDownfall.blk")
+            .is_file()
+    );
+    assert!(
+        wt_root
+            .join("UserMissions")
+            .join(&m1_id)
+            .join("usr_NazisDownfall.csv")
+            .is_file()
+    );
+    assert!(
+        wt_root
+            .join("UserMissions")
+            .join(&m2_id)
+            .join("TankPolygon_Base.blk")
+            .is_file()
+    );
+    assert!(
+        wt_root
+            .join("UserMissions")
+            .join(&m2_id)
+            .join("_All tiers/TankPolygon_Main.blk")
+            .is_file()
+    );
+    assert!(
+        wt_root
+            .join("UserMissions")
+            .join(&m2_id)
+            .join("usr_TankPolygon_Base.csv")
+            .is_file()
+    );
+    if use_real {
+        let m2_rec = snap3
+            .missions
+            .items
+            .iter()
+            .find(|i| i.record.id == m2_id)
+            .unwrap();
+        assert_eq!(m2_rec.record.mission_blks.len(), 703);
+        assert_eq!(m2_rec.record.file_count, 704);
+    }
+
+    // 4. Disable one mission while keeping the other enabled
+    core.toggle_mod_in_active_playset(ModKind::Mission, &m1_id, false)
+        .unwrap();
+    assert_eq!(core.snapshot().overview.missions_enabled, 1);
+    assert!(!wt_root.join("UserMissions").join(&m1_id).exists());
+    assert!(
+        wt_root
+            .join("UserMissions")
+            .join(&m2_id)
+            .join("TankPolygon_Base.blk")
+            .is_file()
+    );
+
+    // 5. Switch to Vanilla (`纯净模式`) -> ALL hangar files, content/pkg_local, managed missions,
+    //    and `hangarBlk` in config.blk are cleanly removed, while official `content/pkg_main.ver`,
+    //    config.blk comments, and player private mission remain 100% UNTOUCHED!
+    let vanilla = core.switch_playset(None).unwrap().unwrap();
+    assert!(vanilla.is_vanilla);
+    let snap_v = core.snapshot();
+    assert_eq!(snap_v.overview.deployed_entry_count, 0);
+    assert_eq!(snap_v.overview.hangar_blk, None);
+    assert_eq!(snap_v.overview.hangars_enabled, 0);
+    assert_eq!(snap_v.overview.missions_enabled, 0);
+
+    assert!(!wt_root.join("island_block_v2.blk").exists());
+    assert!(!wt_root.join("content/pkg_local").exists());
+    assert!(!wt_root.join("UserMissions").join(&m2_id).exists());
+    // Official content & player private mission & config.blk comments strictly untouched!
+    assert_eq!(
+        fs::read_to_string(wt_root.join("content/pkg_main.ver")).unwrap(),
+        "2.59.0.73\n"
+    );
+    assert_eq!(
+        fs::read(wt_root.join("UserMissions/player_private_mission/private.blk")).unwrap(),
+        b"PRIVATE_MISSION_BYTES"
+    );
+    let cfg_v = fs::read_to_string(wt_root.join("config.blk")).unwrap();
+    assert!(cfg_v.contains("// Player custom config"));
+    assert!(cfg_v.contains("2560 x 1440"));
+    assert!(!cfg_v.contains("hangarBlk"));
+
+    // 6. Untracked file collision protection: create an unmanaged `testsite_hangar.blk` at WT root,
+    //    switch back & toggle #9069 -> WT-Wingman refuses to overwrite the player's untracked file!
+    fs::write(
+        wt_root.join("testsite_hangar.blk"),
+        b"UNMANAGED_PLAYER_HANGAR",
+    )
+    .unwrap();
+    core.switch_playset(Some(playset.id.clone())).unwrap();
+    let collision_rep = core
+        .toggle_mod_in_active_playset(ModKind::Hangar, &h1_id, true)
+        .unwrap()
+        .unwrap();
+    assert!(
+        collision_rep
+            .warnings
+            .iter()
+            .any(|w| w.contains("unmanaged file already exists")),
+        "expected unmanaged collision warning, got {:?}",
+        collision_rep.warnings
+    );
+    assert_eq!(
+        fs::read(wt_root.join("testsite_hangar.blk")).unwrap(),
+        b"UNMANAGED_PLAYER_HANGAR"
+    );
+    assert_eq!(core.snapshot().overview.hangar_blk, None);
+    fs::remove_file(wt_root.join("testsite_hangar.blk")).unwrap();
+
+    // 7. Remove hangar & mission from library cleanly
+    core.remove_mod_from_library(ModKind::Hangar, &h1_id)
+        .unwrap();
+    core.remove_mod_from_library(ModKind::Hangar, &h2_id)
+        .unwrap();
+    core.remove_mod_from_library(ModKind::Mission, &m1_id)
+        .unwrap();
+    core.remove_mod_from_library(ModKind::Mission, &m2_id)
+        .unwrap();
+    let final_snap = core.snapshot();
+    assert_eq!(final_snap.overview.hangars_total, 0);
+    assert_eq!(final_snap.overview.missions_total, 0);
 }
