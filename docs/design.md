@@ -11,8 +11,8 @@ This document defines:
 ## Part 1: Feature scope and triage
 
 Priority levels:
-- **P0 (Essential Core)**: Minimum complete loop to safely manage War Thunder skins, sound mods, sights, and custom localization without manual folder juggling.
-- **P1 (Daily High-Value)**: High-impact quality-of-life capabilities that solve the biggest War Thunder modding pain points (sound `.bank` conflict layering, Paradigm A `localization.blk` modular mounting & post-patch rebase, sight Canvas preview, content-based archive sniffing with multi-variant selection, and Playset switching).
+- **P0 (Essential Core)**: Minimum complete loop to safely manage all **6 official** War Thunder file-level customization types — skins, audio, sights, custom text, custom hangars, and user missions/test drives — without manual folder juggling.
+- **P1 (Daily High-Value)**: High-impact quality-of-life capabilities that solve the biggest War Thunder modding pain points (audio `.bank` conflict layering, Paradigm A `localization.blk` modular mounting & post-patch rebase, sight Canvas preview, content-based archive sniffing with multi-variant selection, and Playset switching).
 - **P2 (Optional / Advanced)**: Useful workflows tucked cleanly into secondary drawers or settings without cluttering the main canvas.
 - **Drop (Explicitly Excluded)**: Features that risk Easy Anti-Cheat / BattlEye or ToS compliance, rely on brittle web scrapers, or duplicate heavyweight external tools.
 
@@ -22,7 +22,7 @@ Priority levels:
 | :--- | :---: | :--- |
 | Multi-source War Thunder discovery (Steam `libraryfolders.vdf` + App `236390`, Gaijin standalone registry & `%LOCALAPPDATA%\WarThunder`, Epic Games manifests, common drive paths, manual browse) | **P0** | Supports one-click rescan and manual selection across multiple client directories (e.g. Live + Dev Server) with one active target |
 | Game process detection (`aces.exe` / `aces-min-cpu.exe` / `aces-be.exe`) and write-lock guard | **P0** | Warn and guard `config.blk` / active `.bank` / `lang/` deployment while the game is running |
-| Non-destructive `config.blk` switch management (`sound.enable_mod`, `debug.testLocalization`) | **P0** | Preserve comments and untouched blocks; always create `config.blk.wt-wingman.bak` before editing; detect and surface read-only attribute cleanly |
+| Non-destructive `config.blk` switch management (`sound.enable_mod`, `debug.testLocalization`, root `hangarBlk`) | **P0** | Preserve comments and untouched blocks; always create `config.blk.wt-wingman.bak` before editing; detect and surface read-only attribute cleanly; remove root `hangarBlk` cleanly on hangar disable or Vanilla rollback |
 | Managed backup / external library (defaulting under the app install directory) + transactional deployment (NTFS hardlinks/junctions on same volume, verified copy cross-volume) | **P0** | Keep original mod archives/files safe outside `<WT_ROOT>`; enable/disable without deleting user assets or duplicating gigabytes of textures; customizable in Settings |
 | **Playset** & built-in **`Vanilla Mode`** dropdown switching | **P0** | Switch cleanly via a unified Playset dropdown between `Vanilla` (zero managed mods deployed, clean restore) and any user-created Playset, with inline create & per-playset delete |
 | Light / Dark / Follow System theme with Material 3 dynamic accent colors & interface density | **P0** | Native `gpui-material` dynamic seed color (`DynamicVariant::Expressive`) + `Compact` / `Standard` / `Comfortable` density |
@@ -36,7 +36,7 @@ Priority levels:
 
 | Feature | Decision | Notes and handling |
 | :--- | :---: | :--- |
-| Content-based resource sniffing & multi-format import (`wingman-mods::sniff`: `.zip` with UTF-8 / Unicode extra field / GB18030 fallback, `.rar` RAR4 Solid & RAR5 via `unrar`, `.7z` via `sevenz-rust2`, raw folders, standalone `.blk`/`.csv`/`.bank`, and single-level nested archives) | **P0** | Multi-action import (separate file/archive picker & folder picker + global window drag-and-drop); semantic `.blk` disambiguation rejects hangars/missions/test drives, filters/rejects `.exe`/`.dll` executables, guards Zip-Slip, and splits multi-vehicle/multi-variant packs for explicit selection |
+| Content-based resource sniffing & multi-format import (`wingman-mods::sniff`: `.zip` with UTF-8 / Unicode extra field / GB18030 fallback, `.rar` RAR4 Solid & RAR5 via `unrar`, `.7z` via `sevenz-rust2`, raw folders, standalone `.blk`/`.csv`/`.bank`, and single-level nested archives) | **P0** | Multi-action import (separate file/archive picker & folder picker + global window drag-and-drop); semantic `.blk` classification accurately routes all **6 official managed types** (skins, audio, sights, text, hangars, missions/test drives) without cross-category misclassification, strips bundled installers and rejects pure `.exe`/`.dll` tools, guards Zip-Slip, and splits multi-vehicle/multi-variant packs for explicit selection |
 | Scan & adopt existing folders already inside `<WT_ROOT>/UserSkins/` | **P0** | Non-destructively index or import pre-existing skins so players can migrate smoothly |
 | Enable / disable skins, rename, tag, and filter by vehicle ID / nation / status | **P0** | Searchable virtualized grid/list; disabling removes the link/deployment from `UserSkins/` while preserving files in the managed library |
 | Skin detail drawer: `.blk` texture mapping summary, disk size, target vehicle, reveal in Explorer | **P1** | Slide-over `SideSheet` without modal nesting |
@@ -46,22 +46,24 @@ Priority levels:
 | Built-in 3D vehicle model viewer or Photoshop-style DDS editor | **Drop** | High maintenance bloat; provide "Open folder / Open in external editor" instead |
 | Embedded WT Live web browser / automated scraper | **Drop** | Brittle against Cloudflare/login changes; support opening WT Live in the default browser and dropping downloaded archives directly onto the window |
 
-### 3. Sound Mods & Voice Packs (`sound/mod/`)
+### 3. Audio (`sound/mod/`)
+
+> Covers all `sound/mod/*.bank` audio mods: voice packs (crew voices), VWS (Voice Warning System), weapon/engine/kill SFX, and music.
 
 | Feature | Decision | Notes and handling |
 | :--- | :---: | :--- |
-| Import sound mod archives (`.zip` / `.rar` / `.7z`), raw folders, or standalone `.bank` files | **P0** | Detect `.bank` payload layout (root or nested `sound/mod/`), classify bank categories (crew voices, guns, engines, UI/RWR, music); prompt explicit multi-variant selection when subdirectories contain multiple versions of the same `.bank` rather than silently overwriting |
-| Enable / disable sound mods & auto-sync `config.blk` `sound { enable_mod:b=yes }` | **P0** | Automatically enable the game flag when >= 1 sound mod is active, with explicit indicator and one-click toggle |
-| **`.bank` conflict detection & priority layering** | **P0** | Detect overlapping `.bank` filenames across enabled packs; allow priority ordering (higher-priority pack wins conflicting `.bank`, or per-pack `.bank` include/exclude toggles) so a crew voice pack and an engine/gun SFX pack coexist cleanly |
+| Import audio archives (`.zip` / `.rar` / `.7z`), raw folders, or standalone `.bank` files | **P0** | Detect `.bank` payload layout (root or nested `sound/mod/`), classify bank domains (voice packs, VWS, weapon/gun SFX, engines, kill feedback, music); prompt explicit multi-variant selection when subdirectories contain multiple versions of the same `.bank` rather than silently overwriting |
+| Enable / disable audio packs & auto-sync `config.blk` `sound { enable_mod:b=yes }` | **P0** | Automatically enable the game flag when >= 1 audio pack is active, with explicit indicator and one-click toggle |
+| **`.bank` conflict detection & priority layering** | **P0** | Detect overlapping `.bank` filenames across enabled audio packs; allow priority ordering (higher-priority pack wins conflicting `.bank`, or per-pack `.bank` include/exclude toggles) so voice packs, VWS, weapon/engine/kill SFX, and music coexist cleanly |
 | Inspect deployed `sound/mod/` effective file map (which pack provides each `.bank`) | **P1** | Read-only effective resolution drawer for instant conflict verification |
-| Game version compatibility badge / stale-bank warning after major War Thunder updates | **P1** | Record the War Thunder version when a sound mod was last verified; show a calm notice banner when the game version advances |
+| Game version compatibility badge / stale-bank warning after major War Thunder updates | **P1** | Record the War Thunder version when an audio pack was last verified; show a calm notice banner when the game version advances |
 | FMOD `.bank` binary decompiler / audio studio editor | **Drop** | Specialized authoring workflow outside a mod manager's scope |
 
 ### 4. Custom Gun Sights (`UserSights/`)
 
 | Feature | Decision | Notes and handling |
 | :--- | :---: | :--- |
-| Import sight `.blk` files, folders, or archives into managed library | **P0** | Semantic `.blk` classification accurately identifies sights (preventing hangar, mission, or test-drive misclassification) and parses target directory names (`all_tanks`, vehicle IDs, `matchExpClass` metadata) |
+| Import sight `.blk` files, folders, or archives into managed library | **P0** | Semantic `.blk` classification accurately distinguishes sights from skins, hangars, and missions/test drives, and parses target directory names (`all_tanks`, vehicle IDs, `matchExpClass` metadata) |
 | Modern per-account UID & legacy `UserSights` dual-path deployment | **P0** | Discover and deploy cleanly to modern `<Documents>\My Games\WarThunder\Saves\<UID>\production\UserSights` alongside legacy `<WT_ROOT>/UserSights/` without orphaned files |
 | Native 2D GPUI Canvas reticle preview | **P1** | Lightweight Canvas renderer parsing `drawLines`, `drawCircles`, `drawTexts`, and rangefinder ticks from `.blk` |
 | Structured `.blk` sight parameter inspector & raw `.blk` quick edit | **P1** | Adjust common parameters (font size, line thickness, crosshair colors) or inspect raw `.blk` in a `SideSheet` |
@@ -73,18 +75,37 @@ Priority levels:
 | Feature | Decision | Notes and handling |
 | :--- | :---: | :--- |
 | Manage `config.blk` `debug { testLocalization:b=yes }` & inspect `<WT_ROOT>/lang/` (`localization.blk` and `*.csv`) base status | **P0** | Guide first-time base CSV generation cleanly and detect stale/missing `lang/` files |
-| **Paradigm A Native `localization.blk` Modular Mount + Full-Table CSV Diff/Compilation** | **P0** | Prefer mounting custom CSV overlays via `localization.blk` `locTable` **without overwriting official `lang/*.csv`**; also support full-table CSV diff/compilation, multi-variant CSV selection, `pack.json` bundles, `usr_*.csv` mission filtering, and verbatim preservation of `\t` and `U+200B` |
+| **Paradigm A Native `localization.blk` Modular Mount + Full-Table CSV Diff/Compilation** | **P0** | Prefer mounting custom CSV overlays via `localization.blk` `locTable` **without overwriting official `lang/*.csv`**; also support full-table CSV diff/compilation, multi-variant CSV selection, `pack.json` bundles, keeping mission-only `usr_*.csv` isolated for `UserMissions/`, and verbatim preservation of `\t` and `U+200B` |
 | **Kill & Hit Message Quick Editor** | **P0** | Curated form for the most popular battle strings (target destroyed, critical hit, severe damage, aircraft destroyed, assist, hit, ricochet, etc.) backed directly by a managed overlay pack |
 | Key-value search & custom entry editor across `menu.csv`, `units.csv`, `units_weaponry.csv`, `hud.csv`, etc. | **P1** | Virtualized table filtering by file, key ID, original text, or overridden text across tens of thousands of rows with zero lag |
 | **One-click Post-Update Rebase / Recompile** | **P1** | After a War Thunder patch refreshes base `lang/*.csv`, re-apply all enabled overlays onto the new base and report any removed/changed upstream keys so new vehicles never show raw IDs |
 | Import / export shareable overlay packs & diff legacy community full `.csv` packs into clean overlays | **P1** | Convert bulky legacy community `menu.csv` / `units.csv` packs into minimal diffs against the game base so they survive future updates |
 | Built-in machine translation API client | **Drop** | External network dependency & quality issues; users import community packs or author overrides directly |
 
-### 6. Settings & Maintenance
+### 6. Custom Hangars (`<WT_ROOT>/<hangar>.blk` + `content/pkg_local/`)
 
 | Feature | Decision | Notes and handling |
 | :--- | :---: | :--- |
-| Game directory management (multi-source auto-discovery + rescan + manual browse) & Backup / Library directory (defaulting under the app install directory) | **P0** | Clearly shows client source, version, and same-volume hardlink vs. cross-volume copy status |
+| Import custom hangar archives (`.zip` / `.rar` incl. RAR5 / `.7z`), raw folders, or standalone hangar `.blk` files | **P0** | First-class `BlkKind::Hangar` detection capturing entry `<hangar>.blk`, optional sibling hangar mission `.blk`, and optional `content/pkg_local/` custom map/assets; unwraps redundant wrapper folders into `library/hangars/` |
+| **Single-active (mutually exclusive) hangar per Playset + lossless `config.blk` root `hangarBlk`** | **P0** | At most **1 hangar active** per Playset (enabling another switches cleanly); sets `config.blk` root `hangarBlk:t="<hangar>.blk"`, and cleanly removes all ledger-tracked hangar files + `hangarBlk` on disable or Vanilla rollback |
+| Ledger-tracked root `.blk` and `content/pkg_local/` asset deployment | **P0** | Every deployed hangar `.blk` and custom asset under `<WT_ROOT>/` is recorded in the deployment ledger so untracked game or user files are never overwritten |
+| Hangar detail drawer (entry `.blk`, bundled mission `.blk`, custom `content/` flag, file count, disk size, reveal in Explorer) | **P1** | Floating `SideSheet` surfacing strictly real file metadata |
+| Built-in 3D CDK hangar map editor | **Drop** | Specialized War Thunder CDK authoring tool; WT-Wingman focuses on safe ingestion, single-active switching, and clean rollback |
+
+### 7. User Missions & Test Drives (`UserMissions/`)
+
+| Feature | Decision | Notes and handling |
+| :--- | :---: | :--- |
+| Import user mission & test-drive archives (`.zip` / `.rar` / `.7z`), raw folders, or standalone mission `.blk` files | **P0** | First-class `BlkKind::Mission` detection capturing mission `*.blk`s (including multi-BLK test drives such as TankPolygon), bundled `usr_*.csv` mission localization, and optional `content/` assets; unwraps outer `UserMissions/` folders cleanly into `library/missions/` |
+| **Multi-enable per Playset + ledger-tracked deployment to `UserMissions/`** | **P0** | Enable multiple missions/test drives simultaneously per Playset into `<WT_ROOT>/UserMissions/` (plus any bundled `<WT_ROOT>/content/`); disabling or entering Vanilla removes only ledger-tracked files without touching player private missions |
+| Mission detail drawer (mission `.blk` list, `usr_*.csv` & custom `content/` badges, file count, disk size, reveal in Explorer) | **P1** | Floating `SideSheet` surfacing strictly real file metadata |
+| Built-in CDK Mission Editor | **Drop** | Specialized CDK authoring workflow outside a mod manager's scope |
+
+### 8. Settings & Maintenance
+
+| Feature | Decision | Notes and handling |
+| :--- | :---: | :--- |
+| Game directory management (multi-source auto-discovery + rescan + manual browse) & Backup / Library directory (defaulting under the app install directory) | **P0** | Game installation path, client source, version, and `UserSights` paths are viewed and managed here in Settings (not shown on Home), alongside same-volume hardlink vs. cross-volume copy status |
 | Deployment strategy (`Auto Hardlink` / `Always Copy`) & `config.blk` backup policy | **P0** | Defaults to same-volume NTFS hardlinks/junctions with automatic cross-volume verified copy fallback |
 | Interface Language (`简体中文` / `English`) | **P0** | Native `gpui-material` segmented control with immediate runtime switching |
 | Appearance extensions (Light / Dark / System, M3 `ColorPicker` seed color, `Compact`/`Standard`/`Comfortable` density) | **P1** | Added incrementally as backed by real preferences |
@@ -118,8 +139,8 @@ Priority levels:
 ```mermaid
 flowchart LR
     Shell["WT-Wingman Main Window (Minimal TitleBar + Collapsible Sidebar + Global Drop)"]
-    Shell --> P1["1. Home (Game Status + Playset Dropdown + Category Summaries)"]
-    Shell --> P2["2. Manage (Left-Aligned Category ButtonGroup + Right-Aligned Playset Dropdown)"]
+    Shell --> P1["1. Home (Simplified Hero Card + Playset Dropdown + 6-Type 3×2 Summaries)"]
+    Shell --> P2["2. Manage (Left-Aligned 6-Tab Category ButtonGroup + Right-Aligned Playset Dropdown)"]
     Shell --> P3["3. Settings (Game Directory / Backup & Library Directory / Deployment Strategy / Language)"]
 ```
 
@@ -127,27 +148,29 @@ flowchart LR
 - **Collapsible 3-item sidebar (`Home` / `Manage` / `Settings`)**: Starts expanded (`196px`) with compact top spacing and animates smoothly to a `68px` icon rail with hover tooltips; no bottom version badge clutter.
 - **Zero redundant page headlines**: Because the active sidebar destination already indicates the current page, individual pages omit top-left `Headline` titles.
 - **Manage page split top bar**:
-  - **Left-aligned**: Connected Material 3 `ButtonGroup` (`sliding_indicator(true)`) inside a rounded tonal pill track (`SurfaceContainerHigh`) switching between **Skins**, **Sounds**, **Sights**, and **Localization**;
+  - **Left-aligned**: Connected 6-tab Material 3 `ButtonGroup` (`sliding_indicator(true)`) inside a rounded tonal pill track (`SurfaceContainerHigh`) switching between **Skins**, **Audio**, **Sights**, **Text**, **Hangars**, and **Missions**;
   - **Right-aligned**: **Playset dropdown menu** switching between **`Vanilla`** and any user-created Playset. Each user playset row displays its **name on the left** and a **delete button on the right**, with a **"New Playset"** action anchored at the bottom below the playsets.
-- **Multi-action import UX**: Toolbar import offers separate file/archive picker and folder picker actions (matching native Windows dialog semantics) alongside global **window drag-and-drop** (`ExternalPaths` / `DropTarget`). When `wingman-mods::sniff` detects multiple variants (multi-version `.bank`, multi-vehicle skins, multi-variant CSV) or stripped-executable warnings, a structured import review drawer lets the user confirm variants cleanly before committing.
+- **Multi-action import UX**: Toolbar import offers separate file/archive picker and folder picker actions (matching native Windows dialog semantics) alongside global **window drag-and-drop** (`ExternalPaths` / `DropTarget`). When `wingman-mods::sniff` inspects a drop, it automatically classifies all 6 official managed resource types and opens a structured import review drawer whenever multiple variants (multi-version `.bank`, multi-vehicle skins, multi-variant CSV) or stripped-executable warnings need user confirmation before committing.
 
 ### 3. Per-page specifications
 
 1. **Home**:
-   - Hero War Thunder card showing client source, version, install path, and the **Playset dropdown menu** (replacing the standalone Vanilla Mode toggle switch) to switch directly between `Vanilla` and any user-created Playset.
-   - 4 clickable category summary cards (**Skins**, **Sounds**, **Sights**, **Localization**) showing real active/total counts and jumping directly to the corresponding Manage tab.
-   - Compact `config.blk` flags summary (`enable_mod`, `testLocalization`) and real deployment status.
+   - **Simplified Hero War Thunder card**: Displays **`War Thunder`** + a **version-only badge** (e.g. `v2.63.0.21` — **NO `Steam · ` or client source prefix**) on the left, and the **Playset dropdown menu** on the right (switching directly between `Vanilla` and any user-created Playset). **Does NOT display the game installation path on Home** (the installation path and client source are viewed and managed in Settings).
+   - **6 clickable category summary cards (3×2 grid)**: Covers all 6 managed types — **Skins**, **Audio**, **Sights**, **Text**, **Hangars**, and **Missions** — showing real active/total counts and jumping directly to the corresponding Manage tab.
+   - Compact `config.blk` flags summary (`enable_mod`, `testLocalization`, and active `hangarBlk` when set) and real deployment status.
 2. **Manage**:
-   - **Top bar**: **Left-aligned** connected pill `ButtonGroup` switching **Skins / Sounds / Sights / Localization**; **right-aligned** **Playset dropdown menu** (`Vanilla` + user playsets where each row shows its **name on the left** and a **delete button on the right**, plus **"New Playset"** at the bottom below the playsets).
+   - **Top bar**: **Left-aligned** 6-tab connected pill `ButtonGroup` switching **Skins / Audio / Sights / Text / Hangars / Missions**; **right-aligned** **Playset dropdown menu** (`Vanilla` + user playsets where each row shows its **name on the left** and a **delete button on the right**, plus **"New Playset"** at the bottom below the playsets).
    - **Filter & import row**: `All / Enabled / Disabled` filter chips paired with a multi-action **Import** control (file/archive picker + folder picker) and global window drag-and-drop for archives, folders, and standalone `.blk`/`.csv`/`.bank` files.
    - **Real-data-only minimalist 2-column cards** (clean switches with no redundant "Enabled / Disabled" labels and zero fabricated fields):
      - **Skins Cards**: Name, `.blk`-extracted vehicle ID(s), disk size, missing-texture warning badge (only when referenced textures are missing), and switch.
-     - **Sounds Cards**: Priority rank (`#1`, `#2`, ...) & up/down priority buttons for `.bank` conflict layering, name, `.bank` count + domain tags + disk size, live `.bank` conflict banner/badge when overlapping, and switch.
+     - **Audio Cards**: Covers voice packs, VWS, weapon/engine/kill SFX, and music; priority rank (`#1`, `#2`, ...) & up/down priority buttons for `.bank` conflict layering, name, `.bank` count + domain tags + disk size, live `.bank` conflict banner/badge when overlapping, and switch.
      - **Sights Cards**: Name, `.blk` filename(s), target scope (`all_tanks` or vehicle IDs), and switch.
-     - **Localization Cards**: Name, detected paradigm & target `.csv` pills, overridden entry count, and switch.
+     - **Text Cards**: Name, detected paradigm & target `.csv` pills, overridden entry count, and switch.
+     - **Hangars Cards**: Name, entry `<hangar>.blk` filename, optional custom `content/` & bundled mission `.blk` badges, disk size, and **single-active (mutually exclusive) switch** (enabling switches the active hangar and patches `config.blk` root `hangarBlk`; disabling reverts to default hangar).
+     - **Missions Cards**: Name, mission `.blk` count / entry name(s), optional `usr_*.csv` & custom `content/` badges, disk size, and **multi-enable switch**.
 3. **Settings**:
    - Segmented `ListSection` with four real-config-backed settings groups and zero small tutorial text:
-     1. **Game Directory**: Multi-source auto-discovery (Steam `libraryfolders.vdf` + App `236390`, Gaijin standalone registry & `%LOCALAPPDATA%\WarThunder`, Epic Games manifests, common drive paths), one-click **Rescan**, **Manual Browse**, and client source/version + `UserSights` path status (modern per-account UID path alongside legacy path).
+     1. **Game Directory**: Multi-source auto-discovery (Steam `libraryfolders.vdf` + App `236390`, Gaijin standalone registry & `%LOCALAPPDATA%\WarThunder`, Epic Games manifests, common drive paths), one-click **Rescan**, **Manual Browse**, and full display of the game installation path, client source/version, and `UserSights` path status (modern per-account UID path alongside legacy path).
      2. **Backup / Library Directory**: **Defaults under the application install directory** (e.g. `<exe_dir>/WT-Wingman-Data`), with manual browse, reveal in Explorer, and same-volume vs. cross-volume link indicator.
      3. **Deployment Strategy**: **Auto Hardlink** (same-volume NTFS hardlink/junction with automatic cross-volume verified copy fallback) vs. **Always Copy**.
      4. **Interface Language**: `简体中文` / `English` with immediate runtime UI switching.

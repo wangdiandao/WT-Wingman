@@ -10,9 +10,9 @@ The architecture is designed for **strict modularity, compile-time dependency hy
 
 ## 1. Core architectural principles
 
-1. **Strict User-Space File-Level Boundary (Zero Anti-Cheat Risk)**: WT-Wingman runs strictly as a standard user process and touches only War Thunder's officially supported customization files (`UserSkins/`, `sound/mod/`, modern per-account `<Documents>\My Games\WarThunder\Saves\<UID>\production\UserSights` alongside legacy `<WT_ROOT>/UserSights/`, `lang/` `localization.blk` & `*.csv`, and documented `config.blk` flags). It never requests elevated privileges, never opens game process memory, and never injects DLLs or hooks.
-2. **Headless Core**: All `.blk` parsing, archive inspection, mod library indexing, conflict resolution, localization CSV compilation, and game-directory deployment live in UI-free crates (`wingman-core` and lower). The GPUI layer is strictly a read-only projection and command dispatcher.
-3. **Feature-Sliced UI**: No global god-view, god-state, or global modal enum. Each business page (`overview`, `skins`, `sounds`, `sights`, `localization`, `settings`) owns its own GPUI `Entity`, local search/filter/draft state, scroll handles, and scoped `SideSheet` / confirmation views.
+1. **Strict User-Space File-Level Boundary (Zero Anti-Cheat Risk)**: WT-Wingman runs strictly as a standard user process and touches only War Thunder's **6 officially supported** file-level customization surfaces (`UserSkins/`, `sound/mod/`, modern per-account `<Documents>\My Games\WarThunder\Saves\<UID>\production\UserSights` alongside legacy `<WT_ROOT>/UserSights/`, `lang/` `localization.blk` & `*.csv`, custom hangars `<WT_ROOT>/<hangar>.blk` + optional `content/pkg_local/` custom map/assets, `<WT_ROOT>/UserMissions/` user missions & test drives `*.blk` / `usr_*.csv` / optional `content/`, and documented `config.blk` flags `sound.enable_mod`, `debug.testLocalization`, and root `hangarBlk`). It never requests elevated privileges, never opens game process memory, and never injects DLLs or hooks.
+2. **Headless Core**: All `.blk` parsing, archive inspection, mod library indexing, audio `.bank` conflict resolution, localization CSV compilation, hangar/mission deployment, and game-directory reconciliation live in UI-free crates (`wingman-core` and lower). The GPUI layer is strictly a read-only projection and command dispatcher.
+3. **Feature-Sliced UI**: No global god-view, god-state, or global modal enum. Each business domain (`overview`, `skins`, `sounds`, `sights`, `localization`, `hangars`, `missions`, `settings`) owns its own GPUI `Entity` or state slice, local search/filter/draft state, scroll handles, and scoped `SideSheet` / confirmation views.
 4. **Compile-Time Unidirectional Workspace DAG**: Cargo Workspace boundaries enforce one-way dependencies, preventing circular coupling and UI leakage into domain logic.
 5. **Single-Writer CQRS + Sliced Snapshot Projection**: Every mutation flows serially through `AppCoordinator` via typed `AppCommand`s; read paths access lock-free `ArcSwap<AppSnapshot>` domain slices tagged with per-domain monotonic `Revision` counters so edits in one feature only repaint subscribed views.
 6. **Managed External Library + Transactional Playset Deployment**: Original user mods live in an independent managed backup/library directory outside `<WT_ROOT>` (defaulting under the application install directory and customizable in Settings). Deploying into War Thunder uses a deployment ledger, atomic temp-file writes, pre-edit backups, and rollback on failure so enabling, disabling, or switching **Playsets** / **Vanilla Mode** never destroys user assets.
@@ -31,9 +31,11 @@ flowchart TD
             subgraph FeatureModules["Vertical Feature Slices (Zero Cross-Imports)"]
                 ModOverview["feature::overview"]
                 ModSkins["feature::skins"]
-                ModSounds["feature::sounds"]
+                ModSounds["feature::sounds (Audio)"]
                 ModSights["feature::sights"]
                 ModLoc["feature::localization"]
+                ModHangars["feature::hangars"]
+                ModMissions["feature::missions"]
                 ModSettings["feature::settings"]
             end
             UIKit["wingman-ui-kit (M3 Theme / Virtual Lists / 2D Texture & Reticle Canvas)"]
@@ -74,26 +76,30 @@ flowchart TD
     end
 
     subgraph LibRoot["Managed Library / Backup Dir (Defaults Under App Install Dir, Outside Game Folder)"]
-        LibFiles["library/{skins, sounds, sights, loc_overlays, loc_base}/ | backups/"]
+        LibFiles["library/{skins, sounds, sights, loc_overlays, loc_base, hangars, missions}/ | backups/"]
         MetaDb["settings.toml | local.toml | library & ledger"]
     end
 
-    subgraph GameRoot["War Thunder Customization Surfaces (Whitelisted Official Paths Only)"]
+    subgraph GameRoot["War Thunder Customization Surfaces (6 Whitelisted Official Paths Only)"]
         ConfigBlk["<WT_ROOT>/config.blk (+ config.blk.wt-wingman.bak)"]
         UserSkins["<WT_ROOT>/UserSkins/"]
         SoundMod["<WT_ROOT>/sound/mod/"]
         UserSights["UserSights (Saves/<UID>/production/UserSights + legacy <WT_ROOT>/UserSights)"]
         LangDir["<WT_ROOT>/lang/ (localization.blk mount + *.csv)"]
+        Hangars["<WT_ROOT>/<hangar>.blk (+ optional content/pkg_local/)"]
+        UserMissions["<WT_ROOT>/UserMissions/ (*.blk + usr_*.csv + optional content/)"]
     end
 
     Cfg <--> MetaDb
     Mods <--> LibFiles
     Loc <--> LibFiles
-    Game -- "non-destructive patch" --> ConfigBlk
+    Game -- "non-destructive patch (enable_mod / testLocalization / hangarBlk)" --> ConfigBlk
     Mods -- "hardlink / junction / copy" --> UserSkins
     Mods -- "priority-resolved .bank deploy" --> SoundMod
     Mods -- "per-UID / target .blk deploy" --> UserSights
     Loc -- "localization.blk mount / atomic CSV write" --> LangDir
+    Mods -- "single-active hangar deploy + ledger" --> Hangars
+    Mods -- "multi-enable mission & test drive deploy + ledger" --> UserMissions
 ```
 
 <a id="workspace-module-layout-and-dependency-dag"></a>
@@ -134,15 +140,15 @@ flowchart BT
 
 | Crate | Kind | Core responsibilities | Boundary rules |
 | :--- | :--- | :--- | :--- |
-| `wingman-blk` | lib | Lossless/span-preserving War Thunder `.blk` tokenizer & AST, UTF-8/BOM/GB18030 decoding & binary `.blk` detection, targeted patcher (`config.blk`, `localization.blk`), semantic `.blk` classifier (skin, sight, localization config, hangar, mission/test drive), skin texture manifest parser, and gun sight geometry parser (`drawLines`, `drawCircles`, `drawTexts`, `drawQuads`, `crosshair_hor_ranges`) | Pure Rust, zero OS/network/UI dependencies; preserves untouched formatting and comments |
-| `wingman-config` | lib | Dual-domain settings (`SyncableConfig` / `LocalMachineConfig`), **Playset** model (built-in virtual `Vanilla` state + user-created Playsets CRUD), real-metadata-only mod library index & deployment ledger, atomic persistence with `.bak` recovery | Zero UI or game-process dependencies; defaults backup/library storage under the application install directory (overridable via Settings, `--data-dir`, or env var) |
+| `wingman-blk` | lib | Lossless/span-preserving War Thunder `.blk` tokenizer & AST, UTF-8/BOM/GB18030 decoding & binary `.blk` detection, targeted patcher (`config.blk` incl. `sound.enable_mod` / `debug.testLocalization` / root `hangarBlk` set & remove, `localization.blk`), semantic `.blk` classifier (skin, sight, localization config, hangar, mission/test drive), skin texture manifest parser, and gun sight geometry parser (`drawLines`, `drawCircles`, `drawTexts`, `drawQuads`, `crosshair_hor_ranges`) | Pure Rust, zero OS/network/UI dependencies; preserves untouched formatting and comments |
+| `wingman-config` | lib | Dual-domain settings (`SyncableConfig` / `LocalMachineConfig`), **Playset** model (built-in virtual `Vanilla` state + user-created Playsets CRUD across all 6 managed types: multi-enable skins/audio/sights/text/missions and **single-active mutually exclusive hangar**), real-metadata-only mod library index & deployment ledger, atomic persistence with `.bak` recovery | Zero UI or game-process dependencies; defaults backup/library storage under the application install directory (overridable via Settings, `--data-dir`, or env var) |
 | `wingman-sys` | lib | OS native abstractions (Windows first, macOS/Linux traits preserved): NTFS hardlink & directory junction helpers, same-volume detection, running process probe (`aces.exe` / `aces-min-cpu.exe` / `aces-be.exe`), reveal in Explorer / open external editor, writable install-dir resolution, single-instance lock | Hides platform details behind clean traits; provides mockable hooks for headless tests |
-| `wingman-game` | lib | Multi-source War Thunder install discovery (Steam `libraryfolders.vdf` + App `236390`, Gaijin standalone registry & `%LOCALAPPDATA%\WarThunder`, Epic Games manifests, common drive paths, manual selection), version reading (`content/pkg_main.ver` / `warthunder.yup` / PE version), modern per-account UID & legacy `UserSights` discovery, safe `config.blk` flag toggling (`enable_mod`, `testLocalization`) with pre-edit backup & read-only detection | Strict path scoping: never reads or writes files outside validated official customization surfaces |
-| `wingman-mods` | lib | Domain models, content-based resource sniffer (`wingman-mods::sniff`) & multi-format safe ingestion (`.zip` / `.rar` / `.7z` / raw folders / standalone `.blk`·`.csv`·`.bank` + single-level nested archive inspection), executable filtering/rejection (`.exe`/`.dll`), semantic disambiguation & multi-variant selection, sound `.bank` conflict detection & priority resolution, dual-path sight deployment, transactional Playset reconciliation & Vanilla rollback | Pure domain & filesystem operations against injected roots; 100% testable on temporary mock game directories |
-| `wingman-loc` | lib | Streaming semicolon-delimited CSV parser/writer (UTF-8 / BOM / GB18030, `\r\n`/`\n`/`\r`, verbatim preservation of `\t` and `U+200B`), **Paradigm A native `localization.blk` modular overlay mounting** (without overwriting official CSVs) plus full-table CSV diff/compilation, multi-variant CSV domain inference, `pack.json` bundle support, and `usr_*.csv` mission filtering | Never mutates official CSVs or base snapshots; deterministic pipeline with structured diagnostics |
-| `wingman-core` | lib | Single-writer `AppCoordinator` / `WingmanCore`, typed `AppCommand` dispatch, real-data-only domain-sliced `AppSnapshot` publishing, Playset CRUD & switching, background sniffing/import/reconcile tasks, backup/export, and sanitized diagnostics | **Strictly zero GPUI / `gpui-material` dependencies**; 100% headless integration testable |
+| `wingman-game` | lib | Multi-source War Thunder install discovery (Steam `libraryfolders.vdf` + App `236390`, Gaijin standalone registry & `%LOCALAPPDATA%\WarThunder`, Epic Games manifests, common drive paths, manual selection), version reading (`content/pkg_main.ver` / `warthunder.yup` / PE version), modern per-account UID & legacy `UserSights` discovery, `UserMissions/` & ledger-tracked root hangar / `content/pkg_local/` boundaries, safe `config.blk` flag toggling (`enable_mod`, `testLocalization`, `hangarBlk`) with pre-edit backup & read-only detection | Strict path scoping: never reads or writes files outside validated official customization surfaces |
+| `wingman-mods` | lib | Domain models, content-based 6-type resource sniffer (`wingman-mods::sniff`) & multi-format safe ingestion (`.zip` / `.rar` / `.7z` / raw folders / standalone `.blk`·`.csv`·`.bank` + single-level nested archive inspection), executable filtering/rejection (`.exe`/`.dll`), semantic disambiguation & multi-variant selection, audio `.bank` conflict detection & priority resolution, dual-path sight deployment, single-active hangar deployment & rollback, multi-enable user mission/test-drive deployment, transactional Playset reconciliation & Vanilla rollback | Pure domain & filesystem operations against injected roots; 100% testable on temporary mock game directories |
+| `wingman-loc` | lib | Streaming semicolon-delimited CSV parser/writer (UTF-8 / BOM / GB18030, `\r\n`/`\n`/`\r`, verbatim preservation of `\t` and `U+200B`), **Paradigm A native `localization.blk` modular overlay mounting** (without overwriting official CSVs) plus full-table CSV diff/compilation, multi-variant CSV domain inference, `pack.json` bundle support, and isolation of mission-only `usr_*.csv` from global `lang/` | Never mutates official CSVs or base snapshots; deterministic pipeline with structured diagnostics |
+| `wingman-core` | lib | Single-writer `AppCoordinator` / `WingmanCore`, typed `AppCommand` dispatch, real-data-only domain-sliced `AppSnapshot` publishing (covering all 6 managed resource types), Playset CRUD & switching, background sniffing/import/reconcile tasks, backup/export, and sanitized diagnostics | **Strictly zero GPUI / `gpui-material` dependencies**; 100% headless integration testable |
 | `wingman-ui-kit` | lib | Thin Material 3 Expressive wrapper over `gpui-material`: dynamic theme builder, segmented list & hero toggle composites, virtualized list/grid helpers, native 2D DDS/image thumbnail decoder, native GPUI Canvas gun-sight reticle renderer | Isolates upstream `gpui-material` evolution; **holds zero domain state** |
-| `wingman-app` | bin | Desktop composition root & vertical feature-sliced UI (`shell/` + `features/{overview,skins,sounds,sights,localization,settings}/`), Tokio ↔ GPUI bridge, drag-and-drop import flow | Feature slices **never import each other's internals**; communicate strictly via `AppCommand` / `UiStore` / `ShellHandle` |
+| `wingman-app` | bin | Desktop composition root & vertical feature-sliced UI (`shell/` + `features/{overview,skins,sounds,sights,localization,hangars,missions,settings}/`), Tokio ↔ GPUI bridge, drag-and-drop import flow | Feature slices **never import each other's internals**; communicate strictly via `AppCommand` / `UiStore` / `ShellHandle` |
 
 <a id="feature-sliced-ui-architecture"></a>
 
@@ -166,22 +172,26 @@ crates/wingman-app/src/
 │   ├── crash_notice.rs      # One-time crash notice banner
 │   └── update_dialog.rs     # In-app release update dialog (CHANGELOG + SHA-256 verified install)
 └── features/                # Fully autonomous slices, zero cross-imports
-    ├── overview/            # Home status, Playset dropdown (incl. Vanilla), config.blk summary, category cards
+    ├── overview/            # Home status, Playset dropdown (incl. Vanilla), config.blk summary, 6 category cards
     ├── skins/               # Virtualized grid/list, filters, SkinDetailSheet (2D texture preview)
-    ├── sounds/              # Priority list, conflict banner, SoundDetailSheet, EffectiveMapSheet
+    ├── sounds/              # Audio (voice packs, VWS, weapon/engine/kill SFX, music) priority list, conflict banner, EffectiveMapSheet
     ├── sights/              # Scope filter list, SightDetailSheet (Canvas reticle preview + .blk)
     ├── localization/        # Overlays tab, Kill/Hit Quick Editor, All Entries virtual table, Rebase
+    ├── hangars/             # Single-active custom hangars list, entry .blk & custom content/ metadata
+    ├── missions/            # Multi-enable user missions & test drives list, .blk / usr_*.csv / content/ metadata
     └── settings/            # Game Directory discovery/picker, Backup/Library Dir, Deployment Strategy, Language
 ```
 
 ### UI decoupling invariants
 
 1. **Sliced Snapshot Projection**: `AppSnapshot` splits into independent `Arc` slices with monotonic `Revision` numbers; every field is derived strictly from real game/archive files with zero fabricated metadata:
-   - `overview: Arc<OverviewSlice>` (active game install, client source, version, running state, `config.blk` flags, active Playset / Vanilla state, disk summary)
+   - `overview: Arc<OverviewSlice>` (active game install, client source, version, running state, `config.blk` flags incl. `hangarBlk`, active Playset / Vanilla state, 6-category counts & disk summary)
    - `skins: Arc<SkinsSlice>` (indexed skins, vehicle IDs, missing-texture warnings, counts)
-   - `sounds: Arc<SoundsSlice>` (active playset priority-ordered sound packs, `.bank` domain tags, conflict graph, effective deployed map)
+   - `sounds: Arc<SoundsSlice>` (active playset priority-ordered audio packs — voice packs, VWS, weapon/engine/kill SFX, music — `.bank` domain tags, conflict graph, effective deployed map)
    - `sights: Arc<SightsSlice>` (indexed sights, target scopes, detected UID / legacy `UserSights` paths)
    - `localization: Arc<LocalizationSlice>` (`lang/` & `localization.blk` health, ordered overlay packs, paradigm & compile/rebase diagnostics)
+   - `hangars: Arc<HangarsSlice>` (indexed hangars, entry `<hangar>.blk`, optional bundled mission `.blk`, custom `content/pkg_local/` indicator, single-active state per Playset)
+   - `missions: Arc<MissionsSlice>` (indexed user missions & test drives, mission `.blk` list, `usr_*.csv` & custom `content/` indicators, multi-enable state per Playset)
    - `settings: Arc<SettingsSlice>` (discovered/selected game dirs, backup/library dir, deployment strategy, language, recovery `StoreNotice`s)
 2. **Private Local State**: Text fields, search queries, filter chips, scroll handles, and unsaved draft forms belong exclusively to each feature's GPUI `Entity`.
 3. **Host-Managed Overlays**: `AppShell` exposes `ShellHandle::open_sheet(...)` and `ShellHandle::confirm(...)` so features submit self-contained views without maintaining a global `ActiveModal` enum.
@@ -197,8 +207,8 @@ crates/wingman-app/src/
   2. **Gaijin Standalone**: Windows Uninstall & `Software\Gaijin\WarThunder` registry keys plus `%LOCALAPPDATA%\WarThunder`;
   3. **Epic Games**: `%ProgramData%\Epic\EpicGamesLauncher\Data\Manifests\*.item` manifests;
   4. **Common Drive Paths** across fixed volumes and **Manual Selection** (supporting multiple registered clients with one active target).
-- **Modern Per-Account UID & Legacy `UserSights` Paths**: Modern War Thunder stores custom sights per account UID under `<Documents>\My Games\WarThunder\Saves\<UID>\production\UserSights` (respecting redirected Windows Documents folders). `wingman-game` discovers these per-UID directories alongside the legacy `<WT_ROOT>/UserSights/` path for seamless compatibility.
-- **Non-Destructive `.blk` Patching & Safe Writes**: `wingman-blk` uses a span-preserving parser with UTF-8 / BOM / GB18030 decoding and binary `.blk` detection so modifying `sound { enable_mod:b=yes }`, `debug { testLocalization:b=yes }`, or `localization.blk` preserves every comment, graphics setting, and unrelated block intact. Before any write to `config.blk`, `wingman-game` verifies War Thunder processes (`aces.exe`, `aces-min-cpu.exe`, `aces-be.exe`) are not running, checks read-only attributes (reporting an explicit error rather than silently clearing flags), writes `config.blk.wt-wingman.bak`, and persists via `tempfile -> sync_all -> atomic rename`.
+- **Modern Per-Account UID & Legacy `UserSights` Paths + Mission/Hangar Path Boundaries**: Modern War Thunder stores custom sights per account UID under `<Documents>\My Games\WarThunder\Saves\<UID>\production\UserSights` (respecting redirected Windows Documents folders). `wingman-game` discovers these per-UID directories alongside the legacy `<WT_ROOT>/UserSights/` path for seamless compatibility, exposes `<WT_ROOT>/UserMissions/` for user missions & test drives, and permits deploying strictly ledger-tracked root hangar files `<WT_ROOT>/<hangar>.blk` (plus optional sibling mission `.blk` and `content/pkg_local/` custom assets).
+- **Non-Destructive `.blk` Patching & Safe Writes**: `wingman-blk` uses a span-preserving parser with UTF-8 / BOM / GB18030 decoding and binary `.blk` detection so modifying `sound { enable_mod:b=yes }`, `debug { testLocalization:b=yes }`, root `hangarBlk:t="<hangar>.blk"` (set/updated on hangar activation and cleanly removed on disable or Vanilla rollback), or `localization.blk` preserves every comment, graphics setting, and unrelated block intact. Before any write to `config.blk`, `wingman-game` verifies War Thunder processes (`aces.exe`, `aces-min-cpu.exe`, `aces-be.exe`) are not running, checks read-only attributes (reporting an explicit error rather than silently clearing flags), writes `config.blk.wt-wingman.bak`, and persists via `tempfile -> sync_all -> atomic rename`.
 
 ### 5.2 Content-based resource sniffing, archive ingestion, and Playset deployment (`wingman-mods`)
 
@@ -210,13 +220,22 @@ crates/wingman-app/src/
   - **Single-Level Nested Archive Inspection (max depth 1)**: When an outer archive contains no direct mod payload but wraps a single inner `.zip`/`.rar`/`.7z` (plus optional README/preview images), `wingman-mods` peeks and ingests one level deep safely.
 - **Security Guards & Executable Filtering**: Enforces canonical path checks (blocking Zip-Slip `..`, absolute/drive paths, Windows reserved names, and symlinks), entry count limits, and total uncompressed byte budgets. Strictly filters/rejects executables (`.exe` / `.dll` and scripts/installers): bundled installers mixed into a valid mod are stripped with a warning, while executable-only archives are rejected outright.
 - **Semantic `.blk` / `.csv` Disambiguation & Multi-Variant Selection (`wingman-mods::sniff`)**:
-  - Combines `wingman-blk` and `wingman-loc` semantic classifiers to accurately separate Sound Mods (`.bank`), Skins (`replace_tex`/`set_tex` `.blk` + `.dds`/`.tga`, flagging missing textures or missing `.blk`), Sights (`crosshair*`/`drawLines`/`drawQuads`/`matchExpClass`), and Localization — preventing misclassification of **Hangars (`BlkKind::Hangar`)**, **Missions / Test Drives (`BlkKind::Mission` and `usr_*.csv`)**, or binary `.blk` files;
+  - Combines `wingman-blk` and `wingman-loc` semantic classifiers to classify all **6 first-class official managed resource types**:
+    1. **Audio (`sound/mod/*.bank`)**: FMOD `.bank` packs covering voice packs, VWS, weapon/engine/kill SFX, and music;
+    2. **Skins (`UserSkins/`)**: `.blk` with `replace_tex`/`set_tex` + `.dds`/`.tga` (flagging missing textures or missing `.blk`);
+    3. **Sights (`UserSights/`)**: gun sight `.blk` files containing `crosshair*`/`drawLines`/`drawQuads`/`matchExpClass`;
+    4. **Text / Localization (`lang/`)**: `localization.blk`, `*.csv`, and `pack.json` localization overlays;
+    5. **Hangars (`<WT_ROOT>/<hangar>.blk` + optional `content/pkg_local/`)**: `BlkKind::Hangar` entry `.blk` (plus optional sibling hangar mission `.blk` and `content/pkg_local/` custom map/assets) — **first-class imported type (no longer unsupported)**;
+    6. **User Missions & Test Drives (`UserMissions/`)**: `BlkKind::Mission` `*.blk` (including multi-BLK test drives such as TankPolygon) + optional `usr_*.csv` mission localization + optional `content/` assets — **first-class imported type (no longer unsupported)**;
+  - Pure `.exe`/`.dll` tools and standalone installers remain **rejected**; bundled installers mixed into valid mods are stripped with a warning, and incomplete skins missing `.blk` or unreadable binary `.blk` files are flagged cleanly rather than misclassified;
   - Detects **multi-variant payloads** (e.g., multi-version `.bank` subdirectories, multi-vehicle skin packs, multi-variant localization CSVs) and emits selectable `ImportVariant` choices instead of silently overwriting files.
-- **Playset Transactional Deployment, Ledger, and `.bank` Priority Layering**:
+- **Playset Transactional Deployment, Ledger, and 6-Type Rules**:
   - Imported mods live outside `<WT_ROOT>` in the managed library; built-in virtual **`Vanilla Mode`** (`active_playset_id = None`) and user-created named **Playsets** drive transactional reconciliation (`reconcile_playset`);
-  - Switching Playsets or entering Vanilla removes *only* paths recorded in the deployment ledger (and unmounts WT-Wingman `localization.blk` entries), guaranteeing unrelated game or user files are never touched;
+  - Switching Playsets or entering Vanilla removes *only* paths recorded in the deployment ledger (unmounting WT-Wingman `localization.blk` entries and removing root `hangarBlk` from `config.blk`), guaranteeing unrelated game or user files are never touched;
   - On NTFS when the library and game share a volume, deployment defaults to hardlinks/junctions for instant zero-duplication activation; across volumes (or when `AlwaysCopy` is chosen), it uses SHA-256 verified copy;
-  - Enabled sound packs in the active Playset form an ordered priority queue: the highest-priority pack owns conflicting `.bank` filenames in `sound/mod/`, and all overlaps are surfaced as deterministic `BankConflict` records.
+  - **Audio (`sound/mod/`)**: Enabled audio packs in the active Playset form an ordered priority queue: the highest-priority pack owns conflicting `.bank` filenames in `sound/mod/`, and all overlaps are surfaced as deterministic `BankConflict` records;
+  - **Hangars (single-active, mutually exclusive)**: Each Playset activates at most **1 Hangar** (matching War Thunder's single `hangarBlk` entry). Activating deploys ledger-tracked `<hangar>.blk`, optional sibling hangar mission `.blk`, and `content/pkg_local/` custom assets into `<WT_ROOT>/` and sets `config.blk` root `hangarBlk:t="<hangar>.blk"`; disabling or entering Vanilla removes all ledger-tracked hangar files and cleanly removes `hangarBlk` from `config.blk`;
+  - **User Missions & Test Drives (multi-enable)**: Multiple missions/test drives can be enabled per Playset, deploying `*.blk` + `usr_*.csv` into `<WT_ROOT>/UserMissions/` (plus any bundled `content/` assets into `<WT_ROOT>/content/`) with every path tracked in the deployment ledger so disabling or Vanilla rollback never touches player private missions.
 
 ### 5.3 Dual-paradigm localization engine (`wingman-loc`)
 
@@ -233,12 +252,12 @@ flowchart LR
 ```
 
 - **Paradigm A (`localization.blk` Native Modular Overlay Mount)**: Parses and maintains custom `locTable` CSV entries (e.g. `file:t="%lang/wt_wingman/..."`) inside `<WT_ROOT>/lang/localization.blk`, layering custom localization cleanly without overwriting official `lang/*.csv` files. Disabling or switching to Vanilla unmounts only WT-Wingman's entries, keeping official updates intact.
-- **Full-Table CSV Diff, Multi-Variant & Rebase (Paradigms B / C / D)**: Diffs legacy community full `menu.csv` / `units.csv` packs against the official base into clean overlays, detects multi-variant CSVs with key-pattern domain inference (`*_shop`, `*_0`, `*_1`), supports `pack.json` bundles, filters out mission/test-drive `usr_*.csv`, and provides one-click post-update base rebase with structured orphan-key diagnostics.
+- **Full-Table CSV Diff, Multi-Variant & Rebase (Paradigms B / C / D)**: Diffs legacy community full `menu.csv` / `units.csv` packs against the official base into clean overlays, detects multi-variant CSVs with key-pattern domain inference (`*_shop`, `*_0`, `*_1`), supports `pack.json` bundles, keeps mission-only `usr_*.csv` isolated from global `lang/` (handled alongside User Missions by `wingman-mods` under `UserMissions/`), and provides one-click post-update base rebase with structured orphan-key diagnostics.
 - **Strict CSV & Character Fidelity**: Streams UTF-8, UTF-8 BOM, and GB18030 fallback with `\r\n`, `\n`, and standalone `\r` handling plus quoted multiline semicolon fields, while **strictly preserving `\t` and zero-width space `U+200B` verbatim** (essential for Chinese localization packs).
 
 ### 5.4 Dual-domain persistence, default library path, and startup recovery (`wingman-config`)
 
-- **Default Storage Under Application Install Directory**: The managed backup/library directory defaults under the application install directory (e.g. `<exe_dir>/WT-Wingman-Data` or `<exe_dir>/data`, organizing `library/{skins,sounds,sights,loc_overlays,loc_base}` and `backups/`), customizable in Settings or via `--data-dir` / `WT_WINGMAN_DATA_DIR`, with automatic fallback to a user-local directory if the install path is not writable and isolated Debug directories to protect production data.
-- **`SyncableConfig` (`settings.toml`)**: Interface language, deployment strategy (`AutoHardlink` / `AlwaysCopy`), Playset definitions, sound priority ordering, and overlay ordering.
+- **Default Storage Under Application Install Directory**: The managed backup/library directory defaults under the application install directory (e.g. `<exe_dir>/WT-Wingman-Data` or `<exe_dir>/data`, organizing `library/{skins,sounds,sights,loc_overlays,loc_base,hangars,missions}` and `backups/`), customizable in Settings or via `--data-dir` / `WT_WINGMAN_DATA_DIR`, with automatic fallback to a user-local directory if the install path is not writable and isolated Debug directories to protect production data.
+- **`SyncableConfig` (`settings.toml`)**: Interface language, deployment strategy (`AutoHardlink` / `AlwaysCopy`), Playset definitions (including single-active hangar, multi-enable missions, and all other managed types), audio priority ordering, and overlay ordering.
 - **`LocalMachineConfig` (`local.toml`)**: Discovered and selected War Thunder installation paths, backup/library directory, window geometry, and machine-local state.
-- **Library Index & Deployment Ledger**: Persists strictly real file-derived metadata (mod catalog, vehicle IDs, `.bank` inventory, sight scopes, localization paradigms, and deployment ledger) via `.tmp -> sync_all -> rename` atomic writes. Corrupted files are quarantined as `.broken-<unix>` and recovered from `.bak` with a visible `StoreNotice` banner.
+- **Library Index & Deployment Ledger**: Persists strictly real file-derived metadata (mod catalog, vehicle IDs, `.bank` inventory, sight scopes, localization paradigms, hangar entry `.blk`/mission & custom `content/` flags, mission `.blk`/`usr_*.csv`/custom `content/` flags, and deployment ledger) via `.tmp -> sync_all -> rename` atomic writes. Corrupted files are quarantined as `.broken-<unix>` and recovered from `.bak` with a visible `StoreNotice` banner.
