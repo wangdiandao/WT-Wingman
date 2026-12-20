@@ -1,55 +1,95 @@
-//! Manage feature view with connected pill `ButtonGroup` category switcher
-//! (`Skins` / `Sounds` / `Sights` / `Localization`) and minimalist 2-column Material 3 `Card` grids.
+//! Manage feature view with:
+//! - Left-aligned connected pill `ButtonGroup` category switcher (`Skins` / `Sounds` / `Sights` / `Localization`)
+//! - Right-aligned Playset Dropdown Menu (`Vanilla`, user playsets with trailing delete button, divider, `New Playset`)
+//! - Filter chips (`All` / `Enabled` / `Disabled`) and `SplitButton` Import controls (Archives / Folder / Adopt UserSkins)
+//! - Strictly real-data-only 2-column Material 3 `Card` grids (ZERO fabricated fields).
 
-use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render,
-    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+    Anchor, AnyElement, App, Context, Entity, InteractiveElement, IntoElement, ParentElement,
+    Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
-use gpui_material::theme::{ColorRole, CornerRole, LogicalEdges, TypeRole};
+use gpui_material::theme::{ColorRole, CornerRole, LogicalEdges};
 use gpui_material::{
-    Banner, Button, ButtonGroup, ButtonGroupItem, ButtonGroupSelection, ButtonGroupWidth, Card,
-    CardColors, Chip, ControlSize, EmptyView, IconButton, Scrollbar, SemanticTone, Switch, Text,
+    Banner, Button, ButtonGroup, ButtonGroupItem, ButtonGroupSelection, ButtonGroupWidth,
+    ButtonVariant, Card, CardColors, Chip, ControlSize, EmptyView, IconButton, MenuItem, Scrollbar,
+    SemanticTone, SplitButton, Switch, Text, Tooltip,
 };
 use gpui_material_symbols::Symbol;
+use wingman_core::{LocViewItem, ModKind, SightScope, SightViewItem, SkinViewItem, SoundViewItem};
 
+use crate::components::import_sheet::{loc_paradigm_label, sound_domain_label};
+use crate::components::playset_menu::{PlaysetMenuActions, render_playset_menu};
+use crate::components::tonal_pill;
 use crate::icons::symbol_icon;
-use crate::mock::{
-    ManageCategory, MockLocOverlay, MockSight, MockSkin, MockSoundMod, MockStore, StatusFilter,
-};
+use crate::store::{AppStore, ManageCategory, StatusFilter, format_bytes};
 use crate::theme::role_color;
 
-type ToastFn = Rc<dyn Fn(SharedString, &mut Window, &mut App)>;
+/// Action callback taking no payload.
+pub type ManageActionFn = Rc<dyn Fn(&mut Window, &mut App)>;
+/// Callback to toggle a mod in the active playset (`kind`, `id`, `display_name`, `next_enabled`).
+pub type ToggleModFn = Rc<dyn Fn(ModKind, String, String, bool, &mut Window, &mut App)>;
+/// Callback to adjust sound mod priority (`id`, `display_name`, `delta`).
+pub type MovePriorityFn = Rc<dyn Fn(String, String, isize, &mut Window, &mut App)>;
+/// Callback to reveal a mod in OS Explorer (`kind`, `id`).
+pub type RevealModFn = Rc<dyn Fn(ModKind, String, &mut Window, &mut App)>;
+/// Callback to request confirmation for deleting a mod (`kind`, `id`, `display_name`).
+pub type DeleteModFn = Rc<dyn Fn(ModKind, String, String, &mut Window, &mut App)>;
 
-/// Mod management workspace with top pill switcher and minimalist Card grids.
+/// Callbacks wired from [`crate::shell::AppShell`] into [`ManageView`].
+#[derive(Clone)]
+pub struct ManageCallbacks {
+    /// Open native file picker for archives/files (`files: true, directories: false`).
+    pub on_import_files: ManageActionFn,
+    /// Open native folder picker (`files: false, directories: true`).
+    pub on_import_folder: ManageActionFn,
+    /// Scan `<WT_ROOT>/UserSkins/` and adopt unmanaged skins.
+    pub on_adopt_skins: ManageActionFn,
+    /// Toggle a mod in the active playset (`kind`, `id`, `display_name`, `next_enabled`).
+    pub on_toggle_mod: ToggleModFn,
+    /// Move sound mod priority (`id`, `display_name`, `delta`).
+    pub on_move_sound_priority: MovePriorityFn,
+    /// Reveal mod directory/file in OS Explorer (`kind`, `id`).
+    pub on_reveal_mod: RevealModFn,
+    /// Request confirmation to delete a mod from library (`kind`, `id`, `display_name`).
+    pub on_delete_mod: DeleteModFn,
+    /// Invoked when clicking a mod switch while in Vanilla mode.
+    pub on_vanilla_guard: ManageActionFn,
+}
+
+/// Mod management workspace backed by [`AppStore`].
 pub struct ManageView {
-    store: Entity<MockStore>,
+    store: Entity<AppStore>,
     category: ManageCategory,
     filter: StatusFilter,
+    playset_menu_open: bool,
     scroll: ScrollHandle,
-    on_toast: ToastFn,
+    playset_actions: PlaysetMenuActions,
+    callbacks: ManageCallbacks,
 }
 
 impl ManageView {
     /// Creates a new Manage view starting on `initial_category`.
     pub fn new(
-        store: Entity<MockStore>,
+        store: Entity<AppStore>,
         initial_category: ManageCategory,
-        on_toast: impl Fn(SharedString, &mut Window, &mut App) + 'static,
+        playset_actions: PlaysetMenuActions,
+        callbacks: ManageCallbacks,
     ) -> Self {
         Self {
             store,
             category: initial_category,
             filter: StatusFilter::All,
+            playset_menu_open: false,
             scroll: ScrollHandle::new(),
-            on_toast: Rc::new(on_toast),
+            playset_actions,
+            callbacks,
         }
     }
 
-    /// Programmatically switches the active top category (e.g. from Home summary cards).
+    /// Programmatically switches the active top category (e.g. from Home summary cards or import).
     pub fn set_category(&mut self, category: ManageCategory, cx: &mut Context<Self>) {
         if self.category != category {
             self.category = category;
@@ -58,7 +98,7 @@ impl ManageView {
         }
     }
 
-    /// Connected Material 3 pill `ButtonGroup` with spring sliding indicator (matching Verve).
+    /// Connected Material 3 pill `ButtonGroup` with spring sliding indicator (left-aligned).
     fn render_category_switcher(
         &self,
         window: &Window,
@@ -119,11 +159,42 @@ impl ManageView {
             .child(group)
     }
 
-    fn render_filter_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_filter_bar(&self, has_game_dir: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let weak_all = cx.entity().downgrade();
         let weak_on = cx.entity().downgrade();
         let weak_off = cx.entity().downgrade();
-        let on_toast = Rc::clone(&self.on_toast);
+
+        let on_files_primary = Rc::clone(&self.callbacks.on_import_files);
+        let on_files_menu = Rc::clone(&self.callbacks.on_import_files);
+        let on_folder_menu = Rc::clone(&self.callbacks.on_import_folder);
+        let on_adopt_menu = Rc::clone(&self.callbacks.on_adopt_skins);
+
+        let mut import_menu_items = vec![
+            MenuItem::new(
+                "manage-import-files",
+                rust_i18n::t!("manage.import_files").into_owned(),
+            )
+            .leading(|| symbol_icon(Symbol::UPLOAD_FILE).size(px(18.)))
+            .on_activate(move |window, cx| on_files_menu(window, cx)),
+            MenuItem::new(
+                "manage-import-folder",
+                rust_i18n::t!("manage.import_folder").into_owned(),
+            )
+            .leading(|| symbol_icon(Symbol::DRIVE_FOLDER_UPLOAD).size(px(18.)))
+            .on_activate(move |window, cx| on_folder_menu(window, cx)),
+        ];
+
+        if self.category == ManageCategory::Skins && has_game_dir {
+            import_menu_items.push(MenuItem::divider("manage-import-divider"));
+            import_menu_items.push(
+                MenuItem::new(
+                    "manage-adopt-skins",
+                    rust_i18n::t!("manage.adopt_skins").into_owned(),
+                )
+                .leading(|| symbol_icon(Symbol::FOLDER_OPEN).size(px(18.)))
+                .on_activate(move |window, cx| on_adopt_menu(window, cx)),
+            );
+        }
 
         div()
             .w_full()
@@ -186,45 +257,74 @@ impl ManageView {
                     ),
             )
             .child(
-                Button::tonal(
-                    "manage-import-btn",
+                SplitButton::new(
+                    "manage-import-split",
                     rust_i18n::t!("manage.import_action").into_owned(),
+                    rust_i18n::t!("manage.import_more_label").into_owned(),
+                    import_menu_items,
                 )
+                .variant(ButtonVariant::FilledTonal)
                 .size(ControlSize::Small)
+                .menu_anchor(Anchor::TopRight)
                 .leading_icon(symbol_icon(Symbol::UPLOAD))
-                .on_activate(move |window, cx| {
-                    on_toast(
-                        rust_i18n::t!("manage.import_mock_toast")
-                            .into_owned()
-                            .into(),
-                        window,
-                        cx,
-                    );
-                }),
+                .on_activate(move |window, cx| on_files_primary(window, cx)),
             )
     }
 
-    /// Skins Card: ONLY name, vehicle ID, size, and switch.
+    /// Skins Card: ONLY real fields (display name, vehicle IDs / .blk count, byte size,
+    /// missing-texture warning badge if any, reveal, delete, switch).
     fn render_skin_card(
         &self,
-        skin: &MockSkin,
-        locale: crate::i18n::AppLocale,
+        item: &SkinViewItem,
+        is_vanilla: bool,
         window: &Window,
         cx: &App,
     ) -> AnyElement {
-        let store = self.store.clone();
-        let on_toast = Rc::clone(&self.on_toast);
-        let skin_id = skin.id;
-        let title_str = skin.title.get(locale).to_owned();
-        let title_for_toast = title_str.clone();
-
-        let card_bg = if skin.enabled {
-            role_color(ColorRole::SurfaceContainerLow, window, cx)
+        let rec = &item.record;
+        let card_bg = card_container_color(item.enabled, window, cx);
+        let subtitle = if !rec.vehicle_ids.is_empty() {
+            rec.vehicle_ids.join(" · ")
         } else {
-            role_color(ColorRole::SurfaceContainerLowest, window, cx)
+            rust_i18n::t!("manage.skins.blk_count", count = rec.blk_files.len()).into_owned()
         };
 
-        Card::elevated(SharedString::from(format!("skin-card-{}", skin.id)))
+        let mut badges = div()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap(px(6.))
+            .child(tonal_pill(
+                &format_bytes(rec.byte_size),
+                ColorRole::SurfaceContainerHigh,
+                ColorRole::OnSurfaceVariant,
+                true,
+                window,
+                cx,
+            ));
+
+        if item.has_missing_textures {
+            badges = badges.child(tonal_pill(
+                &rust_i18n::t!(
+                    "manage.skins.missing_textures",
+                    count = rec.missing_textures.len()
+                ),
+                ColorRole::ErrorContainer,
+                ColorRole::OnErrorContainer,
+                false,
+                window,
+                cx,
+            ));
+        }
+
+        let controls = self.render_card_controls(
+            ModKind::Skin,
+            &rec.id,
+            &rec.display_name,
+            item.enabled,
+            is_vanilla,
+        );
+
+        Card::elevated(SharedString::from(format!("skin-card-{}", rec.id)))
             .shape(CornerRole::Large.shape())
             .content_padding(LogicalEdges::all(16.))
             .gap(px(12.))
@@ -239,12 +339,12 @@ impl ManageView {
                     .gap(px(4.))
                     .min_w_0()
                     .child(
-                        Text::title_small(title_str)
+                        Text::title_small(rec.display_name.clone())
                             .color(ColorRole::OnSurface)
                             .truncate_to_container(),
                     )
                     .child(
-                        Text::label_medium(skin.vehicle_id)
+                        Text::label_medium(subtitle)
                             .monospace(true)
                             .color(ColorRole::OnSurfaceVariant)
                             .truncate_to_container(),
@@ -256,101 +356,137 @@ impl ManageView {
                     .items_center()
                     .justify_between()
                     .gap(px(8.))
-                    .child(tonal_pill(
-                        &format!("{} MB", skin.size_mb),
-                        ColorRole::SurfaceContainerHigh,
-                        ColorRole::OnSurfaceVariant,
-                        window,
-                        cx,
-                    ))
-                    .child(
-                        Switch::new(
-                            SharedString::from(format!("skin-switch-{}", skin.id)),
-                            skin.title.get(locale),
-                            skin.enabled,
-                        )
-                        .show_label(false)
-                        .on_change(move |checked, window, cx| {
-                            store.update(cx, |s, cx| {
-                                if let Some(item) = s.skins.iter_mut().find(|i| i.id == skin_id) {
-                                    item.enabled = checked;
-                                    cx.notify();
-                                }
-                            });
-                            let msg = if checked {
-                                rust_i18n::t!("manage.toggled_on", name = title_for_toast)
-                            } else {
-                                rust_i18n::t!("manage.toggled_off", name = title_for_toast)
-                            };
-                            on_toast(msg.into_owned().into(), window, cx);
-                        }),
-                    ),
+                    .child(badges)
+                    .child(controls),
             )
             .into_any_element()
     }
 
-    /// Sounds Card: no category tags, version number only (color-coded), priority controls, switch.
+    /// Sounds Card: ONLY real fields (priority #N + up/down when enabled, display name,
+    /// .bank count, real domain chips, byte size, real .bank conflict chips, reveal, delete, switch).
     fn render_sound_card(
         &self,
-        slot: (usize, usize),
-        pack: &MockSoundMod,
-        conflicts: &BTreeMap<&'static str, Vec<&'static str>>,
-        locale: crate::i18n::AppLocale,
+        item: &SoundViewItem,
+        enabled_total: usize,
+        is_vanilla: bool,
         window: &Window,
         cx: &App,
     ) -> AnyElement {
-        let (rank, total_packs) = slot;
-        let store_toggle = self.store.clone();
-        let store_up = self.store.clone();
-        let store_down = self.store.clone();
-        let toast_toggle = Rc::clone(&self.on_toast);
-        let toast_up = Rc::clone(&self.on_toast);
-        let toast_down = Rc::clone(&self.on_toast);
+        let rec = &item.record;
+        let card_bg = card_container_color(item.enabled, window, cx);
 
-        let pack_id = pack.id;
-        let title_str = pack.title.get(locale).to_owned();
-        let title_for_toast = title_str.clone();
-        let pack_conflicts = conflicts.get(pack.id);
+        let mut title_row = div().flex().items_center().gap(px(8.)).flex_1().min_w_0();
 
-        let card_bg = if pack.enabled {
-            role_color(ColorRole::SurfaceContainerLow, window, cx)
-        } else {
-            role_color(ColorRole::SurfaceContainerLowest, window, cx)
-        };
-
-        let ver_label = format!("v{}", pack.verified_version);
-        let ver_badge = if pack.version_current {
-            tonal_pill(
-                &ver_label,
-                ColorRole::SuccessContainer,
-                ColorRole::OnSuccessContainer,
+        if let Some(rank) = item.priority_index {
+            title_row = title_row.child(tonal_pill(
+                &format!("#{}", rank + 1),
+                ColorRole::PrimaryContainer,
+                ColorRole::OnPrimaryContainer,
+                true,
                 window,
                 cx,
-            )
-        } else {
-            tonal_pill(
-                &ver_label,
-                ColorRole::ErrorContainer,
-                ColorRole::OnErrorContainer,
-                window,
-                cx,
-            )
-        };
-
-        let mut conflict_row = div().flex().items_center().flex_wrap().gap(px(6.));
-        if let Some(banks) = pack_conflicts {
-            for bank in banks {
-                conflict_row = conflict_row.child(tonal_pill(
-                    &rust_i18n::t!("manage.sounds.conflict_chip", bank = bank),
-                    ColorRole::ErrorContainer,
-                    ColorRole::OnErrorContainer,
-                    window,
-                    cx,
-                ));
-            }
+            ));
         }
 
-        Card::elevated(SharedString::from(format!("sound-card-{}", pack.id)))
+        title_row = title_row.child(
+            div().flex_1().min_w_0().child(
+                Text::title_small(rec.display_name.clone())
+                    .color(ColorRole::OnSurface)
+                    .truncate_to_container(),
+            ),
+        );
+
+        let mut meta_row = div()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap(px(6.))
+            .child(tonal_pill(
+                &format!(
+                    "{} · {}",
+                    rust_i18n::t!("manage.sounds.banks_count", count = rec.bank_files.len()),
+                    format_bytes(rec.byte_size)
+                ),
+                ColorRole::SurfaceContainerHigh,
+                ColorRole::OnSurfaceVariant,
+                true,
+                window,
+                cx,
+            ));
+
+        for tag in &rec.domain_tags {
+            meta_row = meta_row.child(tonal_pill(
+                &sound_domain_label(tag),
+                ColorRole::SecondaryContainer,
+                ColorRole::OnSecondaryContainer,
+                false,
+                window,
+                cx,
+            ));
+        }
+
+        let mut conflict_row = div().flex().items_center().flex_wrap().gap(px(6.));
+        for bank in &item.conflicting_banks {
+            conflict_row = conflict_row.child(tonal_pill(
+                &rust_i18n::t!("manage.sounds.conflict_chip", bank = bank),
+                ColorRole::ErrorContainer,
+                ColorRole::OnErrorContainer,
+                true,
+                window,
+                cx,
+            ));
+        }
+
+        let on_up = Rc::clone(&self.callbacks.on_move_sound_priority);
+        let on_down = Rc::clone(&self.callbacks.on_move_sound_priority);
+        let id_up = rec.id.clone();
+        let name_up = rec.display_name.clone();
+        let id_down = rec.id.clone();
+        let name_down = rec.display_name.clone();
+
+        let priority_controls = if let Some(rank) = item.priority_index {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(2.))
+                .child(
+                    IconButton::standard(
+                        SharedString::from(format!("sound-up-{}", rec.id)),
+                        rust_i18n::t!("manage.sounds.priority_up").into_owned(),
+                        symbol_icon(Symbol::ARROW_UPWARD),
+                    )
+                    .size(ControlSize::ExtraSmall)
+                    .disabled(rank == 0)
+                    .on_activate(move |window, cx| {
+                        on_up(id_up.clone(), name_up.clone(), -1, window, cx);
+                    }),
+                )
+                .child(
+                    IconButton::standard(
+                        SharedString::from(format!("sound-down-{}", rec.id)),
+                        rust_i18n::t!("manage.sounds.priority_down").into_owned(),
+                        symbol_icon(Symbol::ARROW_DOWNWARD),
+                    )
+                    .size(ControlSize::ExtraSmall)
+                    .disabled(rank + 1 >= enabled_total)
+                    .on_activate(move |window, cx| {
+                        on_down(id_down.clone(), name_down.clone(), 1, window, cx);
+                    }),
+                )
+                .into_any_element()
+        } else {
+            div().into_any_element()
+        };
+
+        let controls = self.render_card_controls(
+            ModKind::Sound,
+            &rec.id,
+            &rec.display_name,
+            item.enabled,
+            is_vanilla,
+        );
+
+        Card::elevated(SharedString::from(format!("sound-card-{}", rec.id)))
             .shape(CornerRole::Large.shape())
             .content_padding(LogicalEdges::all(16.))
             .gap(px(10.))
@@ -358,61 +494,11 @@ impl ManageView {
                 container: Some(card_bg),
                 ..CardColors::default()
             })
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .px(px(7.))
-                                    .py(px(2.))
-                                    .rounded(px(8.))
-                                    .bg(role_color(ColorRole::PrimaryContainer, window, cx))
-                                    .flex_shrink_0()
-                                    .child(
-                                        Text::label_medium(format!("#{}", rank + 1))
-                                            .monospace(true)
-                                            .color(ColorRole::OnPrimaryContainer),
-                                    ),
-                            )
-                            .child(
-                                div().flex_1().min_w_0().child(
-                                    Text::title_small(title_str)
-                                        .color(ColorRole::OnSurface)
-                                        .truncate_to_container(),
-                                ),
-                            ),
-                    )
-                    .child(ver_badge),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(Text::label_medium(pack.author).color(ColorRole::OnSurfaceVariant))
-                    .child(tonal_pill(
-                        &format!(
-                            "{} · {} MB",
-                            rust_i18n::t!("manage.sounds.banks_count", count = pack.banks.len()),
-                            pack.size_mb
-                        ),
-                        ColorRole::SurfaceContainerHigh,
-                        ColorRole::OnSurfaceVariant,
-                        window,
-                        cx,
-                    )),
-            )
-            .when(pack_conflicts.is_some(), |card| card.child(conflict_row))
+            .child(title_row)
+            .child(meta_row)
+            .when(!item.conflicting_banks.is_empty(), |card| {
+                card.child(conflict_row)
+            })
             .child(
                 div()
                     .flex()
@@ -420,113 +506,54 @@ impl ManageView {
                     .justify_between()
                     .gap(px(8.))
                     .pt(px(2.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.))
-                            .child(
-                                IconButton::standard(
-                                    SharedString::from(format!("sound-up-{}", pack.id)),
-                                    rust_i18n::t!("manage.sounds.priority_up").into_owned(),
-                                    symbol_icon(Symbol::ARROW_UPWARD),
-                                )
-                                .size(ControlSize::Small)
-                                .disabled(rank == 0)
-                                .on_activate(move |window, cx| {
-                                    let moved = store_up.update(cx, |s, cx| {
-                                        let r = s.move_sound_priority(pack_id, -1);
-                                        if r.is_some() {
-                                            cx.notify();
-                                        }
-                                        r.map(|t| t.get(s.locale).to_owned())
-                                    });
-                                    if let Some(name) = moved {
-                                        toast_up(
-                                            rust_i18n::t!("manage.priority_moved", name = name)
-                                                .into_owned()
-                                                .into(),
-                                            window,
-                                            cx,
-                                        );
-                                    }
-                                }),
-                            )
-                            .child(
-                                IconButton::standard(
-                                    SharedString::from(format!("sound-down-{}", pack.id)),
-                                    rust_i18n::t!("manage.sounds.priority_down").into_owned(),
-                                    symbol_icon(Symbol::ARROW_DOWNWARD),
-                                )
-                                .size(ControlSize::Small)
-                                .disabled(rank + 1 >= total_packs)
-                                .on_activate(move |window, cx| {
-                                    let moved = store_down.update(cx, |s, cx| {
-                                        let r = s.move_sound_priority(pack_id, 1);
-                                        if r.is_some() {
-                                            cx.notify();
-                                        }
-                                        r.map(|t| t.get(s.locale).to_owned())
-                                    });
-                                    if let Some(name) = moved {
-                                        toast_down(
-                                            rust_i18n::t!("manage.priority_moved", name = name)
-                                                .into_owned()
-                                                .into(),
-                                            window,
-                                            cx,
-                                        );
-                                    }
-                                }),
-                            ),
-                    )
-                    .child(
-                        Switch::new(
-                            SharedString::from(format!("sound-switch-{}", pack.id)),
-                            pack.title.get(locale),
-                            pack.enabled,
-                        )
-                        .show_label(false)
-                        .on_change(move |checked, window, cx| {
-                            store_toggle.update(cx, |s, cx| {
-                                if let Some(item) = s.sounds.iter_mut().find(|i| i.id == pack_id) {
-                                    item.enabled = checked;
-                                    cx.notify();
-                                }
-                            });
-                            let msg = if checked {
-                                rust_i18n::t!("manage.toggled_on", name = title_for_toast)
-                            } else {
-                                rust_i18n::t!("manage.toggled_off", name = title_for_toast)
-                            };
-                            toast_toggle(msg.into_owned().into(), window, cx);
-                        }),
-                    ),
+                    .child(priority_controls)
+                    .child(controls),
             )
             .into_any_element()
     }
 
-    /// Sights Card: ONLY `.blk`-derivable essential info (title, scope/vehicle, `.blk` filename, switch).
+    /// Sights Card: ONLY real fields (display name, .blk filename or count, real scope,
+    /// byte size, reveal, delete, switch).
     fn render_sight_card(
         &self,
-        sight: &MockSight,
-        locale: crate::i18n::AppLocale,
+        item: &SightViewItem,
+        is_vanilla: bool,
         window: &Window,
         cx: &App,
     ) -> AnyElement {
-        let store = self.store.clone();
-        let on_toast = Rc::clone(&self.on_toast);
-        let sight_id = sight.id;
-        let title_str = sight.title.get(locale).to_owned();
-        let title_for_toast = title_str.clone();
+        let rec = &item.record;
+        let card_bg = card_container_color(item.enabled, window, cx);
 
-        let card_bg = if sight.enabled {
-            role_color(ColorRole::SurfaceContainerLow, window, cx)
+        let blk_subtitle = if rec.blk_files.len() == 1 {
+            rec.blk_files[0].clone()
         } else {
-            role_color(ColorRole::SurfaceContainerLowest, window, cx)
+            rust_i18n::t!("manage.sights.blk_count", count = rec.blk_files.len()).into_owned()
         };
 
-        Card::elevated(SharedString::from(format!("sight-card-{}", sight.id)))
+        let (scope_label, is_universal) = match &rec.scope {
+            SightScope::AllTanks => (rust_i18n::t!("manage.sights.all_tanks").into_owned(), true),
+            SightScope::Vehicles(vs) => {
+                if vs.len() <= 2 {
+                    (vs.join(", "), false)
+                } else {
+                    (
+                        rust_i18n::t!("manage.sights.vehicles_count", count = vs.len())
+                            .into_owned(),
+                        false,
+                    )
+                }
+            }
+        };
+
+        let controls = self.render_card_controls(
+            ModKind::Sight,
+            &rec.id,
+            &rec.display_name,
+            item.enabled,
+            is_vanilla,
+        );
+
+        Card::elevated(SharedString::from(format!("sight-card-{}", rec.id)))
             .shape(CornerRole::Large.shape())
             .content_padding(LogicalEdges::all(16.))
             .gap(px(12.))
@@ -541,12 +568,12 @@ impl ManageView {
                     .gap(px(4.))
                     .min_w_0()
                     .child(
-                        Text::title_small(title_str)
+                        Text::title_small(rec.display_name.clone())
                             .color(ColorRole::OnSurface)
                             .truncate_to_container(),
                     )
                     .child(
-                        Text::label_medium(sight.blk_file)
+                        Text::label_medium(blk_subtitle)
                             .monospace(true)
                             .color(ColorRole::OnSurfaceVariant)
                             .truncate_to_container(),
@@ -558,223 +585,307 @@ impl ManageView {
                     .items_center()
                     .justify_between()
                     .gap(px(8.))
-                    .child(tonal_pill(
-                        sight.target_scope,
-                        if sight.is_universal {
-                            ColorRole::PrimaryContainer
-                        } else {
-                            ColorRole::SecondaryContainer
-                        },
-                        if sight.is_universal {
-                            ColorRole::OnPrimaryContainer
-                        } else {
-                            ColorRole::OnSecondaryContainer
-                        },
-                        window,
-                        cx,
-                    ))
                     .child(
-                        Switch::new(
-                            SharedString::from(format!("sight-switch-{}", sight.id)),
-                            sight.title.get(locale),
-                            sight.enabled,
-                        )
-                        .show_label(false)
-                        .on_change(move |checked, window, cx| {
-                            store.update(cx, |s, cx| {
-                                if let Some(item) = s.sights.iter_mut().find(|i| i.id == sight_id) {
-                                    item.enabled = checked;
-                                    cx.notify();
-                                }
-                            });
-                            let msg = if checked {
-                                rust_i18n::t!("manage.toggled_on", name = title_for_toast)
-                            } else {
-                                rust_i18n::t!("manage.toggled_off", name = title_for_toast)
-                            };
-                            on_toast(msg.into_owned().into(), window, cx);
-                        }),
-                    ),
+                        div()
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap(px(6.))
+                            .child(tonal_pill(
+                                &scope_label,
+                                if is_universal {
+                                    ColorRole::PrimaryContainer
+                                } else {
+                                    ColorRole::SecondaryContainer
+                                },
+                                if is_universal {
+                                    ColorRole::OnPrimaryContainer
+                                } else {
+                                    ColorRole::OnSecondaryContainer
+                                },
+                                !is_universal,
+                                window,
+                                cx,
+                            ))
+                            .child(tonal_pill(
+                                &format_bytes(rec.byte_size),
+                                ColorRole::SurfaceContainerHigh,
+                                ColorRole::OnSurfaceVariant,
+                                true,
+                                window,
+                                cx,
+                            )),
+                    )
+                    .child(controls),
             )
             .into_any_element()
     }
 
-    /// Localization Card: no kind pill, no preview box — title, CSV targets, color-coded base version, count, switch.
+    /// Localization Card: ONLY real fields (display name, real paradigm badge, CSV count,
+    /// entry count, byte size, reveal, delete, switch).
     fn render_loc_card(
         &self,
-        overlay: &MockLocOverlay,
-        locale: crate::i18n::AppLocale,
+        item: &LocViewItem,
+        is_vanilla: bool,
         window: &Window,
         cx: &App,
     ) -> AnyElement {
-        let store = self.store.clone();
-        let on_toast = Rc::clone(&self.on_toast);
-        let overlay_id = overlay.id;
-        let title_str = overlay.title.get(locale).to_owned();
-        let title_for_toast = title_str.clone();
+        let rec = &item.record;
+        let card_bg = card_container_color(item.enabled, window, cx);
 
-        let card_bg = if overlay.enabled {
-            role_color(ColorRole::SurfaceContainerLow, window, cx)
+        let csv_count = if !rec.target_csv_files.is_empty() {
+            rec.target_csv_files.len()
         } else {
-            role_color(ColorRole::SurfaceContainerLowest, window, cx)
+            rec.modular_blk_files.len()
         };
 
-        let ver_label = format!("v{}", overlay.base_version);
-        let sync_pill = if overlay.base_synced {
-            tonal_pill(
-                &ver_label,
-                ColorRole::SuccessContainer,
-                ColorRole::OnSuccessContainer,
-                window,
-                cx,
-            )
-        } else {
-            tonal_pill(
-                &ver_label,
-                ColorRole::ErrorContainer,
-                ColorRole::OnErrorContainer,
-                window,
-                cx,
-            )
-        };
+        let controls = self.render_card_controls(
+            ModKind::Localization,
+            &rec.id,
+            &rec.display_name,
+            item.enabled,
+            is_vanilla,
+        );
 
-        let mut csv_row = div().flex().items_center().flex_wrap().gap(px(6.));
-        for csv in overlay.target_csvs {
-            csv_row = csv_row.child(
-                div()
-                    .px(px(8.))
-                    .py(px(2.))
-                    .rounded(px(6.))
-                    .bg(role_color(ColorRole::SurfaceContainerHigh, window, cx))
-                    .child(
-                        Text::label_small(*csv)
-                            .monospace(true)
-                            .color(ColorRole::OnSurfaceVariant),
-                    ),
-            );
+        let mut badges = div()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap(px(6.))
+            .child(tonal_pill(
+                &loc_paradigm_label(rec.paradigm),
+                ColorRole::SecondaryContainer,
+                ColorRole::OnSecondaryContainer,
+                true,
+                window,
+                cx,
+            ))
+            .child(tonal_pill(
+                &rust_i18n::t!("manage.loc.csv_count", count = csv_count),
+                ColorRole::SurfaceContainerHigh,
+                ColorRole::OnSurfaceVariant,
+                true,
+                window,
+                cx,
+            ));
+
+        if rec.entry_count > 0 {
+            badges = badges.child(tonal_pill(
+                &rust_i18n::t!("manage.loc.entries_badge", count = rec.entry_count),
+                ColorRole::SurfaceContainerHigh,
+                ColorRole::OnSurfaceVariant,
+                true,
+                window,
+                cx,
+            ));
         }
 
-        Card::elevated(SharedString::from(format!("loc-card-{}", overlay.id)))
+        badges = badges.child(tonal_pill(
+            &format_bytes(rec.byte_size),
+            ColorRole::SurfaceContainerHigh,
+            ColorRole::OnSurfaceVariant,
+            true,
+            window,
+            cx,
+        ));
+
+        Card::elevated(SharedString::from(format!("loc-card-{}", rec.id)))
             .shape(CornerRole::Large.shape())
             .content_padding(LogicalEdges::all(16.))
-            .gap(px(10.))
+            .gap(px(12.))
             .colors(CardColors {
                 container: Some(card_bg),
                 ..CardColors::default()
             })
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.))
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            Text::title_small(title_str)
-                                .color(ColorRole::OnSurface)
-                                .truncate_to_container(),
-                        ),
-                    )
-                    .child(sync_pill),
+                Text::title_small(rec.display_name.clone())
+                    .color(ColorRole::OnSurface)
+                    .truncate_to_container(),
             )
-            .child(csv_row)
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap(px(8.))
-                    .pt(px(2.))
-                    .child(tonal_pill(
-                        &rust_i18n::t!("manage.loc.entries_badge", count = overlay.entry_count),
-                        ColorRole::SurfaceContainerHigh,
-                        ColorRole::OnSurfaceVariant,
-                        window,
-                        cx,
-                    ))
-                    .child(
-                        Switch::new(
-                            SharedString::from(format!("loc-switch-{}", overlay.id)),
-                            overlay.title.get(locale),
-                            overlay.enabled,
-                        )
-                        .show_label(false)
-                        .on_change(move |checked, window, cx| {
-                            store.update(cx, |s, cx| {
-                                if let Some(item) =
-                                    s.localizations.iter_mut().find(|i| i.id == overlay_id)
-                                {
-                                    item.enabled = checked;
-                                    cx.notify();
-                                }
-                            });
-                            let msg = if checked {
-                                rust_i18n::t!("manage.toggled_on", name = title_for_toast)
-                            } else {
-                                rust_i18n::t!("manage.toggled_off", name = title_for_toast)
-                            };
-                            on_toast(msg.into_owned().into(), window, cx);
-                        }),
-                    ),
+                    .child(badges)
+                    .child(controls),
             )
             .into_any_element()
+    }
+
+    fn render_card_controls(
+        &self,
+        kind: ModKind,
+        mod_id: &str,
+        display_name: &str,
+        enabled: bool,
+        is_vanilla: bool,
+    ) -> impl IntoElement {
+        let on_reveal = Rc::clone(&self.callbacks.on_reveal_mod);
+        let on_delete = Rc::clone(&self.callbacks.on_delete_mod);
+        let on_toggle = Rc::clone(&self.callbacks.on_toggle_mod);
+        let on_vanilla = Rc::clone(&self.callbacks.on_vanilla_guard);
+
+        let id_reveal = mod_id.to_owned();
+        let id_delete = mod_id.to_owned();
+        let name_delete = display_name.to_owned();
+        let id_toggle = mod_id.to_owned();
+        let name_toggle = display_name.to_owned();
+
+        let reveal_tip = rust_i18n::t!("manage.reveal_action").into_owned();
+        let delete_tip = rust_i18n::t!("manage.delete_mod_action").into_owned();
+
+        div()
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .flex_shrink_0()
+            .child(Tooltip::plain(
+                SharedString::from(format!("tip-reveal-{mod_id}")),
+                IconButton::standard(
+                    SharedString::from(format!("mod-reveal-{mod_id}")),
+                    reveal_tip.clone(),
+                    symbol_icon(Symbol::FOLDER_OPEN),
+                )
+                .size(ControlSize::ExtraSmall)
+                .on_activate(move |window, cx| {
+                    on_reveal(kind, id_reveal.clone(), window, cx);
+                }),
+                reveal_tip,
+            ))
+            .child(Tooltip::plain(
+                SharedString::from(format!("tip-del-{mod_id}")),
+                IconButton::standard(
+                    SharedString::from(format!("mod-del-{mod_id}")),
+                    delete_tip.clone(),
+                    symbol_icon(Symbol::DELETE),
+                )
+                .size(ControlSize::ExtraSmall)
+                .on_activate(move |window, cx| {
+                    on_delete(kind, id_delete.clone(), name_delete.clone(), window, cx);
+                }),
+                delete_tip,
+            ))
+            .child(
+                Switch::new(
+                    SharedString::from(format!("mod-switch-{mod_id}")),
+                    display_name.to_owned(),
+                    enabled,
+                )
+                .show_label(false)
+                .on_change(move |checked, window, cx| {
+                    if is_vanilla {
+                        on_vanilla(window, cx);
+                    } else {
+                        on_toggle(
+                            kind,
+                            id_toggle.clone(),
+                            name_toggle.clone(),
+                            checked,
+                            window,
+                            cx,
+                        );
+                    }
+                }),
+            )
     }
 }
 
 impl Render for ManageView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let snap = self.store.read(cx).clone();
-        let locale = snap.locale;
+        let snap = self.store.read(cx).snapshot().clone();
+        let ov = &snap.overview;
+        let is_vanilla = ov.is_vanilla;
+        let has_game_dir = ov.game_dir.is_some();
         let filter = self.filter;
-        let conflicts = snap.sound_bank_conflicts();
-        let distinct_conflicts = snap.distinct_bank_conflict_count();
 
-        let cards: Vec<AnyElement> = match self.category {
-            ManageCategory::Skins => snap
-                .skins
-                .iter()
-                .filter(|item| filter.matches(item.enabled))
-                .map(|skin| self.render_skin_card(skin, locale, window, cx))
-                .collect(),
-            ManageCategory::Sounds => {
-                let total = snap.sounds.len();
-                snap.sounds
+        let (total_in_cat, cards): (usize, Vec<AnyElement>) = match self.category {
+            ManageCategory::Skins => (
+                snap.skins.total_count,
+                snap.skins
+                    .items
                     .iter()
-                    .enumerate()
-                    .filter(|(_, item)| filter.matches(item.enabled))
-                    .map(|(idx, pack)| {
-                        self.render_sound_card((idx, total), pack, &conflicts, locale, window, cx)
-                    })
-                    .collect()
+                    .filter(|item| filter.matches(item.enabled))
+                    .map(|item| self.render_skin_card(item, is_vanilla, window, cx))
+                    .collect(),
+            ),
+            ManageCategory::Sounds => {
+                let enabled_total = snap.sounds.enabled_count;
+                (
+                    snap.sounds.total_count,
+                    snap.sounds
+                        .items
+                        .iter()
+                        .filter(|item| filter.matches(item.enabled))
+                        .map(|item| {
+                            self.render_sound_card(item, enabled_total, is_vanilla, window, cx)
+                        })
+                        .collect(),
+                )
             }
-            ManageCategory::Sights => snap
-                .sights
-                .iter()
-                .filter(|item| filter.matches(item.enabled))
-                .map(|sight| self.render_sight_card(sight, locale, window, cx))
-                .collect(),
-            ManageCategory::Localization => snap
-                .localizations
-                .iter()
-                .filter(|item| filter.matches(item.enabled))
-                .map(|overlay| self.render_loc_card(overlay, locale, window, cx))
-                .collect(),
+            ManageCategory::Sights => (
+                snap.sights.total_count,
+                snap.sights
+                    .items
+                    .iter()
+                    .filter(|item| filter.matches(item.enabled))
+                    .map(|item| self.render_sight_card(item, is_vanilla, window, cx))
+                    .collect(),
+            ),
+            ManageCategory::Localization => (
+                snap.localization.total_count,
+                snap.localization
+                    .items
+                    .iter()
+                    .filter(|item| filter.matches(item.enabled))
+                    .map(|item| self.render_loc_card(item, is_vanilla, window, cx))
+                    .collect(),
+            ),
         };
 
+        let distinct_conflicts = snap.sounds.conflicts.len();
         let show_conflict_banner =
             self.category == ManageCategory::Sounds && distinct_conflicts > 0;
 
         let grid: AnyElement = if cards.is_empty() {
+            let empty_title = if total_in_cat == 0 {
+                rust_i18n::t!("manage.empty_library").into_owned()
+            } else {
+                rust_i18n::t!("manage.empty_filtered").into_owned()
+            };
+            let on_import = Rc::clone(&self.callbacks.on_import_files);
+            let on_adopt = Rc::clone(&self.callbacks.on_adopt_skins);
+
+            let mut empty_view =
+                EmptyView::new("manage-empty", empty_title).icon(symbol_icon(Symbol::INVENTORY_2));
+            if total_in_cat == 0 {
+                empty_view = empty_view.primary_action(
+                    Button::filled(
+                        "manage-empty-import-btn",
+                        rust_i18n::t!("manage.import_action").into_owned(),
+                    )
+                    .size(ControlSize::Small)
+                    .leading_icon(symbol_icon(Symbol::UPLOAD))
+                    .on_activate(move |window, cx| on_import(window, cx)),
+                );
+                if self.category == ManageCategory::Skins && has_game_dir {
+                    empty_view = empty_view.secondary_action(
+                        Button::tonal(
+                            "manage-empty-adopt-btn",
+                            rust_i18n::t!("manage.adopt_skins").into_owned(),
+                        )
+                        .size(ControlSize::Small)
+                        .leading_icon(symbol_icon(Symbol::FOLDER_OPEN))
+                        .on_activate(move |window, cx| on_adopt(window, cx)),
+                    );
+                }
+            }
+
             div()
                 .w_full()
                 .py(px(48.))
-                .child(
-                    EmptyView::new(
-                        "manage-empty",
-                        rust_i18n::t!("manage.empty_filtered").into_owned(),
-                    )
-                    .icon(symbol_icon(Symbol::INVENTORY_2)),
-                )
+                .child(empty_view)
                 .into_any_element()
         } else {
             let mut col = div().w_full().flex().flex_col().gap(px(14.));
@@ -796,6 +907,23 @@ impl Render for ManageView {
             col.into_any_element()
         };
 
+        let weak_menu = cx.entity().downgrade();
+        let playset_menu = render_playset_menu(
+            "manage-playset-menu",
+            ov,
+            self.playset_menu_open,
+            move |next, _, cx| {
+                let _ = weak_menu.update(cx, |view, cx| {
+                    view.playset_menu_open = next;
+                    cx.notify();
+                });
+            },
+            self.playset_actions.clone(),
+            false,
+            window,
+            cx,
+        );
+
         let scroll_body = div()
             .id("manage-cards-scroll")
             .flex_1()
@@ -809,12 +937,12 @@ impl Render for ManageView {
                     .max_w(px(1120.))
                     .mx_auto()
                     .px(px(28.))
-                    .pt(px(16.))
+                    .pt(px(14.))
                     .pb(px(28.))
                     .flex()
                     .flex_col()
                     .gap(px(16.))
-                    .child(self.render_filter_bar(cx))
+                    .child(self.render_filter_bar(has_game_dir, cx))
                     .when(show_conflict_banner, |col| {
                         col.child(
                             Banner::new(
@@ -837,7 +965,7 @@ impl Render for ManageView {
             .flex()
             .flex_col()
             .min_h_0()
-            // Top pill category switcher bar (no redundant page title)
+            // Top bar: Left-aligned category switcher + Right-aligned Playset dropdown menu
             .child(
                 div()
                     .w_full()
@@ -852,8 +980,10 @@ impl Render for ManageView {
                             .pb(px(4.))
                             .flex()
                             .items_center()
-                            .justify_center()
-                            .child(self.render_category_switcher(window, cx)),
+                            .justify_between()
+                            .gap(px(16.))
+                            .child(self.render_category_switcher(window, cx))
+                            .child(div().flex_shrink_0().child(playset_menu)),
                     ),
             )
             // Scrollable cards area with native interactive Material 3 scrollbar
@@ -869,22 +999,10 @@ impl Render for ManageView {
     }
 }
 
-fn tonal_pill(
-    label: &str,
-    bg_role: ColorRole,
-    fg_role: ColorRole,
-    window: &Window,
-    cx: &App,
-) -> impl IntoElement + use<> {
-    div()
-        .px(px(9.))
-        .py(px(3.))
-        .rounded(px(999.))
-        .bg(role_color(bg_role, window, cx))
-        .child(
-            Text::new(label.to_owned())
-                .role(TypeRole::LabelSmall)
-                .monospace(true)
-                .color(fg_role),
-        )
+fn card_container_color(enabled: bool, window: &Window, cx: &App) -> gpui::Hsla {
+    if enabled {
+        role_color(ColorRole::SurfaceContainerLow, window, cx)
+    } else {
+        role_color(ColorRole::SurfaceContainerLowest, window, cx)
+    }
 }

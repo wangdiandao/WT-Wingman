@@ -1,11 +1,17 @@
-//! Application window shell with minimal `TitleBar`, pixel-aligned collapsible 3-item sidebar
-//! (`Home`, `Manage`, `Settings`) using native Material 3 `Button` ripple/morph motion,
-//! feature outlet, and `SnackbarHost`.
+//! Root desktop application shell with custom `TitleBar`, animated collapsible 3-item sidebar,
+//! window-wide `ExternalPaths` drag-and-drop import, global Playset dialogs, Import Confirmation
+//! SideSheet, and `SnackbarHost`.
+
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, AppContext, Bounds, Context, Entity, InteractiveElement, IntoElement, ParentElement,
-    Render, SharedString, Styled, Subscription, Window, WindowBounds, WindowOptions, div, px, size,
+    App, AppContext, Bounds, Context, Entity, ExternalPaths, InteractiveElement, IntoElement,
+    ParentElement, PathPromptOptions, Render, ScrollHandle, SharedString, Styled, Subscription,
+    Window, WindowBounds, WindowOptions, div, px, size,
 };
 use gpui_material::foundation::{animate, current_material_theme, set_material_theme};
 use gpui_material::theme::{ColorRole, LogicalEdges, MotionKind, MotionSpeed};
@@ -13,16 +19,29 @@ use gpui_material::window_chrome::{
     CaptionButtonLabels, TitleBar, TitleBarColors, title_bar_window_options_with_height,
 };
 use gpui_material::{
-    Button, ButtonColors, ButtonVariant, ControlSize, IconButton, Snackbar, SnackbarHost, Text,
-    Tooltip,
+    Button, ButtonColors, ButtonVariant, Checkbox, CheckboxState, ControlSize, Dialog, DialogState,
+    IconButton, LinearProgress, SemanticTone, Snackbar, SnackbarHost, Text, TextField,
+    TextFieldEvent, TextFieldState, Tooltip,
 };
 use gpui_material_symbols::Symbol;
+use wingman_core::{
+    CommitImportOptions, IncompleteReason, ModKind, RejectedReason, SniffOutcome, SniffResult,
+    UnsupportedKind,
+};
 
+use crate::components::import_sheet::{
+    ImportSession, ImportSheetCallbacks, needs_confirmation_sheet, render_import_sheet,
+};
+use crate::components::playset_menu::PlaysetMenuActions;
 use crate::features::home::HomeView;
-use crate::features::manage::ManageView;
-use crate::features::settings::SettingsView;
+use crate::features::manage::{ManageCallbacks, ManageView};
+use crate::features::settings::{SettingsCallbacks, SettingsView};
+use crate::i18n::apply_locale;
 use crate::icons::{symbol_icon, symbol_icon_filled};
-use crate::mock::{ManageCategory, MockStore, SidebarRoute};
+use crate::store::{
+    AppStore, ManageCategory, SidebarRoute, adopt_skins_on_core, commit_import_on_core,
+    format_core_error, lock_and_run, sniff_on_core,
+};
 use crate::theme::{build_theme, role_color};
 
 const TITLE_BAR_HEIGHT_PX: f32 = 44.0;
@@ -30,10 +49,7 @@ const DEFAULT_WIDTH_PX: f32 = 1120.0;
 const DEFAULT_HEIGHT_PX: f32 = 720.0;
 const MIN_WIDTH_PX: f32 = 820.0;
 const MIN_HEIGHT_PX: f32 = 520.0;
-/// Expanded sidebar outer width (includes 10px horizontal padding on each side and 1px right border).
 const SIDEBAR_EXPANDED_PX: f32 = 196.0;
-/// Collapsed sidebar outer width: 10px left + 58px Material Button min-width + 10px right + 1px border = 79px,
-/// centering every icon on x = 39px to match the TitleBar toggle button (8px TitleBar inset + 7px pl + 24px).
 const SIDEBAR_COLLAPSED_PX: f32 = 79.0;
 const SIDEBAR_PAD_X_PX: f32 = 10.0;
 
@@ -56,24 +72,60 @@ pub fn main_window_options(cx: &App) -> WindowOptions {
     options
 }
 
-/// Root desktop shell owning navigation state, sidebar expansion, shared mock store,
-/// child feature entities, and the overlay [`SnackbarHost`].
+/// Root desktop shell owning navigation, sidebar state, [`AppStore`], feature views,
+/// global playset & deletion dialogs, import confirmation side sheet, and [`SnackbarHost`].
 pub struct AppShell {
-    _store: Entity<MockStore>,
+    store: Entity<AppStore>,
     route: SidebarRoute,
     sidebar_expanded: bool,
     home: Entity<HomeView>,
     manage: Entity<ManageView>,
     settings: Entity<SettingsView>,
     snackbar: Entity<SnackbarHost>,
+
+    // New Playset dialog state
+    create_playset_dialog: Entity<DialogState>,
+    create_playset_input: Entity<TextFieldState>,
+    create_playset_activate: bool,
+    create_playset_error: Option<SharedString>,
+
+    // Delete Playset confirmation dialog state
+    delete_playset_dialog: Entity<DialogState>,
+    pending_delete_playset: Option<(String, String)>,
+
+    // Delete Mod confirmation dialog state
+    delete_mod_dialog: Entity<DialogState>,
+    pending_delete_mod: Option<(ModKind, String, String)>,
+
+    // Import confirmation SideSheet + sequential drop queue
+    import_sheet_state: Entity<DialogState>,
+    import_sheet_scroll: ScrollHandle,
+    sight_scope_input: Entity<TextFieldState>,
+    import_session: Option<ImportSession>,
+    import_queue: VecDeque<PathBuf>,
+    import_in_flight: bool,
+
+    // Import error/rejected/unsupported alert dialog
+    import_error_dialog: Entity<DialogState>,
+    import_error_message: SharedString,
+
     _subscriptions: Vec<Subscription>,
 }
 
 impl AppShell {
-    /// Constructs the desktop shell and its vertical feature views.
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let store = cx.new(|_| MockStore::seeded());
+    /// Constructs the desktop shell bound to an initialized [`AppStore`].
+    pub fn new(store: Entity<AppStore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let initial_locale = store.read(cx).locale();
+        apply_locale(initial_locale, cx);
+
         let snackbar = cx.new(|_| SnackbarHost::default());
+        let create_playset_dialog = cx.new(DialogState::new);
+        let create_playset_input = cx.new(|cx| TextFieldState::new(window, cx));
+        let delete_playset_dialog = cx.new(DialogState::new);
+        let delete_mod_dialog = cx.new(DialogState::new);
+        let import_sheet_state = cx.new(DialogState::new);
+        let sight_scope_input = cx.new(|cx| TextFieldState::new(window, cx));
+        let import_error_dialog = cx.new(DialogState::new);
 
         let toast_host = snackbar.clone();
         let make_toast = move || {
@@ -86,32 +138,155 @@ impl AppShell {
         };
 
         let weak_shell = cx.entity().downgrade();
+        let playset_actions = PlaysetMenuActions {
+            on_select: {
+                let weak = weak_shell.clone();
+                Rc::new(move |id, window, cx| {
+                    let _ = weak.update(cx, |shell, cx| {
+                        shell.switch_playset(id, window, cx);
+                    });
+                })
+            },
+            on_create: {
+                let weak = weak_shell.clone();
+                Rc::new(move |window, cx| {
+                    let _ = weak.update(cx, |shell, cx| {
+                        shell.open_create_playset_dialog(window, cx);
+                    });
+                })
+            },
+            on_delete: {
+                let weak = weak_shell.clone();
+                Rc::new(move |id, name, window, cx| {
+                    let _ = weak.update(cx, |shell, cx| {
+                        shell.open_delete_playset_dialog(id, name, window, cx);
+                    });
+                })
+            },
+        };
+
         let home = cx.new({
             let store = store.clone();
-            let toast = make_toast();
+            let ps_actions = playset_actions.clone();
+            let weak_manage = weak_shell.clone();
+            let weak_settings = weak_shell.clone();
+            let weak_detect = weak_shell.clone();
             move |_| {
                 HomeView::new(
                     store,
+                    ps_actions,
                     move |category, _, cx| {
-                        let _ = weak_shell.update(cx, |shell, cx| {
+                        let _ = weak_manage.update(cx, |shell, cx| {
                             shell.navigate_to_manage(category, cx);
                         });
                     },
-                    toast,
+                    move |_, cx| {
+                        let _ = weak_settings.update(cx, |shell, cx| {
+                            shell.route = SidebarRoute::Settings;
+                            cx.notify();
+                        });
+                    },
+                    move |window, cx| {
+                        let _ = weak_detect.update(cx, |shell, cx| {
+                            shell.run_auto_detect_games(window, cx);
+                        });
+                    },
                 )
             }
         });
 
+        let manage_callbacks = ManageCallbacks {
+            on_import_files: {
+                let weak = weak_shell.clone();
+                Rc::new(move |window, cx| {
+                    let _ = weak.update(cx, |shell, cx| shell.prompt_import_files(window, cx));
+                })
+            },
+            on_import_folder: {
+                let weak = weak_shell.clone();
+                Rc::new(move |window, cx| {
+                    let _ = weak.update(cx, |shell, cx| shell.prompt_import_folder(window, cx));
+                })
+            },
+            on_adopt_skins: {
+                let weak = weak_shell.clone();
+                Rc::new(move |window, cx| {
+                    let _ = weak.update(cx, |shell, cx| shell.run_adopt_skins(window, cx));
+                })
+            },
+            on_toggle_mod: {
+                let weak = weak_shell.clone();
+                Rc::new(move |kind, id, name, enabled, window, cx| {
+                    let _ = weak.update(cx, |shell, cx| {
+                        shell.toggle_mod(kind, id, name, enabled, window, cx);
+                    });
+                })
+            },
+            on_move_sound_priority: {
+                let weak = weak_shell.clone();
+                Rc::new(move |id, name, delta, window, cx| {
+                    let _ = weak.update(cx, |shell, cx| {
+                        shell.move_sound_priority(id, name, delta, window, cx);
+                    });
+                })
+            },
+            on_reveal_mod: {
+                let weak = weak_shell.clone();
+                Rc::new(move |kind, id, window, cx| {
+                    let _ = weak.update(cx, |shell, cx| {
+                        if let Err(err) = shell.store.read(cx).reveal_mod(kind, &id) {
+                            shell.show_toast(format_core_error(&err), window, cx);
+                        }
+                    });
+                })
+            },
+            on_delete_mod: {
+                let weak = weak_shell.clone();
+                Rc::new(move |kind, id, name, window, cx| {
+                    let _ = weak.update(cx, |shell, cx| {
+                        shell.open_delete_mod_dialog(kind, id, name, window, cx);
+                    });
+                })
+            },
+            on_vanilla_guard: {
+                let weak = weak_shell.clone();
+                Rc::new(move |window, cx| {
+                    let _ = weak.update(cx, |shell, cx| shell.show_vanilla_guard(window, cx));
+                })
+            },
+        };
+
         let manage = cx.new({
             let store = store.clone();
-            let toast = make_toast();
-            move |_| ManageView::new(store, ManageCategory::Skins, toast)
+            let ps_actions = playset_actions;
+            move |_| ManageView::new(store, ManageCategory::Skins, ps_actions, manage_callbacks)
         });
+
+        let settings_callbacks = SettingsCallbacks {
+            on_auto_detect: {
+                let weak = weak_shell.clone();
+                Rc::new(move |window, cx| {
+                    let _ = weak.update(cx, |shell, cx| shell.run_auto_detect_games(window, cx));
+                })
+            },
+            on_browse_game_dir: {
+                let weak = weak_shell.clone();
+                Rc::new(move |window, cx| {
+                    let _ = weak.update(cx, |shell, cx| shell.prompt_game_dir(window, cx));
+                })
+            },
+            on_browse_backup_dir: {
+                let weak = weak_shell.clone();
+                Rc::new(move |window, cx| {
+                    let _ = weak.update(cx, |shell, cx| shell.prompt_backup_dir(window, cx));
+                })
+            },
+            on_toast: Rc::new(make_toast()),
+        };
 
         let settings = cx.new({
             let store = store.clone();
-            let toast = make_toast();
-            move |cx| SettingsView::new(store, toast, cx)
+            move |cx| SettingsView::new(store, settings_callbacks, cx)
         });
 
         let mut subscriptions = Vec::new();
@@ -124,17 +299,72 @@ impl AppShell {
         subscriptions.push(cx.observe_window_appearance(window, |_, window, cx| {
             set_material_theme(build_theme(window.appearance()), cx);
         }));
+        subscriptions.push(cx.subscribe_in(
+            &create_playset_input,
+            window,
+            |this, _, event: &TextFieldEvent, window, cx| match event {
+                TextFieldEvent::Change if this.create_playset_error.is_some() => {
+                    this.create_playset_error = None;
+                    cx.notify();
+                }
+                TextFieldEvent::PressEnter { .. } if this.submit_create_playset(window, cx) => {
+                    this.create_playset_dialog
+                        .update(cx, |d, cx| d.close(window, cx));
+                }
+                _ => {}
+            },
+        ));
 
         Self {
-            _store: store,
+            store,
             route: SidebarRoute::Home,
             sidebar_expanded: true,
             home,
             manage,
             settings,
             snackbar,
+            create_playset_dialog,
+            create_playset_input,
+            create_playset_activate: true,
+            create_playset_error: None,
+            delete_playset_dialog,
+            pending_delete_playset: None,
+            delete_mod_dialog,
+            pending_delete_mod: None,
+            import_sheet_state,
+            import_sheet_scroll: ScrollHandle::new(),
+            sight_scope_input,
+            import_session: None,
+            import_queue: VecDeque::new(),
+            import_in_flight: false,
+            import_error_dialog,
+            import_error_message: SharedString::default(),
             _subscriptions: subscriptions,
         }
+    }
+
+    fn show_toast(&self, message: impl Into<SharedString>, window: &mut Window, cx: &mut App) {
+        let msg = message.into();
+        self.snackbar.update(cx, |host, cx| {
+            host.replace(Snackbar::new(msg), window, cx);
+        });
+    }
+
+    fn show_vanilla_guard(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let weak = cx.entity().downgrade();
+        let sb = Snackbar::new(rust_i18n::t!("playset.vanilla_guard_toast").into_owned())
+            .action(
+                rust_i18n::t!("playset.new_action").into_owned(),
+                move |window, cx| {
+                    let _ = weak.update(cx, |shell, cx| {
+                        shell.open_create_playset_dialog(window, cx);
+                    });
+                },
+            )
+            .timeout(Some(Duration::from_secs(6)));
+        self.snackbar.update(cx, |host, cx| {
+            host.replace(sb, window, cx);
+        });
     }
 
     fn navigate_to_manage(&mut self, category: Option<ManageCategory>, cx: &mut Context<Self>) {
@@ -145,6 +375,671 @@ impl AppShell {
         }
         cx.notify();
     }
+
+    // -------------------------------------------------------------------------
+    // Playset CRUD & Switching
+    // -------------------------------------------------------------------------
+
+    fn open_create_playset_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.create_playset_error = None;
+        self.create_playset_activate = true;
+        self.create_playset_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+        });
+        self.create_playset_dialog
+            .update(cx, |d, cx| d.open(window, cx));
+        cx.notify();
+    }
+
+    fn submit_create_playset(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let raw_name = self.create_playset_input.read(cx).value().to_string();
+        let trimmed = raw_name.trim();
+        if trimmed.is_empty() {
+            self.create_playset_error =
+                Some(rust_i18n::t!("playset.empty_name_err").into_owned().into());
+            cx.notify();
+            return false;
+        }
+
+        match self.store.update(cx, |s, cx| s.create_playset(trimmed, cx)) {
+            Ok(created) => {
+                self.create_playset_error = None;
+                let msg = rust_i18n::t!("playset.created_toast", name = created.name).into_owned();
+                self.show_toast(msg, window, cx);
+                if self.create_playset_activate {
+                    self.switch_playset(Some(created.id), window, cx);
+                }
+                true
+            }
+            Err(err) => {
+                self.create_playset_error = Some(format_core_error(&err).into());
+                cx.notify();
+                false
+            }
+        }
+    }
+
+    fn open_delete_playset_dialog(
+        &mut self,
+        id: String,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_delete_playset = Some((id, name));
+        self.delete_playset_dialog
+            .update(cx, |d, cx| d.open(window, cx));
+        cx.notify();
+    }
+
+    fn confirm_delete_playset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((id, name)) = self.pending_delete_playset.take() else {
+            return;
+        };
+        let core = self.store.read(cx).core_handle();
+        let store = self.store.clone();
+        let snackbar = self.snackbar.clone();
+
+        cx.spawn_in(window, async move |_, cx| {
+            let (res, snap) = cx
+                .background_executor()
+                .spawn(
+                    async move { lock_and_run(&core, |c| c.delete_playset(&id).map_err(Box::new)) },
+                )
+                .await;
+
+            let _ = cx.update(|window, cx| {
+                store.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+                let msg = match res {
+                    Ok(_) => rust_i18n::t!("playset.deleted_toast", name = name).into_owned(),
+                    Err(err) => format_core_error(&err),
+                };
+                snackbar.update(cx, |host, cx| {
+                    host.replace(Snackbar::new(msg), window, cx);
+                });
+            });
+        })
+        .detach();
+    }
+
+    fn switch_playset(
+        &mut self,
+        playset_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target_name = playset_id.as_ref().and_then(|id| {
+            self.store
+                .read(cx)
+                .snapshot()
+                .overview
+                .playsets
+                .iter()
+                .find(|p| &p.id == id)
+                .map(|p| p.name.clone())
+        });
+        let core = self.store.read(cx).core_handle();
+        let store = self.store.clone();
+        let snackbar = self.snackbar.clone();
+
+        cx.spawn_in(window, async move |_, cx| {
+            let (res, snap) = cx
+                .background_executor()
+                .spawn(async move {
+                    lock_and_run(&core, |c| c.switch_playset(playset_id).map_err(Box::new))
+                })
+                .await;
+
+            let _ = cx.update(|window, cx| {
+                store.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+                let msg = match res {
+                    Ok(_) => match target_name {
+                        Some(name) => {
+                            rust_i18n::t!("playset.switched_toast", name = name).into_owned()
+                        }
+                        None => rust_i18n::t!("playset.switched_vanilla_toast").into_owned(),
+                    },
+                    Err(err) => format_core_error(&err),
+                };
+                snackbar.update(cx, |host, cx| {
+                    host.replace(Snackbar::new(msg), window, cx);
+                });
+            });
+        })
+        .detach();
+    }
+
+    // -------------------------------------------------------------------------
+    // Mod Toggle / Priority / Delete
+    // -------------------------------------------------------------------------
+
+    fn toggle_mod(
+        &mut self,
+        kind: ModKind,
+        mod_id: String,
+        display_name: String,
+        enabled: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let core = self.store.read(cx).core_handle();
+        let store = self.store.clone();
+        let snackbar = self.snackbar.clone();
+
+        cx.spawn_in(window, async move |_, cx| {
+            let (res, snap) = cx
+                .background_executor()
+                .spawn(async move {
+                    lock_and_run(&core, |c| {
+                        c.toggle_mod_in_active_playset(kind, &mod_id, enabled)
+                            .map_err(Box::new)
+                    })
+                })
+                .await;
+
+            let _ = cx.update(|window, cx| {
+                store.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+                let msg = match res {
+                    Ok(_) => {
+                        if enabled {
+                            rust_i18n::t!("manage.toggled_on", name = display_name).into_owned()
+                        } else {
+                            rust_i18n::t!("manage.toggled_off", name = display_name).into_owned()
+                        }
+                    }
+                    Err(err) => format_core_error(&err),
+                };
+                snackbar.update(cx, |host, cx| {
+                    host.replace(Snackbar::new(msg), window, cx);
+                });
+            });
+        })
+        .detach();
+    }
+
+    fn move_sound_priority(
+        &mut self,
+        mod_id: String,
+        display_name: String,
+        delta: isize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let core = self.store.read(cx).core_handle();
+        let store = self.store.clone();
+        let snackbar = self.snackbar.clone();
+
+        cx.spawn_in(window, async move |_, cx| {
+            let (res, snap) = cx
+                .background_executor()
+                .spawn(async move {
+                    lock_and_run(&core, |c| {
+                        c.move_sound_priority(&mod_id, delta).map_err(Box::new)
+                    })
+                })
+                .await;
+
+            let _ = cx.update(|window, cx| {
+                store.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+                let msg = match res {
+                    Ok(_) => {
+                        rust_i18n::t!("manage.priority_moved", name = display_name).into_owned()
+                    }
+                    Err(err) => format_core_error(&err),
+                };
+                snackbar.update(cx, |host, cx| {
+                    host.replace(Snackbar::new(msg), window, cx);
+                });
+            });
+        })
+        .detach();
+    }
+
+    fn open_delete_mod_dialog(
+        &mut self,
+        kind: ModKind,
+        id: String,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_delete_mod = Some((kind, id, name));
+        self.delete_mod_dialog
+            .update(cx, |d, cx| d.open(window, cx));
+        cx.notify();
+    }
+
+    fn confirm_delete_mod(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((kind, id, name)) = self.pending_delete_mod.take() else {
+            return;
+        };
+        let core = self.store.read(cx).core_handle();
+        let store = self.store.clone();
+        let snackbar = self.snackbar.clone();
+
+        cx.spawn_in(window, async move |_, cx| {
+            let (res, snap) = cx
+                .background_executor()
+                .spawn(async move {
+                    lock_and_run(&core, |c| {
+                        c.remove_mod_from_library(kind, &id).map_err(Box::new)
+                    })
+                })
+                .await;
+
+            let _ = cx.update(|window, cx| {
+                store.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+                let msg = match res {
+                    Ok(_) => rust_i18n::t!("manage.deleted_mod_toast", name = name).into_owned(),
+                    Err(err) => format_core_error(&err),
+                };
+                snackbar.update(cx, |host, cx| {
+                    host.replace(Snackbar::new(msg), window, cx);
+                });
+            });
+        })
+        .detach();
+    }
+
+    // -------------------------------------------------------------------------
+    // Environment Detection & Directory Pickers
+    // -------------------------------------------------------------------------
+
+    fn run_auto_detect_games(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let core = self.store.read(cx).core_handle();
+        let store = self.store.clone();
+        let snackbar = self.snackbar.clone();
+
+        cx.spawn_in(window, async move |_, cx| {
+            let (res, snap) = cx
+                .background_executor()
+                .spawn(async move { lock_and_run(&core, |c| c.discover_games().map_err(Box::new)) })
+                .await;
+
+            let _ = cx.update(|window, cx| {
+                store.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+                let msg = match res {
+                    Ok(found) if !found.is_empty() => {
+                        rust_i18n::t!("home.detect_found", count = found.len()).into_owned()
+                    }
+                    Ok(_) => rust_i18n::t!("home.detect_none").into_owned(),
+                    Err(err) => format_core_error(&err),
+                };
+                snackbar.update(cx, |host, cx| {
+                    host.replace(Snackbar::new(msg), window, cx);
+                });
+            });
+        })
+        .detach();
+    }
+
+    fn prompt_game_dir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(
+                rust_i18n::t!("settings.pick_game_dir_prompt")
+                    .into_owned()
+                    .into(),
+            ),
+        });
+        let store = self.store.clone();
+        let snackbar = self.snackbar.clone();
+
+        cx.spawn_in(window, async move |_, cx| {
+            if let Ok(Ok(Some(mut paths))) = rx.await
+                && let Some(dir) = paths.pop()
+            {
+                let _ = cx.update(|window, cx| {
+                    let msg = match store.update(cx, |s, cx| s.set_game_dir(dir, cx)) {
+                        Ok(_) => rust_i18n::t!("settings.game_dir_changed").into_owned(),
+                        Err(err) => format_core_error(&err),
+                    };
+                    snackbar.update(cx, |host, cx| {
+                        host.replace(Snackbar::new(msg), window, cx);
+                    });
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn prompt_backup_dir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(
+                rust_i18n::t!("settings.pick_backup_dir_prompt")
+                    .into_owned()
+                    .into(),
+            ),
+        });
+        let core = self.store.read(cx).core_handle();
+        let store = self.store.clone();
+        let snackbar = self.snackbar.clone();
+
+        cx.spawn_in(window, async move |_, cx| {
+            if let Ok(Ok(Some(mut paths))) = rx.await
+                && let Some(dir) = paths.pop()
+            {
+                let (res, snap) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        lock_and_run(&core, |c| c.set_backup_dir(dir, true).map_err(Box::new))
+                    })
+                    .await;
+
+                let _ = cx.update(|window, cx| {
+                    store.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+                    let msg = match res {
+                        Ok(()) => rust_i18n::t!("settings.backup_dir_changed").into_owned(),
+                        Err(err) => format_core_error(&err),
+                    };
+                    snackbar.update(cx, |host, cx| {
+                        host.replace(Snackbar::new(msg), window, cx);
+                    });
+                });
+            }
+        })
+        .detach();
+    }
+
+    // -------------------------------------------------------------------------
+    // Import Pickers, Drag-and-Drop Queue, Sniffing & Confirmation Sheet
+    // -------------------------------------------------------------------------
+
+    fn prompt_import_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some(
+                rust_i18n::t!("import.pick_files_prompt")
+                    .into_owned()
+                    .into(),
+            ),
+        });
+        cx.spawn_in(window, async move |weak, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && !paths.is_empty()
+            {
+                let _ = weak.update_in(cx, |shell, window, cx| {
+                    shell.enqueue_import_paths(paths, window, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn prompt_import_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: true,
+            prompt: Some(
+                rust_i18n::t!("import.pick_folder_prompt")
+                    .into_owned()
+                    .into(),
+            ),
+        });
+        cx.spawn_in(window, async move |weak, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && !paths.is_empty()
+            {
+                let _ = weak.update_in(cx, |shell, window, cx| {
+                    shell.enqueue_import_paths(paths, window, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn run_adopt_skins(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let core = self.store.read(cx).core_handle();
+        let store = self.store.clone();
+        let snackbar = self.snackbar.clone();
+
+        cx.spawn_in(window, async move |_, cx| {
+            let (res, snap) = cx
+                .background_executor()
+                .spawn(async move { adopt_skins_on_core(&core) })
+                .await;
+
+            let _ = cx.update(|window, cx| {
+                store.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+                let msg = match res {
+                    Ok(adopted) if !adopted.is_empty() => {
+                        rust_i18n::t!("manage.adopt_skins_done", count = adopted.len()).into_owned()
+                    }
+                    Ok(_) => rust_i18n::t!("manage.adopt_skins_none").into_owned(),
+                    Err(err) => format_core_error(&err),
+                };
+                snackbar.update(cx, |host, cx| {
+                    host.replace(Snackbar::new(msg), window, cx);
+                });
+            });
+        })
+        .detach();
+    }
+
+    fn enqueue_import_paths(
+        &mut self,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.import_queue.extend(paths);
+        if !self.import_in_flight && self.import_session.is_none() {
+            self.process_next_import(window, cx);
+        }
+    }
+
+    fn process_next_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.import_in_flight || self.import_session.is_some() {
+            return;
+        }
+        let Some(next_path) = self.import_queue.pop_front() else {
+            return;
+        };
+
+        self.import_in_flight = true;
+        self.store.update(cx, |s, cx| {
+            s.set_busy_message(Some(rust_i18n::t!("import.sniffing").into_owned()), cx);
+        });
+        let core = self.store.read(cx).core_handle();
+
+        cx.spawn_in(window, async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { sniff_on_core(&core, &next_path) })
+                .await;
+
+            let _ = weak.update_in(cx, |shell, window, cx| {
+                shell.import_in_flight = false;
+                shell.store.update(cx, |s, cx| s.set_busy_message(None, cx));
+                match res {
+                    Ok(plan) => shell.handle_sniff_result(plan, window, cx),
+                    Err(err) => shell.open_import_error(format_core_error(&err), window, cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn handle_sniff_result(
+        &mut self,
+        plan: SniffResult,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match &plan.outcome {
+            SniffOutcome::Ready { kind, variants, .. } => {
+                let kind = *kind;
+                let has_active_playset = self
+                    .store
+                    .read(cx)
+                    .snapshot()
+                    .overview
+                    .active_playset_id
+                    .is_some();
+
+                if needs_confirmation_sheet(&plan) {
+                    if let Some(session) = ImportSession::from_ready(plan, has_active_playset) {
+                        let init_vehicles = session.initial_sight_vehicles.clone();
+                        self.sight_scope_input.update(cx, |input, cx| {
+                            input.set_value(init_vehicles, window, cx);
+                        });
+                        self.import_session = Some(session);
+                        self.import_sheet_state
+                            .update(cx, |d, cx| d.open(window, cx));
+                        cx.notify();
+                    }
+                } else {
+                    let selected: Vec<String> = variants
+                        .iter()
+                        .filter(|v| v.selected_by_default)
+                        .map(|v| v.id.clone())
+                        .collect();
+                    let options = CommitImportOptions {
+                        enable_in_active_playset: has_active_playset,
+                        ..CommitImportOptions::default()
+                    };
+                    self.commit_import_async(plan, selected, options, kind, window, cx);
+                }
+            }
+            SniffOutcome::Rejected(RejectedReason::ExecutableOnly { executables }) => {
+                let msg = rust_i18n::t!("import.rejected_exe_only", files = executables.join(", "))
+                    .into_owned();
+                self.open_import_error(msg, window, cx);
+            }
+            SniffOutcome::Rejected(RejectedReason::EmptyArchive) => {
+                self.open_import_error(
+                    rust_i18n::t!("import.rejected_empty").into_owned(),
+                    window,
+                    cx,
+                );
+            }
+            SniffOutcome::Unsupported { kind, detail } => {
+                let msg = match kind {
+                    UnsupportedKind::Hangar => {
+                        rust_i18n::t!("import.unsupported_hangar", detail = detail).into_owned()
+                    }
+                    UnsupportedKind::MissionOrTestDrive => {
+                        rust_i18n::t!("import.unsupported_mission", detail = detail).into_owned()
+                    }
+                };
+                self.open_import_error(msg, window, cx);
+            }
+            SniffOutcome::Incomplete(IncompleteReason::SkinMissingBlk { texture_files }) => {
+                let msg = rust_i18n::t!("import.incomplete_skin_blk", count = texture_files.len())
+                    .into_owned();
+                self.open_import_error(msg, window, cx);
+            }
+            SniffOutcome::Unrecognized => {
+                self.open_import_error(
+                    rust_i18n::t!("import.unrecognized").into_owned(),
+                    window,
+                    cx,
+                );
+            }
+        }
+    }
+
+    fn open_import_error(&mut self, message: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.import_error_message = message.into();
+        self.import_error_dialog
+            .update(cx, |d, cx| d.open(window, cx));
+        cx.notify();
+    }
+
+    fn confirm_import_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.import_session.as_mut() else {
+            return;
+        };
+        if session.committing {
+            return;
+        }
+        let selected = session.ordered_selected_ids();
+        if selected.is_empty() {
+            return;
+        }
+        let custom_vehicles = self.sight_scope_input.read(cx).value().to_string();
+        let options = CommitImportOptions {
+            display_name_override: None,
+            sight_scope_override: session.resolve_sight_scope_override(&custom_vehicles),
+            loc_languages: None,
+            include_unreferenced_loc_csvs: session.include_unreferenced_csvs,
+            enable_in_active_playset: session.enable_in_playset,
+        };
+        let plan = session.plan.clone();
+        let kind = session.kind;
+        session.committing = true;
+        cx.notify();
+
+        self.commit_import_async(plan, selected, options, kind, window, cx);
+    }
+
+    fn commit_import_async(
+        &mut self,
+        plan: SniffResult,
+        selected_variants: Vec<String>,
+        options: CommitImportOptions,
+        kind: ModKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.import_in_flight = true;
+        self.store.update(cx, |s, cx| {
+            s.set_busy_message(Some(rust_i18n::t!("import.importing").into_owned()), cx);
+        });
+        let core = self.store.read(cx).core_handle();
+
+        cx.spawn_in(window, async move |weak, cx| {
+            let (res, snap) = cx
+                .background_executor()
+                .spawn(
+                    async move { commit_import_on_core(&core, &plan, selected_variants, options) },
+                )
+                .await;
+
+            let _ = weak.update_in(cx, |shell, window, cx| {
+                shell.import_in_flight = false;
+                shell.store.update(cx, |s, cx| {
+                    s.set_busy_message(None, cx);
+                    s.apply_snapshot(snap, cx);
+                });
+                shell.import_session = None;
+                shell
+                    .import_sheet_state
+                    .update(cx, |d, cx| d.close(window, cx));
+
+                match res {
+                    Ok(report) => {
+                        let count = report.import_report.imported.len();
+                        let msg = if count == 1 {
+                            let name = report.import_report.imported[0].display_name();
+                            rust_i18n::t!("import.imported_single", name = name).into_owned()
+                        } else {
+                            rust_i18n::t!("import.imported_multi", count = count).into_owned()
+                        };
+                        shell.navigate_to_manage(Some(ManageCategory::from_mod_kind(kind)), cx);
+                        shell.show_toast(msg, window, cx);
+                        shell.process_next_import(window, cx);
+                    }
+                    Err(err) => {
+                        shell.open_import_error(format_core_error(&err), window, cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    // -------------------------------------------------------------------------
+    // Shell Chrome Rendering
+    // -------------------------------------------------------------------------
 
     fn render_title_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let weak_toggle = cx.entity().downgrade();
@@ -159,9 +1054,6 @@ impl AppShell {
             Symbol::MENU
         };
 
-        // TitleBar adds 8px leading inset on Windows and IconButton::Small has a 48px
-        // interactive target width (40px visual circle centered inside 48px). Adding 7px here
-        // puts the target at x = [15, 63] (center x = 39px), matching the sidebar icon axis.
         let leading = div()
             .flex()
             .items_center()
@@ -258,8 +1150,6 @@ impl AppShell {
             symbol_icon(symbol)
         };
 
-        // 19px start inset + 20px icon puts the icon center at 10 + 19 + 10 = 39px in both
-        // expanded (175px button) and collapsed (58px capsule button) states.
         let body = div()
             .w_full()
             .flex()
@@ -371,6 +1261,163 @@ impl AppShell {
                 cx,
             ))
     }
+
+    fn render_create_playset_dialog(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let weak_submit = cx.entity().downgrade();
+        let weak_toggle = cx.entity().downgrade();
+        let activate = self.create_playset_activate;
+
+        let mut field = TextField::outlined(
+            "create-playset-name-field",
+            rust_i18n::t!("playset.name_label").into_owned(),
+            &self.create_playset_input,
+        )
+        .placeholder(rust_i18n::t!("playset.name_placeholder").into_owned())
+        .clearable(true);
+        if let Some(err) = &self.create_playset_error {
+            field = field.error(err.clone());
+        }
+
+        let body = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .pt(px(4.))
+            .child(field)
+            .child(
+                Checkbox::new(
+                    "create-playset-activate",
+                    rust_i18n::t!("playset.activate_after_create").into_owned(),
+                    CheckboxState::from(activate),
+                )
+                .on_change(move |state, _, cx| {
+                    let _ = weak_toggle.update(cx, |shell, cx| {
+                        shell.create_playset_activate = state.is_checked();
+                        cx.notify();
+                    });
+                }),
+            );
+
+        Dialog::new(
+            "create-playset-dialog",
+            &self.create_playset_dialog,
+            rust_i18n::t!("playset.create_title").into_owned(),
+        )
+        .icon(symbol_icon(Symbol::LAYERS).size(px(24.)))
+        .body(body)
+        .confirm(
+            rust_i18n::t!("playset.create_confirm").into_owned(),
+            move |window, cx| {
+                weak_submit
+                    .update(cx, |shell, cx| shell.submit_create_playset(window, cx))
+                    .unwrap_or(true)
+            },
+        )
+    }
+
+    fn render_delete_playset_dialog(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let name = self
+            .pending_delete_playset
+            .as_ref()
+            .map(|(_, n)| n.as_str())
+            .unwrap_or("");
+        let weak = cx.entity().downgrade();
+
+        Dialog::new(
+            "delete-playset-dialog",
+            &self.delete_playset_dialog,
+            rust_i18n::t!("playset.delete_title").into_owned(),
+        )
+        .icon(symbol_icon(Symbol::DELETE).size(px(24.)))
+        .description(rust_i18n::t!("playset.delete_desc", name = name).into_owned())
+        .confirm_tone(SemanticTone::Danger)
+        .on_confirm(
+            rust_i18n::t!("playset.delete_confirm").into_owned(),
+            move |window, cx| {
+                let _ = weak.update(cx, |shell, cx| shell.confirm_delete_playset(window, cx));
+            },
+        )
+    }
+
+    fn render_delete_mod_dialog(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let name = self
+            .pending_delete_mod
+            .as_ref()
+            .map(|(_, _, n)| n.as_str())
+            .unwrap_or("");
+        let weak = cx.entity().downgrade();
+
+        Dialog::new(
+            "delete-mod-dialog",
+            &self.delete_mod_dialog,
+            rust_i18n::t!("manage.delete_mod_title").into_owned(),
+        )
+        .icon(symbol_icon(Symbol::DELETE).size(px(24.)))
+        .description(rust_i18n::t!("manage.delete_mod_desc", name = name).into_owned())
+        .confirm_tone(SemanticTone::Danger)
+        .on_confirm(
+            rust_i18n::t!("manage.delete_mod_confirm").into_owned(),
+            move |window, cx| {
+                let _ = weak.update(cx, |shell, cx| shell.confirm_delete_mod(window, cx));
+            },
+        )
+    }
+
+    fn render_import_error_dialog(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let weak = cx.entity().downgrade();
+        Dialog::alert(
+            "import-error-dialog",
+            &self.import_error_dialog,
+            rust_i18n::t!("import.error_title").into_owned(),
+            self.import_error_message.clone(),
+        )
+        .icon(symbol_icon(Symbol::WARNING).size(px(24.)))
+        .on_confirm(rust_i18n::t!("material.confirm").into_owned(), |_, _| {})
+        .on_closed(move |_, window, cx| {
+            let _ = weak.update(cx, |shell, cx| {
+                shell.process_next_import(window, cx);
+            });
+        })
+    }
+
+    fn render_drag_overlay(&self, window: &Window, cx: &App) -> impl IntoElement {
+        let primary = role_color(ColorRole::Primary, window, cx);
+        let container = role_color(ColorRole::PrimaryContainer, window, cx);
+        let on_container = role_color(ColorRole::OnPrimaryContainer, window, cx);
+
+        div()
+            .absolute()
+            .inset(px(12.))
+            .rounded(px(20.))
+            .bg(container.opacity(0.88))
+            .border_2()
+            .border_dashed()
+            .border_color(primary)
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(12.))
+            .child(
+                div()
+                    .size(px(56.))
+                    .rounded_full()
+                    .bg(primary)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        symbol_icon(Symbol::UPLOAD_FILE)
+                            .size(px(28.))
+                            .color_override(role_color(ColorRole::OnPrimary, window, cx)),
+                    ),
+            )
+            .child(
+                Text::title_large(rust_i18n::t!("import.drop_title").into_owned())
+                    .color_override(on_container),
+            )
+    }
 }
 
 impl Render for AppShell {
@@ -381,18 +1428,146 @@ impl Render for AppShell {
             SidebarRoute::Settings => self.settings.clone().into_any_element(),
         };
 
+        let (busy_msg, active_playset_name) = {
+            let store = self.store.read(cx);
+            (
+                store.busy_message().map(str::to_owned),
+                store.snapshot().overview.active_playset_name.clone(),
+            )
+        };
+
+        let weak_drop = cx.entity().downgrade();
+        let primary_border = role_color(ColorRole::Primary, window, cx);
+        let dragging_external = cx.has_active_drag();
+
+        let weak_sheet = cx.entity().downgrade();
+        let sheet_callbacks = ImportSheetCallbacks {
+            on_toggle_variant: {
+                let weak = weak_sheet.clone();
+                Rc::new(move |id, _, cx| {
+                    let _ = weak.update(cx, |shell, cx| {
+                        if let Some(sess) = shell.import_session.as_mut() {
+                            sess.toggle_variant(&id);
+                            cx.notify();
+                        }
+                    });
+                })
+            },
+            on_toggle_all: {
+                let weak = weak_sheet.clone();
+                Rc::new(move |_, cx| {
+                    let _ = weak.update(cx, |shell, cx| {
+                        if let Some(sess) = shell.import_session.as_mut() {
+                            sess.toggle_all();
+                            cx.notify();
+                        }
+                    });
+                })
+            },
+            on_toggle_enable: {
+                let weak = weak_sheet.clone();
+                Rc::new(move |checked, _, cx| {
+                    let _ = weak.update(cx, |shell, cx| {
+                        if let Some(sess) = shell.import_session.as_mut() {
+                            sess.enable_in_playset = checked;
+                            cx.notify();
+                        }
+                    });
+                })
+            },
+            on_toggle_unreferenced: {
+                let weak = weak_sheet.clone();
+                Rc::new(move |checked, _, cx| {
+                    let _ = weak.update(cx, |shell, cx| {
+                        if let Some(sess) = shell.import_session.as_mut() {
+                            sess.include_unreferenced_csvs = checked;
+                            cx.notify();
+                        }
+                    });
+                })
+            },
+            on_set_sight_scope_all: {
+                let weak = weak_sheet.clone();
+                Rc::new(move |all_tanks, _, cx| {
+                    let _ = weak.update(cx, |shell, cx| {
+                        if let Some(sess) = shell.import_session.as_mut() {
+                            sess.sight_scope_all_tanks = all_tanks;
+                            cx.notify();
+                        }
+                    });
+                })
+            },
+            on_confirm: {
+                let weak = weak_sheet.clone();
+                Rc::new(move |window, cx| {
+                    let _ = weak.update(cx, |shell, cx| shell.confirm_import_sheet(window, cx));
+                })
+            },
+            on_cancel: {
+                let weak = weak_sheet.clone();
+                Rc::new(move |window, cx| {
+                    let _ = weak.update(cx, |shell, cx| {
+                        shell.import_session = None;
+                        shell
+                            .import_sheet_state
+                            .update(cx, |d, cx| d.close(window, cx));
+                        shell.process_next_import(window, cx);
+                    });
+                })
+            },
+            on_closed: {
+                let weak = weak_sheet;
+                Rc::new(move |_, window, cx| {
+                    let _ = weak.update(cx, |shell, cx| {
+                        if shell.import_session.as_ref().is_some_and(|s| !s.committing) {
+                            shell.import_session = None;
+                            shell.process_next_import(window, cx);
+                        }
+                    });
+                })
+            },
+        };
+
+        let import_sheet = render_import_sheet(
+            &self.import_sheet_state,
+            self.import_session.as_ref(),
+            active_playset_name.as_deref(),
+            &self.sight_scope_input,
+            &self.import_sheet_scroll,
+            sheet_callbacks,
+            window,
+            cx,
+        );
+
         div()
+            .id("wingman-root-drop-zone")
             .size_full()
             .relative()
             .flex()
             .flex_col()
             .bg(role_color(ColorRole::Surface, window, cx))
+            .can_drop(|any, _, _| any.is::<ExternalPaths>())
+            .drag_over::<ExternalPaths>(move |style, _, _, _| {
+                style.border_2().border_color(primary_border)
+            })
+            .on_drop::<ExternalPaths>(move |paths, window, cx| {
+                let dropped = paths.paths().to_vec();
+                if !dropped.is_empty() {
+                    let _ = weak_drop.update(cx, |shell, cx| {
+                        shell.enqueue_import_paths(dropped, window, cx);
+                    });
+                }
+            })
             .child(self.render_title_bar(window, cx))
+            .when_some(busy_msg, |root, msg| {
+                root.child(LinearProgress::new("wingman-busy-progress", msg).indeterminate())
+            })
             .child(
                 div()
                     .flex_1()
                     .min_h_0()
                     .w_full()
+                    .relative()
                     .flex()
                     .child(self.render_sidebar(window, cx))
                     .child(
@@ -403,8 +1578,16 @@ impl Render for AppShell {
                             .h_full()
                             .bg(role_color(ColorRole::Surface, window, cx))
                             .child(outlet),
-                    ),
+                    )
+                    .when(dragging_external, |area| {
+                        area.child(self.render_drag_overlay(window, cx))
+                    }),
             )
+            .child(self.render_create_playset_dialog(cx))
+            .child(self.render_delete_playset_dialog(cx))
+            .child(self.render_delete_mod_dialog(cx))
+            .child(self.render_import_error_dialog(cx))
+            .child(import_sheet)
             .child(self.snackbar.clone())
     }
 }

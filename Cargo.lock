@@ -7596,6 +7596,8 @@ dependencies = [
  "gpui-material-symbols",
  "gpui_platform",
  "rust-i18n",
+ "tempfile",
+ "wingman-core",
 ]
 
 [[package]]
