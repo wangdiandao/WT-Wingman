@@ -2,6 +2,7 @@
 
 use gpui::App;
 use gpui_material::{MaterialStrings, set_material_strings};
+use wingman_core::Language;
 
 /// Supported UI locales for WT-Wingman.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -14,6 +15,22 @@ pub enum AppLocale {
 }
 
 impl AppLocale {
+    /// Converts a persisted [`Language`] into an [`AppLocale`].
+    pub const fn from_language(language: Language) -> Self {
+        match language {
+            Language::ZhCn => Self::ZhCn,
+            Language::EnUs => Self::EnUs,
+        }
+    }
+
+    /// Converts this [`AppLocale`] into the persisted [`Language`] enum.
+    pub const fn to_language(self) -> Language {
+        match self {
+            Self::ZhCn => Language::ZhCn,
+            Self::EnUs => Language::EnUs,
+        }
+    }
+
     /// Parses a locale identifier (`"zh-CN"` / `"en-US"`).
     pub fn from_id(raw: &str) -> Option<Self> {
         let normalized = raw.trim().to_ascii_lowercase().replace('_', "-");
@@ -29,14 +46,6 @@ impl AppLocale {
         match self {
             Self::ZhCn => "zh-CN",
             Self::EnUs => "en-US",
-        }
-    }
-
-    /// Picks the localized string matching this locale.
-    pub const fn pick<'a>(self, zh: &'a str, en: &'a str) -> &'a str {
-        match self {
-            Self::ZhCn => zh,
-            Self::EnUs => en,
         }
     }
 }

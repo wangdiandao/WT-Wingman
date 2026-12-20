@@ -1,0 +1,36 @@
+//! Headless multi-format archive ingestion, content-based War Thunder mod sniffing,
+//! sound `.bank` conflict resolution, managed library importing, and transactional playset
+//! deployment.
+//!
+//! Zero UI / GPUI dependencies. All filesystem operations strictly respect War Thunder's official
+//! user-customization surfaces (`UserSkins/`, `sound/mod/`, `UserSights/`, `UserMissions/`,
+//! `lang/`, root hangar `.blk`, `content/pkg_local/`, `config.blk`).
+
+pub mod archive;
+pub mod deployer;
+pub mod error;
+pub mod importer;
+pub mod sniff;
+pub mod sound;
+
+pub use archive::{
+    ArchiveFormat, DANGEROUS_EXTENSIONS, DEFAULT_MAX_FILES, DEFAULT_MAX_NESTED_DEPTH,
+    DEFAULT_MAX_TOTAL_BYTES, ExtractBudget, ExtractedFile, ExtractedSource, detect_archive_magic,
+    detect_source_format, extract_source, is_dangerous_executable, is_ignored_metadata_path,
+    sanitize_archive_path,
+};
+pub use deployer::{ReconcileOptions, ReconcileReport, reconcile_playset};
+pub use error::{ModsError, SecurityViolation};
+pub use importer::{
+    ImportOptions, ImportReport, ImportedMod, import_from_path, import_from_path_with_budget,
+    scan_and_adopt_user_skins,
+};
+pub use sniff::{
+    ImportPlan, ImportVariant, IncompleteReason, ModKind, RejectedReason, SniffOutcome,
+    SniffResult, SniffWarning, UnsupportedKind, VariantMetadata, sniff_extracted, sniff_path,
+    sniff_path_with_budget,
+};
+pub use sound::{
+    BankConflict, EffectiveBankEntry, SoundConflictGraph, classify_bank_domain,
+    classify_bank_domains, compute_sound_conflicts,
+};

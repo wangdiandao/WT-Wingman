@@ -1,0 +1,745 @@
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use wingman_config::{
+    DataPaths, DeploymentLedger, HangarRecord, LocModRecord, LocParadigm, MissionRecord,
+    ModLibrary, SightRecord, SightScope, SkinRecord, SoundModRecord,
+};
+use wingman_game::GamePaths;
+use wingman_loc::{
+    CsvTable, extract_modular_overlay, extract_pack_json_overlay, import_csv_as_overlay,
+    inspect_loc_directory,
+};
+
+use crate::archive::{ExtractBudget, ExtractedSource, extract_source};
+use crate::error::ModsError;
+use crate::sniff::{
+    ImportVariant, ModKind, SniffOutcome, SniffWarning, VariantMetadata,
+    collect_hangar_payload_files, collect_mission_payload_files, sniff_extracted,
+};
+
+/// Options controlling how a sniffed archive, directory, or file is imported into the managed
+/// library.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ImportOptions {
+    /// Variant IDs chosen by the user. When empty, imports all variants with
+    /// `selected_by_default == true`.
+    #[serde(default)]
+    pub selected_variant_ids: Vec<String>,
+    /// Optional display name override (applied when importing a single variant).
+    #[serde(default)]
+    pub display_name_override: Option<String>,
+    /// Optional sight scope override (e.g. binding a bare sight `.blk` to specific vehicles).
+    #[serde(default)]
+    pub sight_scope_override: Option<SightScope>,
+    /// Optional official `<WT_ROOT>/lang/` directory used to extract minimal diffs for Paradigm B/C/D
+    /// localization packs.
+    #[serde(default)]
+    pub loc_base_lang_dir: Option<PathBuf>,
+    /// Optional language column filter when importing Paradigm B/C/D localization packs.
+    #[serde(default)]
+    pub loc_languages: Option<Vec<String>>,
+    /// Whether to also include unreferenced CSVs found inside Paradigm A modular subdirs.
+    #[serde(default)]
+    pub include_unreferenced_loc_csvs: bool,
+}
+
+/// Reference to a newly imported mod record registered in [`ModLibrary`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ImportedMod {
+    Skin(SkinRecord),
+    Sound(SoundModRecord),
+    Sight(SightRecord),
+    Localization(LocModRecord),
+    Hangar(HangarRecord),
+    Mission(MissionRecord),
+}
+
+impl ImportedMod {
+    /// Returns the mod's category.
+    #[must_use]
+    pub const fn kind(&self) -> ModKind {
+        match self {
+            Self::Skin(_) => ModKind::Skin,
+            Self::Sound(_) => ModKind::Sound,
+            Self::Sight(_) => ModKind::Sight,
+            Self::Localization(_) => ModKind::Localization,
+            Self::Hangar(_) => ModKind::Hangar,
+            Self::Mission(_) => ModKind::Mission,
+        }
+    }
+
+    /// Returns the mod's unique library ID.
+    #[must_use]
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Skin(r) => &r.id,
+            Self::Sound(r) => &r.id,
+            Self::Sight(r) => &r.id,
+            Self::Localization(r) => &r.id,
+            Self::Hangar(r) => &r.id,
+            Self::Mission(r) => &r.id,
+        }
+    }
+
+    /// Returns the mod's display name.
+    #[must_use]
+    pub fn display_name(&self) -> &str {
+        match self {
+            Self::Skin(r) => &r.display_name,
+            Self::Sound(r) => &r.display_name,
+            Self::Sight(r) => &r.display_name,
+            Self::Localization(r) => &r.display_name,
+            Self::Hangar(r) => &r.display_name,
+            Self::Mission(r) => &r.display_name,
+        }
+    }
+}
+
+/// Result returned after committing an import into the managed library.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportReport {
+    pub imported: Vec<ImportedMod>,
+    pub warnings: Vec<SniffWarning>,
+}
+
+/// Extracts, sniffs, and imports selected variant(s) from `source_path` into `<data_paths>/library/`
+/// and registers them in `library`.
+pub fn import_from_path(
+    source_path: &Path,
+    data_paths: &DataPaths,
+    library: &mut ModLibrary,
+    options: &ImportOptions,
+) -> Result<ImportReport, ModsError> {
+    import_from_path_with_budget(
+        source_path,
+        data_paths,
+        library,
+        options,
+        ExtractBudget::default(),
+    )
+}
+
+/// Same as [`import_from_path`] with an explicit [`ExtractBudget`].
+pub fn import_from_path_with_budget(
+    source_path: &Path,
+    data_paths: &DataPaths,
+    library: &mut ModLibrary,
+    options: &ImportOptions,
+    budget: ExtractBudget,
+) -> Result<ImportReport, ModsError> {
+    data_paths.ensure_dirs()?;
+    let extracted = extract_source(source_path, budget)?;
+    let sniffed = sniff_extracted(&extracted);
+
+    let (variants, warnings) = match sniffed.outcome {
+        SniffOutcome::Ready { variants, .. } => (variants, sniffed.warnings),
+        SniffOutcome::Incomplete(reason) => {
+            return Err(ModsError::InvalidImport(format!(
+                "incomplete mod package: {reason:?}"
+            )));
+        }
+        SniffOutcome::Unsupported { kind, detail } => {
+            return Err(ModsError::InvalidImport(format!(
+                "unsupported content ({kind:?}): {detail}"
+            )));
+        }
+        SniffOutcome::Rejected(reason) => {
+            return Err(ModsError::InvalidImport(format!(
+                "rejected package: {reason:?}"
+            )));
+        }
+        SniffOutcome::Unrecognized => {
+            return Err(ModsError::InvalidImport(
+                "no recognized War Thunder mod content found".to_string(),
+            ));
+        }
+    };
+
+    let selected: Vec<&ImportVariant> = if options.selected_variant_ids.is_empty() {
+        variants.iter().filter(|v| v.selected_by_default).collect()
+    } else {
+        let wanted: BTreeSet<&str> = options
+            .selected_variant_ids
+            .iter()
+            .map(String::as_str)
+            .collect();
+        variants
+            .iter()
+            .filter(|v| wanted.contains(v.id.as_str()))
+            .collect()
+    };
+
+    if selected.is_empty() {
+        return Err(ModsError::InvalidImport(
+            "no valid import variants selected".to_string(),
+        ));
+    }
+
+    let imported_at = unix_timestamp_secs();
+    let single_selection = selected.len() == 1;
+    let mut imported = Vec::with_capacity(selected.len());
+
+    for variant in selected {
+        let display_name = if single_selection {
+            options
+                .display_name_override
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&variant.label)
+                .to_string()
+        } else {
+            variant.label.clone()
+        };
+
+        let record = match &variant.metadata {
+            VariantMetadata::Skin {
+                vehicle_ids,
+                blk_files,
+                missing_textures,
+                ..
+            } => {
+                let id = generate_unique_mod_id("skin", &display_name, existing_skin_ids(library));
+                let dest_dir = data_paths.skins_dir().join(&id);
+                let byte_size = copy_variant_tree(&extracted, &variant.relative_root, &dest_dir)?;
+                let rec = SkinRecord {
+                    id,
+                    display_name,
+                    stored_path: dest_dir,
+                    byte_size,
+                    imported_at,
+                    vehicle_ids: vehicle_ids.clone(),
+                    blk_files: blk_files.clone(),
+                    missing_textures: missing_textures.clone(),
+                };
+                library.upsert_skin(rec.clone());
+                ImportedMod::Skin(rec)
+            }
+            VariantMetadata::Sound {
+                bank_files,
+                domain_tags,
+                preview_image,
+            } => {
+                let id =
+                    generate_unique_mod_id("sound", &display_name, existing_sound_ids(library));
+                let dest_dir = data_paths.sounds_dir().join(&id);
+                let byte_size = copy_sound_variant(
+                    &extracted,
+                    &variant.relative_root,
+                    preview_image.as_deref(),
+                    &dest_dir,
+                )?;
+                let rec = SoundModRecord {
+                    id,
+                    display_name,
+                    stored_path: dest_dir,
+                    byte_size,
+                    imported_at,
+                    bank_files: bank_files.clone(),
+                    domain_tags: domain_tags.clone(),
+                };
+                library.upsert_sound(rec.clone());
+                ImportedMod::Sound(rec)
+            }
+            VariantMetadata::Sight {
+                blk_files,
+                suggested_scope,
+                has_usersights_structure,
+                ..
+            } => {
+                let id =
+                    generate_unique_mod_id("sight", &display_name, existing_sight_ids(library));
+                let dest_dir = data_paths.sights_dir().join(&id);
+                let byte_size = copy_sight_variant(
+                    &extracted,
+                    &variant.relative_root,
+                    *has_usersights_structure,
+                    &dest_dir,
+                )?;
+                let scope = options
+                    .sight_scope_override
+                    .clone()
+                    .unwrap_or_else(|| suggested_scope.clone());
+                let rec = SightRecord {
+                    id,
+                    display_name,
+                    stored_path: dest_dir,
+                    byte_size,
+                    imported_at,
+                    blk_files: blk_files.clone(),
+                    scope,
+                };
+                library.upsert_sight(rec.clone());
+                ImportedMod::Sight(rec)
+            }
+            VariantMetadata::Localization {
+                paradigm,
+                selected_csv_rel_path,
+                ..
+            } => {
+                let id = generate_unique_mod_id("loc", &display_name, existing_loc_ids(library));
+                let dest_dir = data_paths.loc_overlays_dir().join(&id);
+                fs::create_dir_all(&dest_dir).map_err(|e| ModsError::io(&dest_dir, e))?;
+                let overlay_path = dest_dir.join("overlay.json");
+
+                let overlay = build_loc_overlay(
+                    &id,
+                    &display_name,
+                    *paradigm,
+                    selected_csv_rel_path.as_deref(),
+                    &extracted,
+                    options,
+                )?;
+                overlay.save_json(&overlay_path)?;
+                let byte_size = fs::metadata(&overlay_path).map(|m| m.len()).unwrap_or(0);
+                let rec = overlay.to_mod_record(dest_dir, byte_size, imported_at);
+                library.upsert_loc(rec.clone());
+                ImportedMod::Localization(rec)
+            }
+            VariantMetadata::Hangar {
+                entry_blk,
+                mission_blk,
+                has_custom_content,
+                file_count,
+            } => {
+                let id =
+                    generate_unique_mod_id("hangar", &display_name, existing_hangar_ids(library));
+                let dest_dir = data_paths.hangars_dir().join(&id);
+                let hangar_root = path_to_forward(&variant.relative_root);
+                let payload = collect_hangar_payload_files(
+                    &extracted.files,
+                    &hangar_root,
+                    entry_blk,
+                    mission_blk.as_deref(),
+                );
+                let byte_size = copy_mapped_payload(&payload, &dest_dir)?;
+                let rec = HangarRecord {
+                    id,
+                    display_name,
+                    stored_path: dest_dir,
+                    byte_size,
+                    imported_at,
+                    entry_blk: entry_blk.clone(),
+                    mission_blk: mission_blk.clone(),
+                    has_custom_content: *has_custom_content,
+                    file_count: *file_count,
+                };
+                library.upsert_hangar(rec.clone());
+                ImportedMod::Hangar(rec)
+            }
+            VariantMetadata::Mission {
+                mission_blks,
+                has_loc_csv,
+                has_custom_content,
+                file_count,
+            } => {
+                let id =
+                    generate_unique_mod_id("mission", &display_name, existing_mission_ids(library));
+                let dest_dir = data_paths.missions_dir().join(&id);
+                let (_, payload) = collect_mission_payload_files(&extracted.files);
+                let byte_size = copy_mapped_payload(&payload, &dest_dir)?;
+                let rec = MissionRecord {
+                    id,
+                    display_name,
+                    stored_path: dest_dir,
+                    byte_size,
+                    imported_at,
+                    mission_blks: mission_blks.clone(),
+                    has_loc_csv: *has_loc_csv,
+                    has_custom_content: *has_custom_content,
+                    file_count: *file_count,
+                };
+                library.upsert_mission(rec.clone());
+                ImportedMod::Mission(rec)
+            }
+        };
+
+        imported.push(record);
+    }
+
+    Ok(ImportReport { imported, warnings })
+}
+
+/// Scans `<WT_ROOT>/UserSkins/` for pre-existing player skin folders that are NOT yet tracked in
+/// `ledger` and safely copies (adopts) them into WT-Wingman's managed library without deleting or
+/// modifying any files inside `<WT_ROOT>/UserSkins/`.
+pub fn scan_and_adopt_user_skins(
+    game_paths: &GamePaths,
+    data_paths: &DataPaths,
+    library: &mut ModLibrary,
+    ledger: &DeploymentLedger,
+) -> Result<Vec<SkinRecord>, ModsError> {
+    let user_skins = game_paths.user_skins_dir();
+    if !user_skins.is_dir() {
+        return Ok(Vec::new());
+    }
+    data_paths.ensure_dirs()?;
+
+    let mut entries: Vec<PathBuf> = fs::read_dir(&user_skins)
+        .map_err(|e| ModsError::io(&user_skins, e))?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .collect();
+    entries.sort();
+
+    let mut adopted = Vec::new();
+    for entry in entries {
+        if !entry.is_dir() {
+            continue;
+        }
+        let Some(folder_name) = entry.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let rel = PathBuf::from("UserSkins").join(folder_name);
+        if ledger.is_managed_path(&rel) {
+            continue;
+        }
+
+        // Skip if a skin with the exact same display name is already adopted.
+        if library
+            .skins
+            .iter()
+            .any(|s| s.display_name.eq_ignore_ascii_case(folder_name))
+        {
+            continue;
+        }
+
+        let Ok(report) = import_from_path(&entry, data_paths, library, &ImportOptions::default())
+        else {
+            continue;
+        };
+        for item in report.imported {
+            if let ImportedMod::Skin(rec) = item {
+                adopted.push(rec);
+            }
+        }
+    }
+
+    Ok(adopted)
+}
+
+fn build_loc_overlay(
+    id: &str,
+    display_name: &str,
+    paradigm: LocParadigm,
+    selected_csv_rel_path: Option<&str>,
+    extracted: &ExtractedSource,
+    options: &ImportOptions,
+) -> Result<wingman_loc::LocOverlay, ModsError> {
+    let detected = inspect_loc_directory(&extracted.root_dir)?;
+    let langs_slice = options.loc_languages.as_deref();
+
+    match paradigm {
+        LocParadigm::ModularBlkOverlay => Ok(extract_modular_overlay(
+            id,
+            display_name,
+            &detected,
+            options.include_unreferenced_loc_csvs,
+        )?),
+        LocParadigm::PackJsonBundle => Ok(extract_pack_json_overlay(
+            id,
+            display_name,
+            &detected,
+            options.loc_base_lang_dir.as_deref(),
+            langs_slice,
+        )?),
+        LocParadigm::MultiVariantCsv => {
+            let candidate = if let Some(wanted_rel) = selected_csv_rel_path {
+                detected
+                    .csv_candidates
+                    .iter()
+                    .find(|c| {
+                        c.path
+                            .strip_prefix(&extracted.root_dir)
+                            .ok()
+                            .is_some_and(|p| p.to_string_lossy().replace('\\', "/") == wanted_rel)
+                    })
+                    .or_else(|| detected.csv_candidates.first())
+            } else {
+                detected.csv_candidates.first()
+            }
+            .ok_or_else(|| ModsError::InvalidImport("no CSV candidate found".to_string()))?;
+
+            let table = CsvTable::parse_file(&candidate.path)?;
+            let base_table = load_base_csv_table(
+                options.loc_base_lang_dir.as_deref(),
+                &candidate.inferred_target,
+            )?;
+
+            Ok(import_csv_as_overlay(
+                id,
+                display_name,
+                LocParadigm::MultiVariantCsv,
+                &candidate.inferred_target,
+                &table,
+                base_table.as_ref(),
+                langs_slice,
+            ))
+        }
+        LocParadigm::FullCsvReplacement | LocParadigm::CustomOverlay => {
+            let mut merged = wingman_loc::LocOverlay::new(id, display_name, paradigm);
+            for cand in &detected.csv_candidates {
+                let table = CsvTable::parse_file(&cand.path)?;
+                let base_table = load_base_csv_table(
+                    options.loc_base_lang_dir.as_deref(),
+                    &cand.inferred_target,
+                )?;
+                let single = import_csv_as_overlay(
+                    id,
+                    display_name,
+                    paradigm,
+                    &cand.inferred_target,
+                    &table,
+                    base_table.as_ref(),
+                    langs_slice,
+                );
+                for (target, entries) in single.patches {
+                    let slot = merged.patches.entry(target).or_default();
+                    for (k, langs) in entries {
+                        let kslot = slot.entry(k).or_default();
+                        for (lang, val) in langs {
+                            kslot.insert(lang, val);
+                        }
+                    }
+                }
+            }
+            Ok(merged)
+        }
+    }
+}
+
+fn load_base_csv_table(
+    base_dir: Option<&Path>,
+    target_csv: &str,
+) -> Result<Option<CsvTable>, ModsError> {
+    let Some(dir) = base_dir else {
+        return Ok(None);
+    };
+    let path = dir.join(target_csv);
+    if !path.is_file() {
+        return Ok(None);
+    }
+    Ok(Some(CsvTable::parse_file(&path)?))
+}
+
+fn copy_variant_tree(
+    extracted: &ExtractedSource,
+    rel_root: &Path,
+    dest_dir: &Path,
+) -> Result<u64, ModsError> {
+    fs::create_dir_all(dest_dir).map_err(|e| ModsError::io(dest_dir, e))?;
+    let prefix = path_to_forward(rel_root);
+    let mut total_bytes = 0u64;
+
+    for f in &extracted.files {
+        let sub_rel = if prefix.is_empty() {
+            f.relative_path.as_str()
+        } else if let Some(rest) = f
+            .relative_path
+            .strip_prefix(&prefix)
+            .and_then(|r| r.strip_prefix('/'))
+        {
+            rest
+        } else {
+            continue;
+        };
+
+        let target = dest_dir.join(sub_rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).map_err(|e| ModsError::io(parent, e))?;
+        }
+        let copied = fs::copy(&f.disk_path, &target).map_err(|e| ModsError::io(&target, e))?;
+        total_bytes = total_bytes.saturating_add(copied);
+    }
+
+    Ok(total_bytes)
+}
+
+fn copy_sound_variant(
+    extracted: &ExtractedSource,
+    rel_root: &Path,
+    preview_rel: Option<&str>,
+    dest_dir: &Path,
+) -> Result<u64, ModsError> {
+    fs::create_dir_all(dest_dir).map_err(|e| ModsError::io(dest_dir, e))?;
+    let prefix = path_to_forward(rel_root);
+    let mut total_bytes = 0u64;
+
+    for f in &extracted.files {
+        if !f.relative_path.to_ascii_lowercase().ends_with(".bank") {
+            continue;
+        }
+        let in_variant = if prefix.is_empty() {
+            true
+        } else {
+            f.relative_path
+                .strip_prefix(&prefix)
+                .is_some_and(|r| r.starts_with('/'))
+        };
+        if !in_variant {
+            continue;
+        }
+
+        let fname = f
+            .relative_path
+            .rsplit('/')
+            .next()
+            .unwrap_or(&f.relative_path);
+        let target = dest_dir.join(fname);
+        let copied = fs::copy(&f.disk_path, &target).map_err(|e| ModsError::io(&target, e))?;
+        total_bytes = total_bytes.saturating_add(copied);
+    }
+
+    // Copy optional preview image for UI card display without affecting `.bank` deployment.
+    if let Some(prev_rel) = preview_rel
+        && let Some(prev_file) = extracted.files.iter().find(|f| f.relative_path == prev_rel)
+    {
+        let ext = prev_file
+            .disk_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("png");
+        let target = dest_dir.join(format!("preview.{ext}"));
+        let _ = fs::copy(&prev_file.disk_path, &target);
+    }
+
+    Ok(total_bytes)
+}
+
+fn copy_sight_variant(
+    extracted: &ExtractedSource,
+    rel_root: &Path,
+    has_usersights_structure: bool,
+    dest_dir: &Path,
+) -> Result<u64, ModsError> {
+    fs::create_dir_all(dest_dir).map_err(|e| ModsError::io(dest_dir, e))?;
+    let prefix = path_to_forward(rel_root);
+    let mut total_bytes = 0u64;
+
+    for f in &extracted.files {
+        if !f.relative_path.to_ascii_lowercase().ends_with(".blk") {
+            continue;
+        }
+
+        let target = if has_usersights_structure {
+            let Some(sub_rel) = f
+                .relative_path
+                .strip_prefix(&prefix)
+                .and_then(|r| r.strip_prefix('/'))
+            else {
+                continue;
+            };
+            dest_dir.join(sub_rel.replace('/', std::path::MAIN_SEPARATOR_STR))
+        } else {
+            let fname = f
+                .relative_path
+                .rsplit('/')
+                .next()
+                .unwrap_or(&f.relative_path);
+            dest_dir.join(fname)
+        };
+
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).map_err(|e| ModsError::io(parent, e))?;
+        }
+        let copied = fs::copy(&f.disk_path, &target).map_err(|e| ModsError::io(&target, e))?;
+        total_bytes = total_bytes.saturating_add(copied);
+    }
+
+    Ok(total_bytes)
+}
+
+fn copy_mapped_payload(
+    payload: &[(&crate::archive::ExtractedFile, String)],
+    dest_dir: &Path,
+) -> Result<u64, ModsError> {
+    fs::create_dir_all(dest_dir).map_err(|e| ModsError::io(dest_dir, e))?;
+    let mut total_bytes = 0u64;
+
+    for (src_file, mapped_rel) in payload {
+        let target = dest_dir.join(mapped_rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).map_err(|e| ModsError::io(parent, e))?;
+        }
+        let copied =
+            fs::copy(&src_file.disk_path, &target).map_err(|e| ModsError::io(&target, e))?;
+        total_bytes = total_bytes.saturating_add(copied);
+    }
+
+    Ok(total_bytes)
+}
+
+fn existing_skin_ids(lib: &ModLibrary) -> BTreeSet<String> {
+    lib.skins.iter().map(|r| r.id.clone()).collect()
+}
+
+fn existing_sound_ids(lib: &ModLibrary) -> BTreeSet<String> {
+    lib.sounds.iter().map(|r| r.id.clone()).collect()
+}
+
+fn existing_sight_ids(lib: &ModLibrary) -> BTreeSet<String> {
+    lib.sights.iter().map(|r| r.id.clone()).collect()
+}
+
+fn existing_loc_ids(lib: &ModLibrary) -> BTreeSet<String> {
+    lib.locs.iter().map(|r| r.id.clone()).collect()
+}
+
+fn existing_hangar_ids(lib: &ModLibrary) -> BTreeSet<String> {
+    lib.hangars.iter().map(|r| r.id.clone()).collect()
+}
+
+fn existing_mission_ids(lib: &ModLibrary) -> BTreeSet<String> {
+    lib.missions.iter().map(|r| r.id.clone()).collect()
+}
+
+fn generate_unique_mod_id(prefix: &str, name: &str, existing: BTreeSet<String>) -> String {
+    let mut slug = String::new();
+    let mut last_dash = false;
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !last_dash && !slug.is_empty() {
+            slug.push('-');
+            last_dash = true;
+        }
+    }
+    let slug = slug.trim_matches('-');
+    let base = if slug.is_empty() {
+        format!("{prefix}-{}", unix_timestamp_secs())
+    } else {
+        let truncated: String = slug.chars().take(40).collect();
+        format!("{prefix}-{}", truncated.trim_end_matches('-'))
+    };
+
+    if !existing.contains(&base) {
+        return base;
+    }
+    for n in 2u32.. {
+        let candidate = format!("{base}-{n}");
+        if !existing.contains(&candidate) {
+            return candidate;
+        }
+    }
+    unreachable!()
+}
+
+fn path_to_forward(path: &Path) -> String {
+    path.components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+pub(crate) fn unix_timestamp_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}

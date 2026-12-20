@@ -1,0 +1,3194 @@
+//! Unit and GPUI integration tests for `wingman-app`.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use gpui::{
+    AppContext as _, Bounds, ElementId, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, PlatformInput, Role, SharedString, TestAppContext, WindowAppearance,
+    WindowOptions, point, px, size,
+};
+use gpui_material::foundation::{
+    ReduceMotionPreference, current_material_theme, set_reduce_motion_preference,
+};
+use gpui_material::test::{
+    TestAppContextExt as _, TestQueryExt as _, TestWindowExt as _, painted_quads,
+};
+use gpui_material::theme::{Appearance, ColorRole, Density};
+use gpui_material_symbols::Symbol;
+use tempfile::TempDir;
+use wingman_app::components::import_sheet::{
+    ImportSession, mod_kind_label, needs_confirmation_sheet,
+};
+use wingman_app::components::playset_menu::PLAYSET_MENU_WIDTH_PX;
+use wingman_app::features::home::format_version_badge;
+use wingman_app::features::manage::{
+    SOUND_ROW_PITCH_PX, apply_live_sound_reorder, compute_sound_slide_offsets,
+    resolve_sound_drag_slot,
+};
+use wingman_app::icons::{symbol_icon, symbol_icon_filled};
+use wingman_app::store::{commit_import_on_core, format_bytes, sniff_on_core};
+use wingman_app::theme::{
+    ACCENT_COLOR_PRESETS, RUNNING_HERO_CONTAINER_DARK_ARGB, RUNNING_HERO_CONTAINER_LIGHT_ARGB,
+    RUNNING_HERO_CONTENT_DARK_ARGB, RUNNING_HERO_CONTENT_LIGHT_ARGB, argb_hsla,
+    hero_card_idle_color_roles, hero_card_palette, hero_card_palette_for_theme,
+};
+use wingman_app::{
+    AppLocale, AppShell, AppStore, ManageCategory, ManageTab, apply_locale, build_theme,
+    build_theme_with, parse_cli_data_dir,
+};
+use wingman_core::{
+    ArchiveFormat, CommitImportOptions, DataPaths, DeployStrategy, ImportVariant, Language,
+    ModKind, SightScope, SniffOutcome, SniffResult, SniffWarning, SoundDomainTag, ThemeMode,
+    UiDensity, VariantMetadata,
+};
+
+#[test]
+fn parse_cli_data_dir_handles_both_forms() {
+    assert_eq!(parse_cli_data_dir(vec!["wingman-app".into()]), None);
+    assert_eq!(
+        parse_cli_data_dir(vec![
+            "wingman-app".into(),
+            "--data-dir".into(),
+            "D:/wt-data".into()
+        ]),
+        Some(PathBuf::from("D:/wt-data"))
+    );
+    assert_eq!(
+        parse_cli_data_dir(vec!["wingman-app".into(), "--data-dir=E:/isolated".into()]),
+        Some(PathBuf::from("E:/isolated"))
+    );
+}
+
+#[test]
+fn format_bytes_scales_cleanly() {
+    assert_eq!(format_bytes(512), "512 B");
+    assert_eq!(format_bytes(2048), "2 KB");
+    assert_eq!(format_bytes(5 * 1024 * 1024), "5.0 MB");
+    assert_eq!(format_bytes(2 * 1024 * 1024 * 1024), "2.00 GB");
+}
+
+#[test]
+fn locale_files_have_identical_keys_and_non_empty_values() {
+    let zh_raw = include_str!("../locales/zh-CN.yml");
+    let en_raw = include_str!("../locales/en-US.yml");
+
+    let zh_keys = extract_yaml_leaf_keys(zh_raw);
+    let en_keys = extract_yaml_leaf_keys(en_raw);
+
+    let missing_in_en: Vec<_> = zh_keys.difference(&en_keys).cloned().collect();
+    let missing_in_zh: Vec<_> = en_keys.difference(&zh_keys).cloned().collect();
+
+    assert!(
+        missing_in_en.is_empty(),
+        "keys present in zh-CN.yml but missing in en-US.yml: {missing_in_en:?}"
+    );
+    assert!(
+        missing_in_zh.is_empty(),
+        "keys present in en-US.yml but missing in zh-CN.yml: {missing_in_zh:?}"
+    );
+    assert!(zh_keys.len() > 80, "expected full locale coverage");
+}
+
+fn extract_yaml_leaf_keys(raw: &str) -> BTreeSet<String> {
+    let mut keys = BTreeSet::new();
+    let mut stack: Vec<(usize, String)> = Vec::new();
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("_version:") {
+            continue;
+        }
+        let indent = line.len() - line.trim_start_matches(' ').len();
+        let Some((key, rest)) = trimmed.split_once(':') else {
+            continue;
+        };
+        while stack.last().is_some_and(|(lvl, _)| *lvl >= indent) {
+            stack.pop();
+        }
+        let val = rest.trim();
+        if val.is_empty() {
+            stack.push((indent, key.trim().to_owned()));
+        } else {
+            assert!(
+                !val.trim_matches('"').is_empty(),
+                "empty translation value for key {key}"
+            );
+            let mut full_path: Vec<&str> = stack.iter().map(|(_, k)| k.as_str()).collect();
+            full_path.push(key.trim());
+            keys.insert(full_path.join("."));
+        }
+    }
+    keys
+}
+
+#[test]
+fn import_session_handles_single_exclusive_multi_and_sight_scope() {
+    // 1. Clean single-variant skin does NOT need confirmation sheet.
+    let single_skin = SniffResult {
+        source_path: PathBuf::from("skin.zip"),
+        display_name: "J35 Skin".into(),
+        format: ArchiveFormat::Zip,
+        outcome: SniffOutcome::Ready {
+            kind: ModKind::Skin,
+            variants: vec![ImportVariant {
+                id: "v1".into(),
+                label: "j_35d".into(),
+                kind: ModKind::Skin,
+                relative_root: PathBuf::new(),
+                byte_size: 4096,
+                file_count: 3,
+                selected_by_default: true,
+                metadata: VariantMetadata::Skin {
+                    vehicle_ids: vec!["j_35d".into()],
+                    blk_files: vec!["j_35d.blk".into()],
+                    texture_files: vec!["body.dds".into()],
+                    missing_textures: vec![],
+                    preview_image: None,
+                },
+            }],
+            mutually_exclusive: false,
+        },
+        warnings: vec![],
+        total_files: 3,
+        total_bytes: 4096,
+    };
+    assert!(!needs_confirmation_sheet(&single_skin));
+
+    // 2. Multi-variant mutually-exclusive sound pack opens sheet & enforces single radio selection.
+    let multi_sound = SniffResult {
+        source_path: PathBuf::from("voice.zip"),
+        display_name: "Voice Pack".into(),
+        format: ArchiveFormat::Zip,
+        outcome: SniffOutcome::Ready {
+            kind: ModKind::Sound,
+            variants: vec![
+                ImportVariant {
+                    id: "v20".into(),
+                    label: "v2.0".into(),
+                    kind: ModKind::Sound,
+                    relative_root: PathBuf::from("v2.0"),
+                    byte_size: 1000,
+                    file_count: 2,
+                    selected_by_default: true,
+                    metadata: VariantMetadata::Sound {
+                        bank_files: vec!["crew.bank".into()],
+                        domain_tags: vec![SoundDomainTag::Crew],
+                        preview_image: None,
+                    },
+                },
+                ImportVariant {
+                    id: "v23".into(),
+                    label: "v2.3".into(),
+                    kind: ModKind::Sound,
+                    relative_root: PathBuf::from("v2.3"),
+                    byte_size: 1200,
+                    file_count: 2,
+                    selected_by_default: false,
+                    metadata: VariantMetadata::Sound {
+                        bank_files: vec!["crew.bank".into()],
+                        domain_tags: vec![SoundDomainTag::Crew],
+                        preview_image: None,
+                    },
+                },
+            ],
+            mutually_exclusive: true,
+        },
+        warnings: vec![],
+        total_files: 4,
+        total_bytes: 2200,
+    };
+    assert!(needs_confirmation_sheet(&multi_sound));
+    let mut sess = ImportSession::from_ready(multi_sound, true).unwrap();
+    assert_eq!(sess.ordered_selected_ids(), vec!["v20"]);
+    sess.toggle_variant("v23");
+    assert_eq!(sess.ordered_selected_ids(), vec!["v23"]);
+
+    // 3. Sight missing matchExpClass triggers sheet and resolves custom vehicle scope.
+    let bare_sight = SniffResult {
+        source_path: PathBuf::from("sight.rar"),
+        display_name: "Custom Sight".into(),
+        format: ArchiveFormat::Rar,
+        outcome: SniffOutcome::Ready {
+            kind: ModKind::Sight,
+            variants: vec![ImportVariant {
+                id: "s1".into(),
+                label: "tiger.blk".into(),
+                kind: ModKind::Sight,
+                relative_root: PathBuf::new(),
+                byte_size: 800,
+                file_count: 1,
+                selected_by_default: true,
+                metadata: VariantMetadata::Sight {
+                    blk_files: vec!["tiger.blk".into()],
+                    suggested_scope: SightScope::AllTanks,
+                    has_usersights_structure: false,
+                    vehicle_targets: vec![],
+                    missing_match_exp_class: true,
+                },
+            }],
+            mutually_exclusive: false,
+        },
+        warnings: vec![SniffWarning::SightMissingMatchExpClass {
+            blk_files: vec!["tiger.blk".into()],
+        }],
+        total_files: 1,
+        total_bytes: 800,
+    };
+    assert!(needs_confirmation_sheet(&bare_sight));
+    let mut sight_sess = ImportSession::from_ready(bare_sight, false).unwrap();
+    assert_eq!(
+        sight_sess.resolve_sight_scope_override(""),
+        Some(SightScope::AllTanks)
+    );
+    sight_sess.sight_scope_all_tanks = false;
+    assert_eq!(
+        sight_sess.resolve_sight_scope_override("germ_tiger_h1, ussr_t_34_85"),
+        Some(SightScope::Vehicles(vec![
+            "germ_tiger_h1".into(),
+            "ussr_t_34_85".into()
+        ]))
+    );
+}
+
+fn open_idle_store(paths: DataPaths) -> AppStore {
+    AppStore::open_paths_with_process_checker(
+        paths,
+        Arc::new(wingman_sys::MockProcessChecker::idle()),
+    )
+    .unwrap()
+}
+
+#[gpui::test]
+fn app_shell_renders_real_store_and_playset_transitions(cx: &mut TestAppContext) {
+    let temp = TempDir::new().unwrap();
+    let paths = DataPaths::from_root(temp.path().join("WT-Wingman-Data"));
+    let initial_store = open_idle_store(paths);
+
+    // Verify zero mock data at startup
+    assert!(initial_store.snapshot().overview.is_vanilla);
+    assert_eq!(initial_store.snapshot().overview.total_skins, 0);
+    assert_eq!(initial_store.snapshot().overview.total_sounds, 0);
+    assert_eq!(initial_store.snapshot().overview.total_sights, 0);
+    assert_eq!(initial_store.snapshot().overview.total_locs, 0);
+    assert!(initial_store.snapshot().overview.playsets.is_empty());
+
+    let store = cx.update(|cx| {
+        gpui_material::init(build_theme(WindowAppearance::Light), cx);
+        apply_locale(AppLocale::ZhCn, cx);
+        cx.new(|_| initial_store)
+    });
+
+    let store_for_window = store.clone();
+    let (handle, _) = cx.open_material_window(WindowOptions::default(), move |window, cx| {
+        cx.new(|cx| AppShell::new(store_for_window, window, cx))
+    });
+
+    // Draw initial frame (Home in Vanilla mode)
+    cx.update_window(handle, |_, window, cx| {
+        window.draw(cx).clear(cx);
+    })
+    .unwrap();
+
+    // Create playset, switch to it, change language & deploy strategy, then delete active playset
+    cx.update(|cx| {
+        let created = store
+            .update(cx, |s, cx| s.create_playset("陆战常用", cx))
+            .unwrap();
+        store
+            .update(cx, |s, cx| {
+                s.switch_playset_sync(Some(created.id.clone()), cx)
+            })
+            .unwrap();
+
+        let snap = store.read(cx).snapshot().clone();
+        assert!(!snap.overview.is_vanilla);
+        assert_eq!(
+            snap.overview.active_playset_name.as_deref(),
+            Some("陆战常用")
+        );
+        assert_eq!(snap.overview.playsets.len(), 1);
+
+        store
+            .update(cx, |s, cx| s.set_language(Language::EnUs, cx))
+            .unwrap();
+        apply_locale(AppLocale::EnUs, cx);
+        store
+            .update(cx, |s, cx| {
+                s.set_deploy_strategy(DeployStrategy::AlwaysCopy, cx)
+            })
+            .unwrap();
+
+        let snap2 = store.read(cx).snapshot().clone();
+        assert_eq!(snap2.settings.settings.language, Language::EnUs);
+        assert_eq!(
+            snap2.settings.settings.deploy_strategy,
+            DeployStrategy::AlwaysCopy
+        );
+
+        // Deleting active playset returns cleanly to Vanilla
+        store
+            .update(cx, |s, cx| s.delete_playset_sync(&created.id, cx))
+            .unwrap();
+        let snap3 = store.read(cx).snapshot().clone();
+        assert!(snap3.overview.is_vanilla);
+        assert!(snap3.overview.playsets.is_empty());
+    });
+
+    // Re-draw after state mutations to verify UI updates without panics
+    cx.update_window(handle, |_, window, cx| {
+        window.refresh();
+        window.draw(cx).clear(cx);
+    })
+    .unwrap();
+}
+
+#[gpui::test]
+fn interactive_playset_trigger_width_delete_a11y_and_settings_language(cx: &mut TestAppContext) {
+    let temp = TempDir::new().unwrap();
+    let paths = DataPaths::from_root(temp.path().join("WT-Wingman-Data"));
+    let initial_store = open_idle_store(paths);
+
+    let store = cx.update(|cx| {
+        gpui_material::init(build_theme(WindowAppearance::Dark), cx);
+        apply_locale(AppLocale::ZhCn, cx);
+        cx.new(|_| initial_store)
+    });
+
+    // Seed two real playsets and activate the first one
+    let (ps1_id, ps2_id) = cx.update(|cx| {
+        let p1 = store
+            .update(cx, |s, cx| s.create_playset("陆战全能配置", cx))
+            .unwrap();
+        let p2 = store
+            .update(cx, |s, cx| s.create_playset("空战语音方案", cx))
+            .unwrap();
+        store
+            .update(cx, |s, cx| s.switch_playset_sync(Some(p1.id.clone()), cx))
+            .unwrap();
+        store.update(cx, |s, cx| s.set_manage_playset_id(Some(p1.id.clone()), cx));
+        (p1.id, p2.id)
+    });
+
+    let store_for_window = store.clone();
+    let (handle, _) = cx.open_material_window(WindowOptions::default(), move |window, cx| {
+        cx.new(|cx| AppShell::new(store_for_window, window, cx))
+    });
+
+    // 1. Home: verify playset trigger pill renders visible non-zero label width (no 0px collapse!)
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let label = window.find("home-playset-menu-trigger-label");
+        assert!(
+            label.bounds().size.width > px(40.),
+            "expected Home playset trigger label width > 40px, got {:?}",
+            label.bounds().size.width
+        );
+
+        // 2. Navigate to Manage and verify Manage playset trigger label width too
+        window.click("sidebar-item-manage", cx);
+        window.render_frame(cx);
+        let manage_label = window.find("manage-playset-menu-trigger-label");
+        assert!(
+            manage_label.bounds().size.width > px(40.),
+            "expected Manage playset trigger label width > 40px, got {:?}",
+            manage_label.bounds().size.width
+        );
+
+        // 3. Open Manage Playset dropdown & verify semantic delete button Role::Button on user playset
+        //    and NO delete button on Vanilla
+        window.click("manage-playset-menu-trigger", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("manage-playset-menu-vanilla").is_some());
+        let del_id = format!("manage-playset-menu-del-{ps2_id}");
+        let del_btn = window.find(gpui::SharedString::from(del_id.clone()));
+        assert_eq!(del_btn.role(), Some(Role::Button));
+
+        // 4. Click trailing delete button for ps2 -> opens delete dialog WITHOUT switching active playset
+        window.click(gpui::SharedString::from(del_id), cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("delete-playset-dialog").is_some(),
+            "expected delete playset confirm dialog to open"
+        );
+        assert_eq!(
+            store
+                .read(cx)
+                .snapshot()
+                .overview
+                .active_playset_id
+                .as_deref(),
+            Some(ps1_id.as_str()),
+            "clicking trailing delete must not switch the active playset"
+        );
+
+        // Confirm delete dialog -> background executor deletes ps2 while keeping ps1 active
+        window.click("confirm", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            store.read(cx).snapshot().overview.playsets.len(),
+            1,
+            "ps2 should have been deleted via trailing delete button + confirm dialog"
+        );
+        assert_eq!(
+            store
+                .read(cx)
+                .snapshot()
+                .overview
+                .active_playset_id
+                .as_deref(),
+            Some(ps1_id.as_str())
+        );
+
+        // 5. Open Manage playset dropdown and click Vanilla -> switches ONLY Manage editing target,
+        //    leaving Home's active_playset_id untouched!
+        window.click("manage-playset-menu-trigger", cx);
+        window.render_frame(cx);
+        window.click("manage-playset-menu-vanilla", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            store.read(cx).manage_playset_id(),
+            None,
+            "clicking Vanilla in Manage dropdown should set Manage editing target to Vanilla"
+        );
+        assert_eq!(
+            store
+                .read(cx)
+                .snapshot()
+                .overview
+                .active_playset_id
+                .as_deref(),
+            Some(ps1_id.as_str()),
+            "Manage dropdown must NOT modify Home's active playset"
+        );
+
+        // Switch Home to Vanilla via Home's dropdown -> updates active_playset_id
+        window.click("sidebar-item-home", cx);
+        window.render_frame(cx);
+        window.click("home-playset-menu-trigger", cx);
+        window.render_frame(cx);
+        window.click("home-playset-menu-vanilla", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            store.read(cx).snapshot().overview.is_vanilla,
+            "clicking Vanilla item in Home dropdown should switch active playset to Vanilla"
+        );
+
+        // 6. Navigate to Settings and switch language zh-CN -> en-US -> zh-CN via ChoiceTile UI
+        window.click("sidebar-item-settings", cx);
+        window.render_frame(cx);
+        window.click("settings-language-tile", cx);
+        window.render_frame(cx);
+        window.click(
+            (gpui::ElementId::from("settings-language-tile"), "en-US"),
+            cx,
+        );
+        window.render_frame(cx);
+        assert_eq!(
+            store.read(cx).snapshot().settings.settings.language,
+            Language::EnUs
+        );
+
+        window.click("settings-language-tile", cx);
+        window.render_frame(cx);
+        window.click(
+            (gpui::ElementId::from("settings-language-tile"), "zh-CN"),
+            cx,
+        );
+        window.render_frame(cx);
+        assert_eq!(
+            store.read(cx).snapshot().settings.settings.language,
+            Language::ZhCn
+        );
+    })
+    .unwrap();
+}
+
+#[test]
+fn version_badge_omits_source_prefix_and_empty_versions() {
+    assert_eq!(format_version_badge(None), None);
+    assert_eq!(format_version_badge(Some("")), None);
+    assert_eq!(format_version_badge(Some("   ")), None);
+    assert_eq!(
+        format_version_badge(Some("2.63.0.21")),
+        Some("v2.63.0.21".to_owned())
+    );
+    assert_eq!(
+        format_version_badge(Some("v2.63.0.21")),
+        Some("v2.63.0.21".to_owned())
+    );
+    let badge = format_version_badge(Some("2.63.0.21")).unwrap();
+    assert!(!badge.contains("Steam"));
+    assert!(!badge.contains("Gaijin"));
+    assert!(!badge.contains("Epic"));
+    assert!(!badge.contains("手动"));
+}
+
+#[test]
+fn six_manage_tabs_roundtrip_icons_and_hangar_mission_import_sessions() {
+    let all_tabs: [ManageTab; 6] = [
+        ManageCategory::Skins,
+        ManageCategory::Sounds,
+        ManageCategory::Sights,
+        ManageCategory::Localization,
+        ManageCategory::Hangars,
+        ManageCategory::Missions,
+    ];
+    for tab in all_tabs {
+        assert_eq!(ManageCategory::from_id(tab.as_id()), Some(tab));
+        assert_eq!(ManageCategory::from_mod_kind(tab.to_mod_kind()), tab);
+    }
+
+    // Verify new Material Symbols render cleanly (outlined & filled)
+    let _ = symbol_icon(Symbol::WAREHOUSE);
+    let _ = symbol_icon_filled(Symbol::WAREHOUSE);
+    let _ = symbol_icon(Symbol::FLAG);
+    let _ = symbol_icon_filled(Symbol::FLAG);
+
+    // Verify localized labels for all 6 kinds directly from locale YAML without mutating global locale
+    let zh_raw = include_str!("../locales/zh-CN.yml");
+    let en_raw = include_str!("../locales/en-US.yml");
+    for expected in [
+        "sounds_title: \"音效\"",
+        "hangars_title: \"机库\"",
+        "missions_title: \"任务\"",
+        "sounds: \"音效\"",
+        "localization: \"文本\"",
+        "hangars: \"机库\"",
+        "missions: \"任务\"",
+    ] {
+        assert!(
+            zh_raw.contains(expected),
+            "expected `{expected}` in zh-CN.yml"
+        );
+    }
+    for expected in [
+        "sounds_title: \"Audio\"",
+        "hangars_title: \"Hangars\"",
+        "missions_title: \"Missions\"",
+        "sounds: \"Audio\"",
+        "localization: \"Text\"",
+        "hangars: \"Hangars\"",
+        "missions: \"Missions\"",
+    ] {
+        assert!(
+            en_raw.contains(expected),
+            "expected `{expected}` in en-US.yml"
+        );
+    }
+
+    assert!(matches!(
+        mod_kind_label(ModKind::Sound).as_str(),
+        "音效" | "Audio"
+    ));
+    assert!(matches!(
+        mod_kind_label(ModKind::Hangar).as_str(),
+        "机库" | "Hangars"
+    ));
+    assert!(matches!(
+        mod_kind_label(ModKind::Mission).as_str(),
+        "任务" | "Missions"
+    ));
+
+    // Verify ImportSession handles Hangar & Mission variants cleanly
+    let hangar_plan = SniffResult {
+        source_path: PathBuf::from("block_island.zip"),
+        display_name: "Block Island".into(),
+        format: ArchiveFormat::Zip,
+        outcome: SniffOutcome::Ready {
+            kind: ModKind::Hangar,
+            variants: vec![ImportVariant {
+                id: "h1".into(),
+                label: "Block Island".into(),
+                kind: ModKind::Hangar,
+                relative_root: PathBuf::new(),
+                byte_size: 2048,
+                file_count: 5,
+                selected_by_default: true,
+                metadata: VariantMetadata::Hangar {
+                    entry_blk: "island_block_v2.blk".into(),
+                    mission_blk: None,
+                    has_custom_content: true,
+                    file_count: 5,
+                },
+            }],
+            mutually_exclusive: false,
+        },
+        warnings: vec![],
+        total_files: 5,
+        total_bytes: 2048,
+    };
+    assert!(!needs_confirmation_sheet(&hangar_plan));
+    let hangar_sess = ImportSession::from_ready(hangar_plan, true).unwrap();
+    assert_eq!(hangar_sess.kind, ModKind::Hangar);
+    assert_eq!(hangar_sess.ordered_selected_ids(), vec!["h1"]);
+
+    let mission_plan = SniffResult {
+        source_path: PathBuf::from("TankPolygon.zip"),
+        display_name: "Tank Polygon".into(),
+        format: ArchiveFormat::Zip,
+        outcome: SniffOutcome::Ready {
+            kind: ModKind::Mission,
+            variants: vec![ImportVariant {
+                id: "m1".into(),
+                label: "Tank Polygon".into(),
+                kind: ModKind::Mission,
+                relative_root: PathBuf::new(),
+                byte_size: 8192,
+                file_count: 4,
+                selected_by_default: true,
+                metadata: VariantMetadata::Mission {
+                    mission_blks: vec!["a.blk".into(), "b.blk".into(), "c.blk".into()],
+                    has_loc_csv: true,
+                    has_custom_content: false,
+                    file_count: 4,
+                },
+            }],
+            mutually_exclusive: false,
+        },
+        warnings: vec![],
+        total_files: 4,
+        total_bytes: 8192,
+    };
+    assert!(!needs_confirmation_sheet(&mission_plan));
+    let mission_sess = ImportSession::from_ready(mission_plan, true).unwrap();
+    assert_eq!(mission_sess.kind, ModKind::Mission);
+    assert_eq!(mission_sess.ordered_selected_ids(), vec!["m1"]);
+}
+
+fn setup_mock_wt_dir(wt_root: &Path, version: Option<&str>) {
+    fs::create_dir_all(wt_root.join("win64")).unwrap();
+    fs::create_dir_all(wt_root.join("content")).unwrap();
+    fs::write(wt_root.join("win64/aces.exe"), b"MOCK_ACES").unwrap();
+    fs::write(
+        wt_root.join("config.blk"),
+        "sound{\n  enable_mod:b=no\n}\ndebug{\n  testLocalization:b=no\n}\n",
+    )
+    .unwrap();
+    if let Some(ver) = version {
+        fs::write(wt_root.join("content/pkg_main.ver"), ver).unwrap();
+    }
+}
+
+fn write_file(path: &Path, contents: &[u8]) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(path, contents).unwrap();
+}
+
+#[gpui::test]
+fn home_hero_omits_path_shows_version_only_and_renders_3x2_grid(cx: &mut TestAppContext) {
+    let temp = TempDir::new().unwrap();
+    let wt_with_ver = temp.path().join("SteamLibrary/common/War Thunder");
+    setup_mock_wt_dir(&wt_with_ver, Some("2.63.0.21"));
+
+    let wt_no_ver = temp.path().join("NoVersionWT");
+    setup_mock_wt_dir(&wt_no_ver, None);
+
+    let paths = DataPaths::from_root(temp.path().join("WT-Wingman-Data"));
+    let initial_store = open_idle_store(paths);
+
+    let store = cx.update(|cx| {
+        gpui_material::init(build_theme(WindowAppearance::Light), cx);
+        apply_locale(AppLocale::ZhCn, cx);
+        let entity = cx.new(|_| initial_store);
+        entity
+            .update(cx, |s, cx| s.set_game_dir(wt_with_ver.clone(), cx))
+            .unwrap();
+        entity
+    });
+
+    let store_for_window = store.clone();
+    let (handle, _) = cx.open_material_window(WindowOptions::default(), move |window, cx| {
+        cx.new(|cx| AppShell::new(store_for_window, window, cx))
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+
+        // 1. Version pill renders ONLY "v2.63.0.21" (no Steam / Gaijin / Epic / 手动 prefix)
+        let ver_node = window.find("home-hero-version-text");
+        assert_eq!(ver_node.value(), Some("v2.63.0.21"));
+        assert_eq!(ver_node.label(), Some("v2.63.0.21"));
+
+        // 2. Auto-detect / settings buttons hidden once game_dir is set, and NO path shown on Home
+        assert!(window.try_find("home-auto-detect-btn").is_none());
+        assert!(window.try_find("home-open-settings-btn").is_none());
+        for el in window.elements() {
+            for txt in [el.label(), el.value()].into_iter().flatten() {
+                for forbidden in ["SteamLibrary", "Steam ·", "Gaijin ·", "Epic ·", "手动 ·"] {
+                    assert!(
+                        !txt.contains(forbidden),
+                        "Home view must not display `{forbidden}`; found `{txt}`"
+                    );
+                }
+            }
+        }
+
+        // 3. All 6 category summary cards exist in a 3x2 grid
+        let skins = window.find("home-cat-skins").bounds();
+        let sounds = window.find("home-cat-sounds").bounds();
+        let sights = window.find("home-cat-sights").bounds();
+        let loc = window.find("home-cat-loc").bounds();
+        let hangars = window.find("home-cat-hangars").bounds();
+        let missions = window.find("home-cat-missions").bounds();
+
+        assert_eq!(skins.origin.y, sounds.origin.y);
+        assert_eq!(sounds.origin.y, sights.origin.y);
+        assert_eq!(loc.origin.y, hangars.origin.y);
+        assert_eq!(hangars.origin.y, missions.origin.y);
+        assert!(loc.origin.y > skins.origin.y);
+
+        // 4. config.blk card includes hangarBlk row (Default when unset, filename when set)
+        assert_eq!(
+            window.find("home-flag-hangar-label").value(),
+            Some("hangarBlk")
+        );
+        assert!(
+            matches!(
+                window.find("home-flag-hangar-value").value(),
+                Some("默认" | "Default")
+            ),
+            "expected muted Default/默认 pill when hangarBlk is unset, got {:?}",
+            window.find("home-flag-hangar-value").value()
+        );
+
+        // Update config.blk with an active hangarBlk -> Home card renders the exact .blk filename
+        fs::write(
+            wt_with_ver.join("config.blk"),
+            "hangarBlk:t=\"island_block_v2.blk\"\nsound{\n  enable_mod:b=no\n}\ndebug{\n  testLocalization:b=no\n}\n",
+        )
+        .unwrap();
+        store.update(cx, |s, cx| s.refresh_environment(cx));
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("home-flag-hangar-value").value(),
+            Some("island_block_v2.blk")
+        );
+
+        // 5. Clicking Hangars card navigates to Manage on Hangars tab
+        window.click("home-cat-hangars", cx);
+        window.render_frame(cx);
+        let hangar_tab = window.find((ElementId::from("manage-category-group"), "hangars"));
+        assert!(
+            hangar_tab.checked() == Some(true) || hangar_tab.selected() == Some(true),
+            "expected Hangars tab to be active after clicking home-cat-hangars"
+        );
+
+        // Switch back to Home and point to a game dir without a version -> pill omitted cleanly
+        window.click("sidebar-item-home", cx);
+        store
+            .update(cx, |s, cx| s.set_game_dir(wt_no_ver.clone(), cx))
+            .unwrap();
+        window.render_frame(cx);
+        assert!(
+            window.try_find("home-hero-version-text").is_none(),
+            "version pill must be omitted cleanly when version is None"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui::test]
+fn manage_six_tabs_hangar_and_mission_cards_and_toggling(cx: &mut TestAppContext) {
+    let temp = TempDir::new().unwrap();
+
+    // Build two real Hangar source folders (one basic, one with custom content/pkg_local assets)
+    let hangar1_dir = temp.path().join("Testsite");
+    write_file(
+        &hangar1_dir.join("testsite_hangar.blk"),
+        b"hangarMission:t=\"testsite_hangar_mission.blk\"\ncameraPlanes:p2=1,13000\n",
+    );
+    write_file(
+        &hangar1_dir.join("testsite_hangar_mission.blk"),
+        b"selected_tag:t=\"\"\nmission_settings{\n  mission{\n    type:t=\"singleMission\"\n  }\n}\n",
+    );
+
+    let hangar2_dir = temp.path().join("BlockIsland");
+    write_file(
+        &hangar2_dir.join("island_block_v2.blk"),
+        b"objectSphereDefaultScreenAspectRatio:r=1.77\nadditionalHangarCameraBias:r=0.13\n",
+    );
+    write_file(
+        &hangar2_dir.join("content/pkg_local/levels/island.blk"),
+        b"customLevelMap:t=\"levels\\island.jpg\"\n",
+    );
+    write_file(
+        &hangar2_dir.join("content/pkg_local/levels/island.bin"),
+        b"LEVELBIN",
+    );
+
+    // Build two real Mission source folders (one single .blk, one multi .blk + usr_*.csv loc)
+    let mission1_dir = temp.path().join("SoloMission");
+    write_file(
+        &mission1_dir.join("UserMissions/solo_test.blk"),
+        b"selected_tag:t=\"\"\nmission_settings{\n  mission{\n    type:t=\"singleMission\"\n  }\n}\n",
+    );
+
+    let mission2_dir = temp.path().join("TankPolygon");
+    write_file(
+        &mission2_dir.join("TankPolygon/tp_a.blk"),
+        b"selected_tag:t=\"\"\nmission_settings{\n  mission{\n    type:t=\"singleMission\"\n  }\n}\n",
+    );
+    write_file(
+        &mission2_dir.join("TankPolygon/tp_b.blk"),
+        b"selected_tag:t=\"\"\nmission_settings{\n  mission{\n    type:t=\"singleMission\"\n  }\n}\n",
+    );
+    write_file(
+        &mission2_dir.join("TankPolygon/usr_tp.csv"),
+        b"\"<ID|readonly|noverify>\";\"<English>\"\r\n\"missions/tp\";\"Tank Polygon\"\r\n",
+    );
+
+    let paths = DataPaths::from_root(temp.path().join("WT-Wingman-Data"));
+    let initial_store = open_idle_store(paths);
+
+    let (store, h1_id, h2_id, m1_id, m2_id) = cx.update(|cx| {
+        gpui_material::init(build_theme(WindowAppearance::Dark), cx);
+        apply_locale(AppLocale::ZhCn, cx);
+        let entity = cx.new(|_| initial_store);
+
+        let ps = entity
+            .update(cx, |s, cx| s.create_playset("陆战机库方案", cx))
+            .unwrap();
+        entity
+            .update(cx, |s, cx| s.switch_playset_sync(Some(ps.id.clone()), cx))
+            .unwrap();
+        entity.update(cx, |s, cx| s.set_manage_playset_id(Some(ps.id.clone()), cx));
+
+        let core = entity.read(cx).core_handle();
+        let opts = CommitImportOptions {
+            enable_in_active_playset: false,
+            ..Default::default()
+        };
+
+        let p_h1 = sniff_on_core(&core, &hangar1_dir).unwrap();
+        let (r_h1, _) = commit_import_on_core(&core, &p_h1, vec![], opts.clone());
+        let h1_id = r_h1.unwrap().import_report.imported[0].id().to_owned();
+
+        let p_h2 = sniff_on_core(&core, &hangar2_dir).unwrap();
+        let (r_h2, _) = commit_import_on_core(&core, &p_h2, vec![], opts.clone());
+        let h2_id = r_h2.unwrap().import_report.imported[0].id().to_owned();
+
+        let p_m1 = sniff_on_core(&core, &mission1_dir).unwrap();
+        let (r_m1, _) = commit_import_on_core(&core, &p_m1, vec![], opts.clone());
+        let m1_id = r_m1.unwrap().import_report.imported[0].id().to_owned();
+
+        let p_m2 = sniff_on_core(&core, &mission2_dir).unwrap();
+        let (r_m2, snap) = commit_import_on_core(&core, &p_m2, vec![], opts);
+        let m2_id = r_m2.unwrap().import_report.imported[0].id().to_owned();
+
+        entity.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+        (entity, h1_id, h2_id, m1_id, m2_id)
+    });
+
+    let store_for_window = store.clone();
+    let (handle, _) = cx.open_material_window(WindowOptions::default(), move |window, cx| {
+        cx.new(|cx| AppShell::new(store_for_window, window, cx))
+    });
+
+    // 1. Navigate to Manage and verify all 6 tabs exist
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("sidebar-item-manage", cx);
+        window.render_frame(cx);
+
+        for tab_id in [
+            "skins",
+            "sounds",
+            "sights",
+            "localization",
+            "hangars",
+            "missions",
+        ] {
+            assert!(
+                window
+                    .try_find((ElementId::from("manage-category-group"), tab_id))
+                    .is_some(),
+                "expected Manage tab `{tab_id}` to exist"
+            );
+        }
+
+        // Switch to Hangars tab & verify both Hangar cards exist
+        window.click((ElementId::from("manage-category-group"), "hangars"), cx);
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find(SharedString::from(format!("hangar-card-{h1_id}")))
+                .is_some()
+        );
+        assert!(
+            window
+                .try_find(SharedString::from(format!("hangar-card-{h2_id}")))
+                .is_some()
+        );
+
+        // Toggle Hangar 1 ON via its Switch
+        window.click(SharedString::from(format!("mod-switch-{h1_id}")), cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let snap = store.read(cx).snapshot().clone();
+        assert_eq!(snap.hangars.enabled_count, 1);
+        assert_eq!(
+            snap.hangars.active_hangar_id.as_deref(),
+            Some(h1_id.as_str())
+        );
+
+        // Toggle Hangar 2 ON -> single-active hangar switches cleanly from h1 to h2
+        window.click(SharedString::from(format!("mod-switch-{h2_id}")), cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let snap = store.read(cx).snapshot().clone();
+        assert_eq!(snap.hangars.enabled_count, 1);
+        assert_eq!(
+            snap.hangars.active_hangar_id.as_deref(),
+            Some(h2_id.as_str())
+        );
+
+        // Navigate back to Home and click Missions category card -> lands on Missions tab
+        window.click("sidebar-item-home", cx);
+        window.render_frame(cx);
+        window.click("home-cat-missions", cx);
+        window.render_frame(cx);
+        let mission_tab = window.find((ElementId::from("manage-category-group"), "missions"));
+        assert!(
+            mission_tab.checked() == Some(true) || mission_tab.selected() == Some(true),
+            "expected Missions tab to be active after clicking home-cat-missions"
+        );
+        assert!(
+            window
+                .try_find(SharedString::from(format!("mission-card-{m1_id}")))
+                .is_some()
+        );
+        assert!(
+            window
+                .try_find(SharedString::from(format!("mission-card-{m2_id}")))
+                .is_some()
+        );
+
+        // Toggle Mission 1 ON
+        window.click(SharedString::from(format!("mod-switch-{m1_id}")), cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(store.read(cx).snapshot().missions.enabled_count, 1);
+
+        // Toggle Mission 2 ON (multi-select: both missions enabled simultaneously)
+        window.click(SharedString::from(format!("mod-switch-{m2_id}")), cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let snap = store.read(cx).snapshot().clone();
+        assert_eq!(snap.missions.enabled_count, 2);
+        assert_eq!(snap.overview.missions_enabled, 2);
+        assert_eq!(snap.overview.missions_total, 2);
+    })
+    .unwrap();
+}
+
+#[test]
+fn hero_card_palette_distinguishes_light_green_running_and_idle_states() {
+    assert_eq!(
+        hero_card_idle_color_roles(true),
+        (ColorRole::PrimaryContainer, ColorRole::OnPrimaryContainer)
+    );
+    assert_eq!(
+        hero_card_idle_color_roles(false),
+        (ColorRole::SurfaceContainerHigh, ColorRole::OnSurface)
+    );
+
+    for (appearance, expected_bg_argb, expected_fg_argb, min_lightness) in [
+        (
+            WindowAppearance::Light,
+            RUNNING_HERO_CONTAINER_LIGHT_ARGB,
+            RUNNING_HERO_CONTENT_LIGHT_ARGB,
+            0.75,
+        ),
+        (
+            WindowAppearance::Dark,
+            RUNNING_HERO_CONTAINER_DARK_ARGB,
+            RUNNING_HERO_CONTENT_DARK_ARGB,
+            0.55,
+        ),
+    ] {
+        let theme = build_theme(appearance);
+        let running = hero_card_palette_for_theme(true, true, &theme);
+        let idle_configured = hero_card_palette_for_theme(false, true, &theme);
+        let idle_unconfigured = hero_card_palette_for_theme(false, false, &theme);
+
+        let expected_bg = argb_hsla(expected_bg_argb);
+        let expected_content = argb_hsla(expected_fg_argb);
+        assert_eq!(
+            running.container, expected_bg,
+            "running hero in {appearance:?} must use the soft sage light-green container"
+        );
+        assert_eq!(
+            running.content, expected_content,
+            "running hero in {appearance:?} must use deep forest charcoal foreground"
+        );
+        assert_eq!(running.version_pill_bg, expected_content.opacity(0.14));
+        assert_eq!(running.version_pill_fg, expected_content);
+        assert!(
+            running.container.l > min_lightness,
+            "running hero in {appearance:?} must stay clearly light green (l > {min_lightness}), got l={}",
+            running.container.l
+        );
+        assert!(
+            running.container.s < 0.35,
+            "running hero in {appearance:?} must be soft and low-saturation (s < 0.35), got s={}",
+            running.container.s
+        );
+
+        let [_, r, g, b] = expected_bg_argb.to_be_bytes();
+        assert!(
+            g > r && g > b,
+            "running hero color in {appearance:?} must be green-dominant, got rgb({r},{g},{b})"
+        );
+        assert_ne!(
+            running.container, idle_configured.container,
+            "running hero must differ from idle configured"
+        );
+        assert_ne!(
+            running.container, idle_unconfigured.container,
+            "running hero must differ from idle unconfigured"
+        );
+    }
+}
+
+fn assert_home_hero_running_state_rendering(cx: &mut TestAppContext, appearance: WindowAppearance) {
+    let temp = TempDir::new().unwrap();
+    let wt_dir = temp.path().join("War Thunder");
+    setup_mock_wt_dir(&wt_dir, Some("2.63.0.21"));
+
+    let paths = DataPaths::from_root(temp.path().join("WT-Wingman-Data"));
+    let initial_store = open_idle_store(paths);
+
+    let store = cx.update(|cx| {
+        gpui_material::init(build_theme(appearance), cx);
+        apply_locale(AppLocale::ZhCn, cx);
+        let entity = cx.new(|_| initial_store);
+        entity
+            .update(cx, |s, cx| s.set_game_dir(wt_dir.clone(), cx))
+            .unwrap();
+        entity
+    });
+
+    let store_for_window = store.clone();
+    let (handle, _) = cx.open_material_window(WindowOptions::default(), move |window, cx| {
+        cx.new(|cx| AppShell::new(store_for_window, window, cx))
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        // 1. Force idle state (`game_running == false`) and inspect painted Hero Card background
+        store.update(cx, |s, cx| {
+            let mut snap = s.snapshot().clone();
+            let mut ov = (*snap.overview).clone();
+            ov.game_running = false;
+            ov.running_processes.clear();
+            snap.overview = Arc::new(ov);
+            snap.revision += 1;
+            s.apply_snapshot(snap, cx);
+        });
+        window.render_frame(cx);
+
+        assert!(
+            window.try_find("home-game-running-banner").is_none(),
+            "idle Home must not render a running-game warning banner"
+        );
+        let idle_expected = hero_card_palette(false, true, window, cx).container;
+        let running_expected = hero_card_palette(true, true, window, cx).container;
+        assert_ne!(idle_expected, running_expected);
+
+        let hero_idle_bounds = window.find("home-hero-card").bounds();
+        let idle_quads = painted_quads(window);
+        assert!(
+            idle_quads
+                .iter()
+                .any(|q| q.background == idle_expected.into()),
+            "expected idle Hero Card ({hero_idle_bounds:?}) to paint PrimaryContainer in {appearance:?}"
+        );
+        assert!(
+            !idle_quads
+                .iter()
+                .any(|q| q.background == running_expected.into()),
+            "idle Home must not paint light-green running hero background in {appearance:?}"
+        );
+        assert_ne!(
+            window.find("home-playset-menu-trigger").disabled(),
+            Some(true),
+            "idle Home playset trigger must be enabled"
+        );
+
+        // 2. Flip to running state (`game_running == true`) and verify:
+        //    - NO warning banner is rendered
+        //    - Hero Card switches to fresh light green
+        //    - Home Playset dropdown trigger is greyed out / disabled and cannot be opened
+        //    - Version pill remains crisp & visible inside the Hero Card
+        store.update(cx, |s, cx| {
+            let mut snap = s.snapshot().clone();
+            let mut ov = (*snap.overview).clone();
+            ov.game_running = true;
+            ov.running_processes = vec!["aces.exe".into()];
+            snap.overview = Arc::new(ov);
+            snap.revision += 1;
+            s.apply_snapshot(snap, cx);
+        });
+        window.render_frame(cx);
+
+        assert!(
+            window.try_find("home-game-running-banner").is_none(),
+            "running Home must NOT render any running-game warning banner"
+        );
+        for el in window.elements() {
+            for txt in [el.label(), el.value()].into_iter().flatten() {
+                assert!(
+                    !txt.contains("War Thunder 正在运行") && !txt.contains("War Thunder is running"),
+                    "Home must not render running warning banner copy; found `{txt}`"
+                );
+            }
+        }
+
+        let running_quads = painted_quads(window);
+        assert!(
+            running_quads
+                .iter()
+                .any(|q| q.background == running_expected.into()),
+            "expected running Hero Card to paint light-green running background in {appearance:?}"
+        );
+
+        let home_trigger = window.find("home-playset-menu-trigger");
+        assert_eq!(
+            home_trigger.disabled(),
+            Some(true),
+            "Home playset dropdown trigger must be disabled while War Thunder is running"
+        );
+        assert!(
+            window.try_find("home-playset-menu-vanilla").is_none(),
+            "disabled Home playset menu must stay closed"
+        );
+
+        assert_eq!(window.find("home-hero-version-text").value(), Some("v2.63.0.21"));
+        assert!(
+            window
+                .find("home-playset-menu-trigger-label")
+                .bounds()
+                .size
+                .width
+                > px(30.)
+        );
+    })
+    .unwrap();
+}
+
+#[gpui::test]
+fn home_hero_reflects_game_running_color_without_warning_banner_light(cx: &mut TestAppContext) {
+    assert_home_hero_running_state_rendering(cx, WindowAppearance::Light);
+}
+
+#[gpui::test]
+fn home_hero_reflects_game_running_color_without_warning_banner_dark(cx: &mut TestAppContext) {
+    assert_home_hero_running_state_rendering(cx, WindowAppearance::Dark);
+}
+
+#[derive(Clone, Default)]
+struct TestToggleProcessChecker {
+    running: Arc<Mutex<Vec<String>>>,
+}
+
+impl TestToggleProcessChecker {
+    fn set_running(&self, procs: &[&str]) {
+        *self.running.lock().unwrap() = procs.iter().map(|s| (*s).to_owned()).collect();
+    }
+}
+
+impl wingman_sys::ProcessChecker for TestToggleProcessChecker {
+    fn running_processes_matching(&self, names: &[&str]) -> Vec<wingman_sys::RunningProcess> {
+        self.running
+            .lock()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| names.iter().any(|n| n.eq_ignore_ascii_case(p)))
+            .map(|(idx, p)| wingman_sys::RunningProcess {
+                pid: 2000 + idx as u32,
+                name: p.clone(),
+            })
+            .collect()
+    }
+}
+
+#[gpui::test]
+fn manage_locks_active_playset_and_unlocks_other_playsets_while_game_running(
+    cx: &mut TestAppContext,
+) {
+    let temp = TempDir::new().unwrap();
+    let wt_dir = temp.path().join("War Thunder");
+    setup_mock_wt_dir(&wt_dir, Some("2.63.0.21"));
+
+    // Prepare two skins and two conflicting sound mods
+    let skin1_dir = temp.path().join("SkinAlpha");
+    write_file(
+        &skin1_dir.join("j_35d.blk"),
+        b"name:t=\"user\"\nreplace_tex{\n from:t=\"a*\"\n to:t=\"a.dds\"\n}\n",
+    );
+    write_file(&skin1_dir.join("a.dds"), b"SKIN1");
+
+    let skin2_dir = temp.path().join("SkinBeta");
+    write_file(
+        &skin2_dir.join("f_16a.blk"),
+        b"name:t=\"user\"\nreplace_tex{\n from:t=\"b*\"\n to:t=\"b.dds\"\n}\n",
+    );
+    write_file(&skin2_dir.join("b.dds"), b"SKIN2");
+
+    let snd1_dir = temp.path().join("SoundOne");
+    write_file(&snd1_dir.join("aircraft_gui.bank"), b"SND1_BYTES");
+    let snd2_dir = temp.path().join("SoundTwo");
+    write_file(&snd2_dir.join("aircraft_gui.bank"), b"SND2_BYTES_LONGER");
+
+    let checker = TestToggleProcessChecker::default();
+    let paths = DataPaths::from_root(temp.path().join("WT-Wingman-Data"));
+    let initial_store =
+        AppStore::open_paths_with_process_checker(paths, Arc::new(checker.clone())).unwrap();
+
+    let (store, ps_active_id, ps_other_id, skin1_id, skin2_id, snd1_id, snd2_id) =
+        cx.update(|cx| {
+            gpui_material::init(build_theme(WindowAppearance::Dark), cx);
+            apply_locale(AppLocale::ZhCn, cx);
+            let entity = cx.new(|_| initial_store);
+            entity
+                .update(cx, |s, cx| s.set_game_dir(wt_dir.clone(), cx))
+                .unwrap();
+            entity
+                .update(cx, |s, cx| {
+                    s.set_deploy_strategy(DeployStrategy::AlwaysCopy, cx)
+                })
+                .unwrap();
+
+            let p1 = entity
+                .update(cx, |s, cx| s.create_playset("陆战主力", cx))
+                .unwrap();
+            let p2 = entity
+                .update(cx, |s, cx| s.create_playset("空战备用", cx))
+                .unwrap();
+            entity
+                .update(cx, |s, cx| s.switch_playset_sync(Some(p1.id.clone()), cx))
+                .unwrap();
+            entity.update(cx, |s, cx| s.set_manage_playset_id(Some(p1.id.clone()), cx));
+
+            let core = entity.read(cx).core_handle();
+            let enable_opts = CommitImportOptions {
+                enable_in_active_playset: true,
+                ..Default::default()
+            };
+            let lib_only_opts = CommitImportOptions {
+                enable_in_active_playset: false,
+                ..Default::default()
+            };
+
+            let p_s1 = sniff_on_core(&core, &skin1_dir).unwrap();
+            let (r_s1, _) = commit_import_on_core(&core, &p_s1, vec![], enable_opts.clone());
+            let skin1_id = r_s1.unwrap().import_report.imported[0].id().to_owned();
+
+            let p_s2 = sniff_on_core(&core, &skin2_dir).unwrap();
+            let (r_s2, _) = commit_import_on_core(&core, &p_s2, vec![], lib_only_opts);
+            let skin2_id = r_s2.unwrap().import_report.imported[0].id().to_owned();
+
+            let p_a1 = sniff_on_core(&core, &snd1_dir).unwrap();
+            let (r_a1, _) = commit_import_on_core(&core, &p_a1, vec![], enable_opts.clone());
+            let snd1_id = r_a1.unwrap().import_report.imported[0].id().to_owned();
+
+            let p_a2 = sniff_on_core(&core, &snd2_dir).unwrap();
+            let (r_a2, snap) = commit_import_on_core(&core, &p_a2, vec![], enable_opts);
+            let snd2_id = r_a2.unwrap().import_report.imported[0].id().to_owned();
+
+            entity.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+            (entity, p1.id, p2.id, skin1_id, skin2_id, snd1_id, snd2_id)
+        });
+
+    let store_for_window = store.clone();
+    let (handle, _) = cx.open_material_window(WindowOptions::default(), move |window, cx| {
+        cx.new(|cx| AppShell::new(store_for_window, window, cx))
+    });
+
+    // Simulate War Thunder starting up!
+    checker.set_running(&["aces.exe"]);
+    cx.update(|cx| {
+        store.update(cx, |s, cx| s.refresh_environment(cx));
+    });
+
+    // 1. Verify Home playset trigger is disabled, then go to Manage and verify active playset is LOCKED
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("home-playset-menu-trigger").disabled(),
+            Some(true),
+            "Home playset dropdown must be disabled while running"
+        );
+
+        // Navigate to Manage (currently viewing active playset `陆战主力`)
+        window.click("sidebar-item-manage", cx);
+        window.render_frame(cx);
+
+        assert!(
+            window
+                .try_find("manage-playset-menu-trigger-lock")
+                .is_none(),
+            "Manage playset trigger must NOT render a lock icon"
+        );
+        assert_ne!(
+            window.find("manage-playset-menu-trigger").disabled(),
+            Some(true),
+            "Manage playset dropdown must remain selectable while running"
+        );
+
+        // All Skins controls on locked active playset are disabled
+        assert_eq!(
+            window
+                .find(SharedString::from(format!("mod-switch-{skin1_id}")))
+                .disabled(),
+            Some(true)
+        );
+        assert_eq!(
+            window
+                .find(SharedString::from(format!("mod-switch-{skin2_id}")))
+                .disabled(),
+            Some(true)
+        );
+        assert_eq!(
+            window
+                .find(SharedString::from(format!("mod-del-{skin1_id}")))
+                .disabled(),
+            Some(true)
+        );
+        assert_eq!(
+            window
+                .find(SharedString::from(format!("mod-del-{skin2_id}")))
+                .disabled(),
+            Some(true)
+        );
+
+        // Sounds tab: switches & delete buttons are disabled on locked playset, no conflict banner
+        window.click((ElementId::from("manage-category-group"), "sounds"), cx);
+        window.render_frame(cx);
+        assert!(window.try_find("sounds-conflict-banner").is_none());
+        assert_eq!(
+            window
+                .find(SharedString::from(format!("mod-switch-{snd1_id}")))
+                .disabled(),
+            Some(true)
+        );
+        assert_eq!(
+            window
+                .find(SharedString::from(format!("mod-del-{snd1_id}")))
+                .disabled(),
+            Some(true)
+        );
+        assert!(
+            store
+                .update(cx, |s, cx| s
+                    .reorder_sound_in_manage_playset(&snd2_id, 0, cx))
+                .is_err(),
+            "reordering sounds on locked active playset must fail while War Thunder runs"
+        );
+
+        // Open Manage playset dropdown: active playset has its delete button disabled (no lock
+        // icon), while non-active playset remains deletable and selectable!
+        window.click("manage-playset-menu-trigger", cx);
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find(SharedString::from(format!(
+                    "manage-playset-menu-lock-{ps_active_id}"
+                )))
+                .is_none(),
+            "running active playset row must NOT render a lock icon in Manage dropdown"
+        );
+        let del_active = window.find(SharedString::from(format!(
+            "manage-playset-menu-del-{ps_active_id}"
+        )));
+        let del_other = window.find(SharedString::from(format!(
+            "manage-playset-menu-del-{ps_other_id}"
+        )));
+        assert_eq!(
+            del_active.disabled(),
+            Some(true),
+            "running active playset delete button must be disabled"
+        );
+        assert_ne!(
+            del_other.disabled(),
+            Some(true),
+            "non-active playset delete button must remain enabled"
+        );
+        assert_eq!(
+            del_active.bounds().size,
+            del_other.bounds().size,
+            "disabled and enabled trash buttons must have identical dimensions"
+        );
+        assert_eq!(
+            del_active.bounds().origin.x,
+            del_other.bounds().origin.x,
+            "disabled and enabled trash buttons must align on the exact same vertical axis"
+        );
+
+        // Select non-active playset `空战备用` in Manage -> unlocks all editing controls without deploying!
+        window.click(
+            SharedString::from(format!("manage-playset-menu-ps-{ps_other_id}")),
+            cx,
+        );
+        window.render_frame(cx);
+
+        assert_eq!(
+            store.read(cx).manage_playset_id(),
+            Some(ps_other_id.as_str())
+        );
+        assert_eq!(
+            store
+                .read(cx)
+                .snapshot()
+                .overview
+                .active_playset_id
+                .as_deref(),
+            Some(ps_active_id.as_str()),
+            "deployed active_playset_id must remain unchanged"
+        );
+        assert_ne!(
+            window
+                .find(SharedString::from(format!("mod-switch-{snd1_id}")))
+                .disabled(),
+            Some(true),
+            "sound switches must unlock on non-active playset"
+        );
+
+        // Enable snd1 in non-active playset `空战备用`
+        window.click(SharedString::from(format!("mod-switch-{snd1_id}")), cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    // Enable snd2 in non-active playset `空战备用`
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(store.read(cx).manage_snapshot().sounds.enabled_count, 1);
+        window.click(SharedString::from(format!("mod-switch-{snd2_id}")), cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    // Reorder snd2 up above snd1 in non-active playset `空战备用` -> succeeds while game runs!
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(store.read(cx).manage_snapshot().sounds.enabled_count, 2);
+        let rep = store
+            .update(cx, |s, cx| {
+                s.reorder_sound_in_manage_playset(&snd2_id, 0, cx)
+            })
+            .unwrap();
+        assert!(
+            rep.is_none(),
+            "reordering sounds on inactive playset must only save settings.toml"
+        );
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let m_snap = store.read(cx).manage_snapshot().clone();
+        assert_eq!(m_snap.sounds.items[0].record.id, snd2_id);
+        assert_eq!(m_snap.sounds.items[0].priority_index, Some(0));
+
+        // Verify <WT_ROOT>/sound/mod/aircraft_gui.bank STILL belongs to active playset's snd1!
+        assert_eq!(
+            fs::read(wt_dir.join("sound/mod/aircraft_gui.bank")).unwrap(),
+            b"SND1_BYTES"
+        );
+
+        // Check Skins tab on non-active playset: skin2 (inactive in running playset) has enabled
+        // delete button, whereas skin1 (currently deployed in running playset) has disabled delete.
+        window.click((ElementId::from("manage-category-group"), "skins"), cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window
+                .find(SharedString::from(format!("mod-del-{skin1_id}")))
+                .disabled(),
+            Some(true)
+        );
+        assert_ne!(
+            window
+                .find(SharedString::from(format!("mod-del-{skin2_id}")))
+                .disabled(),
+            Some(true)
+        );
+    })
+    .unwrap();
+
+    // Game exits (`true -> false`): Manage keeps its independent editing selection (`ps_other_id`),
+    // and switching Manage back to `ps_active_id` shows all controls unlocked again!
+    checker.set_running(&[]);
+    cx.update(|cx| {
+        store.update(cx, |s, cx| s.refresh_environment(cx));
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            store.read(cx).manage_playset_id(),
+            Some(ps_other_id.as_str()),
+            "exiting the game must keep Manage's independent playset selection untouched"
+        );
+        assert_eq!(
+            store
+                .read(cx)
+                .snapshot()
+                .overview
+                .active_playset_id
+                .as_deref(),
+            Some(ps_active_id.as_str())
+        );
+
+        // Manually switch Manage back to `ps_active_id` -> controls are now unlocked!
+        window.click("manage-playset-menu-trigger", cx);
+        window.render_frame(cx);
+        window.click(
+            SharedString::from(format!("manage-playset-menu-ps-{ps_active_id}")),
+            cx,
+        );
+        window.render_frame(cx);
+        assert_eq!(
+            store.read(cx).manage_playset_id(),
+            Some(ps_active_id.as_str())
+        );
+        assert_ne!(
+            window
+                .find(SharedString::from(format!("mod-switch-{skin1_id}")))
+                .disabled(),
+            Some(true)
+        );
+
+        // Return to Home: playset dropdown is enabled again!
+        window.click("sidebar-item-home", cx);
+        window.render_frame(cx);
+        assert_ne!(
+            window.find("home-playset-menu-trigger").disabled(),
+            Some(true)
+        );
+    })
+    .unwrap();
+}
+
+#[gpui::test]
+fn playset_menu_fixed_width_and_edge_alignment_on_home_and_manage(cx: &mut TestAppContext) {
+    let temp = TempDir::new().unwrap();
+    let paths = DataPaths::from_root(temp.path().join("WT-Wingman-Data"));
+    let initial_store = open_idle_store(paths);
+
+    let (store, long_ps_id) = cx.update(|cx| {
+        gpui_material::init(build_theme(WindowAppearance::Light), cx);
+        set_reduce_motion_preference(ReduceMotionPreference::Reduce, cx);
+        apply_locale(AppLocale::ZhCn, cx);
+        let entity = cx.new(|_| initial_store);
+        let _short = entity
+            .update(cx, |s, cx| s.create_playset("P1", cx))
+            .unwrap();
+        let long = entity
+            .update(cx, |s, cx| {
+                s.create_playset("超级无敌非常长的陆战综合语音涂装配置方案名称", cx)
+            })
+            .unwrap();
+        (entity, long.id)
+    });
+
+    let store_for_window = store.clone();
+    let (handle, _) = cx.open_material_window(WindowOptions::default(), move |window, cx| {
+        cx.new(|cx| AppShell::new(store_for_window, window, cx))
+    });
+
+    let assert_aligned =
+        |trigger: gpui::Bounds<gpui::Pixels>, menu: gpui::Bounds<gpui::Pixels>, ctx: &str| {
+            let tw = f32::from(trigger.size.width);
+            let mw = f32::from(menu.size.width);
+            let tl = f32::from(trigger.left());
+            let ml = f32::from(menu.left());
+            let tr = f32::from(trigger.right());
+            let mr = f32::from(menu.right());
+
+            assert!(
+                (tw - PLAYSET_MENU_WIDTH_PX).abs() <= 1.0,
+                "{ctx}: expected trigger width ~{PLAYSET_MENU_WIDTH_PX}px, got {tw}px"
+            );
+            assert!(
+                (mw - tw).abs() <= 1.0,
+                "{ctx}: expected menu width ({mw}px) == trigger width ({tw}px)"
+            );
+            assert!(
+                (ml - tl).abs() <= 1.0,
+                "{ctx}: expected menu left ({ml}px) == trigger left ({tl}px)"
+            );
+            assert!(
+                (mr - tr).abs() <= 1.0,
+                "{ctx}: expected menu right ({mr}px) == trigger right ({tr}px)"
+            );
+        };
+
+    // 1. Home (Vanilla selected)
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("home-playset-menu-trigger", cx);
+        window.render_frame(cx);
+        let trigger = window.find("home-playset-menu-trigger").bounds();
+        let menu = window.find("menu").bounds();
+        assert_aligned(trigger, menu, "Home (Vanilla)");
+
+        // Select the extra-long playset name on Home and re-verify alignment
+        window.click(
+            SharedString::from(format!("home-playset-menu-ps-{long_ps_id}")),
+            cx,
+        );
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("home-playset-menu-trigger", cx);
+        window.render_frame(cx);
+        let trigger = window.find("home-playset-menu-trigger").bounds();
+        let menu = window.find("menu").bounds();
+        assert_aligned(trigger, menu, "Home (long playset name)");
+
+        // Close Home menu before navigating
+        window.click("home-playset-menu-trigger", cx);
+        window.render_frame(cx);
+
+        // 2. Manage (short & long playset names)
+        window.click("sidebar-item-manage", cx);
+        window.render_frame(cx);
+        window.click("manage-playset-menu-trigger", cx);
+        window.render_frame(cx);
+        let manage_trigger = window.find("manage-playset-menu-trigger").bounds();
+        let manage_menu = window.find("menu").bounds();
+        assert_aligned(manage_trigger, manage_menu, "Manage (initial)");
+
+        // Select extra-long playset name in Manage and verify trigger & popup stay fixed-width aligned
+        window.click(
+            SharedString::from(format!("manage-playset-menu-ps-{long_ps_id}")),
+            cx,
+        );
+        window.render_frame(cx);
+        window.click("manage-playset-menu-trigger", cx);
+        window.render_frame(cx);
+        let manage_trigger_long = window.find("manage-playset-menu-trigger").bounds();
+        let manage_menu_long = window.find("menu").bounds();
+        assert_aligned(
+            manage_trigger_long,
+            manage_menu_long,
+            "Manage (long playset name)",
+        );
+    })
+    .unwrap();
+}
+
+#[gpui::test]
+fn manage_playset_selection_is_decoupled_from_home_when_idle(cx: &mut TestAppContext) {
+    let temp = TempDir::new().unwrap();
+    let wt_dir = temp.path().join("War Thunder");
+    setup_mock_wt_dir(&wt_dir, Some("2.63.0.21"));
+
+    let skin1_dir = temp.path().join("SkinOne");
+    write_file(
+        &skin1_dir.join("j_35d.blk"),
+        b"name:t=\"user\"\nreplace_tex{\n from:t=\"a*\"\n to:t=\"a.dds\"\n}\n",
+    );
+    write_file(&skin1_dir.join("a.dds"), b"SKIN1");
+
+    let skin2_dir = temp.path().join("SkinTwo");
+    write_file(
+        &skin2_dir.join("f_16a.blk"),
+        b"name:t=\"user\"\nreplace_tex{\n from:t=\"b*\"\n to:t=\"b.dds\"\n}\n",
+    );
+    write_file(&skin2_dir.join("b.dds"), b"SKIN2");
+
+    let paths = DataPaths::from_root(temp.path().join("WT-Wingman-Data"));
+    let initial_store = open_idle_store(paths);
+
+    let (store, ps_a_id, ps_b_id, skin1_id, skin2_id) = cx.update(|cx| {
+        gpui_material::init(build_theme(WindowAppearance::Light), cx);
+        set_reduce_motion_preference(ReduceMotionPreference::Reduce, cx);
+        apply_locale(AppLocale::ZhCn, cx);
+        let entity = cx.new(|_| initial_store);
+        entity
+            .update(cx, |s, cx| s.set_game_dir(wt_dir.clone(), cx))
+            .unwrap();
+        entity
+            .update(cx, |s, cx| {
+                s.set_deploy_strategy(DeployStrategy::AlwaysCopy, cx)
+            })
+            .unwrap();
+
+        let p_a = entity
+            .update(cx, |s, cx| s.create_playset("陆战A", cx))
+            .unwrap();
+        let p_b = entity
+            .update(cx, |s, cx| s.create_playset("空战B", cx))
+            .unwrap();
+        entity
+            .update(cx, |s, cx| s.switch_playset_sync(Some(p_a.id.clone()), cx))
+            .unwrap();
+        entity.update(cx, |s, cx| {
+            s.set_manage_playset_id(Some(p_a.id.clone()), cx)
+        });
+
+        let core = entity.read(cx).core_handle();
+        let p_s1 = sniff_on_core(&core, &skin1_dir).unwrap();
+        let (r_s1, _) = commit_import_on_core(
+            &core,
+            &p_s1,
+            vec![],
+            CommitImportOptions {
+                enable_in_active_playset: true,
+                ..Default::default()
+            },
+        );
+        let skin1_id = r_s1.unwrap().import_report.imported[0].id().to_owned();
+
+        let p_s2 = sniff_on_core(&core, &skin2_dir).unwrap();
+        let (r_s2, snap) = commit_import_on_core(
+            &core,
+            &p_s2,
+            vec![],
+            CommitImportOptions {
+                enable_in_active_playset: false,
+                ..Default::default()
+            },
+        );
+        let skin2_id = r_s2.unwrap().import_report.imported[0].id().to_owned();
+        entity.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+
+        (entity, p_a.id, p_b.id, skin1_id, skin2_id)
+    });
+
+    assert!(wt_dir.join("UserSkins").join(&skin1_id).is_dir());
+    assert!(!wt_dir.join("UserSkins").join(&skin2_id).exists());
+
+    let store_for_window = store.clone();
+    let (handle, _) = cx.open_material_window(WindowOptions::default(), move |window, cx| {
+        cx.new(|cx| AppShell::new(store_for_window, window, cx))
+    });
+
+    // 1. In Manage (while game is IDLE!), switch dropdown to `空战B` -> instant 0ms switch,
+    //    Home's active playset stays `陆战A` and <WT_ROOT> is NOT touched!
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("sidebar-item-manage", cx);
+        window.render_frame(cx);
+        window.click("manage-playset-menu-trigger", cx);
+        window.render_frame(cx);
+        window.click(
+            SharedString::from(format!("manage-playset-menu-ps-{ps_b_id}")),
+            cx,
+        );
+        window.render_frame(cx);
+
+        assert_eq!(store.read(cx).manage_playset_id(), Some(ps_b_id.as_str()));
+        assert_eq!(
+            store
+                .read(cx)
+                .snapshot()
+                .overview
+                .active_playset_id
+                .as_deref(),
+            Some(ps_a_id.as_str()),
+            "Manage switch must NEVER modify Home's active_playset_id even when idle"
+        );
+        assert!(wt_dir.join("UserSkins").join(&skin1_id).is_dir());
+
+        // Toggle skin2 ON in `空战B` -> mutates settings.toml only, does NOT deploy skin2 to <WT_ROOT>
+        window.click(SharedString::from(format!("mod-switch-{skin2_id}")), cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(store.read(cx).manage_snapshot().skins.enabled_count, 1);
+        assert!(wt_dir.join("UserSkins").join(&skin1_id).is_dir());
+        assert!(
+            !wt_dir.join("UserSkins").join(&skin2_id).exists(),
+            "editing non-active playset in Manage must NOT deploy to <WT_ROOT>"
+        );
+
+        // 2. Open "+ New Playset" from Manage -> no auto-activate-on-Home checkbox
+        window.click("manage-playset-menu-trigger", cx);
+        window.render_frame(cx);
+        window.click("manage-playset-menu-new", cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("create-playset-dialog").is_some(),
+            "expected create playset dialog to open from Manage"
+        );
+        assert!(
+            window.try_find("create-playset-activate").is_none(),
+            "Manage's New Playset dialog must omit the activate-on-Home checkbox"
+        );
+        window.click("cancel", cx);
+        window.render_frame(cx);
+
+        // 3. Switch Home to Vanilla -> Home updates active_playset_id to None while Manage
+        //    keeps editing `空战B`!
+        window.click("sidebar-item-home", cx);
+        window.render_frame(cx);
+        window.click("home-playset-menu-trigger", cx);
+        window.render_frame(cx);
+        window.click("home-playset-menu-vanilla", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(store.read(cx).snapshot().overview.is_vanilla);
+        assert_eq!(
+            store.read(cx).manage_playset_id(),
+            Some(ps_b_id.as_str()),
+            "switching Home to Vanilla must NOT overwrite Manage's editing playset"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui::test]
+fn sidebar_anchors_settings_at_bottom_in_expanded_and_collapsed_states(cx: &mut TestAppContext) {
+    let temp = TempDir::new().unwrap();
+    let paths = DataPaths::from_root(temp.path().join("WT-Wingman-Data"));
+    let initial_store = open_idle_store(paths);
+
+    let store = cx.update(|cx| {
+        gpui_material::init(build_theme(WindowAppearance::Light), cx);
+        set_reduce_motion_preference(ReduceMotionPreference::Reduce, cx);
+        apply_locale(AppLocale::ZhCn, cx);
+        cx.new(|_| initial_store)
+    });
+
+    let store_for_window = store.clone();
+    let (handle, _) = cx.open_material_window(WindowOptions::default(), move |window, cx| {
+        cx.new(|cx| AppShell::new(store_for_window, window, cx))
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+
+        let assert_layout = |window: &gpui::Window, label: &str| {
+            let home = window.find("sidebar-item-home").bounds();
+            let manage = window.find("sidebar-item-manage").bounds();
+            let settings = window.find("sidebar-item-settings").bounds();
+
+            assert!(
+                manage.origin.y > home.origin.y,
+                "{label}: Manage must appear below Home"
+            );
+            assert!(
+                settings.origin.y > manage.bottom() + px(100.),
+                "{label}: Settings ({:?}) must be anchored at the bottom well below Manage ({:?})",
+                settings.origin.y,
+                manage.bottom()
+            );
+            assert_eq!(
+                settings.origin.x, home.origin.x,
+                "{label}: Settings x must match Home x"
+            );
+            assert_eq!(
+                settings.size.width, home.size.width,
+                "{label}: Settings width must match Home width"
+            );
+        };
+
+        // 1. Expanded sidebar
+        assert_layout(window, "expanded");
+
+        // 2. Collapse sidebar -> Settings stays bottom-anchored & aligned
+        window.click("sidebar-toggle-btn", cx);
+        window.render_frame(cx);
+        assert_layout(window, "collapsed");
+    })
+    .unwrap();
+}
+
+#[gpui::test]
+fn settings_three_sections_and_appearance_persistence_and_live_theme(cx: &mut TestAppContext) {
+    let temp = TempDir::new().unwrap();
+    let data_root = temp.path().join("WT-Wingman-Data");
+    let paths = DataPaths::from_root(data_root.clone());
+    let initial_store = open_idle_store(paths);
+
+    let store = cx.update(|cx| {
+        gpui_material::init(build_theme(WindowAppearance::Light), cx);
+        set_reduce_motion_preference(ReduceMotionPreference::Reduce, cx);
+        apply_locale(AppLocale::ZhCn, cx);
+        cx.new(|_| initial_store)
+    });
+
+    let store_for_window = store.clone();
+    let (handle, _) = cx.open_material_window(WindowOptions::default(), move |window, cx| {
+        cx.new(|cx| AppShell::new(store_for_window, window, cx))
+    });
+
+    let olive_argb = ACCENT_COLOR_PRESETS
+        .iter()
+        .find(|p| p.id == "olive_green")
+        .expect("olive_green preset")
+        .argb;
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("sidebar-item-settings", cx);
+        window.render_frame(cx);
+
+        // 1. Verify exactly 3 consolidated sections exist
+        assert!(window.try_find("settings-directories-section").is_some());
+        assert!(window.try_find("settings-appearance-section").is_some());
+        assert!(window.try_find("settings-general-section").is_some());
+        assert!(window.try_find("settings-game-section").is_none());
+        assert!(window.try_find("settings-library-section").is_none());
+        assert!(window.try_find("settings-deploy-section").is_none());
+
+        // 2. Switch Theme Mode -> Dark -> verify persistence + live Material theme update
+        window.click("settings-theme-mode-tile", cx);
+        window.render_frame(cx);
+        window.click((ElementId::from("settings-theme-mode-tile"), "dark"), cx);
+        window.render_frame(cx);
+        assert_eq!(store.read(cx).theme_mode(), ThemeMode::Dark);
+        assert_eq!(
+            current_material_theme(window, cx).colors.appearance(),
+            Appearance::Dark
+        );
+
+        // Switch Theme Mode -> Light -> verify live update
+        window.click("settings-theme-mode-tile", cx);
+        window.render_frame(cx);
+        window.click((ElementId::from("settings-theme-mode-tile"), "light"), cx);
+        window.render_frame(cx);
+        assert_eq!(store.read(cx).theme_mode(), ThemeMode::Light);
+        assert_eq!(
+            current_material_theme(window, cx).colors.appearance(),
+            Appearance::Light
+        );
+
+        // 3. Click Olive Green accent swatch -> verify persistence + live Primary color update
+        let before_primary = current_material_theme(window, cx)
+            .colors
+            .color(ColorRole::Primary);
+        window.click("settings-accent-olive_green", cx);
+        window.render_frame(cx);
+        assert_eq!(store.read(cx).theme_seed(), olive_argb);
+        let after_primary = current_material_theme(window, cx)
+            .colors
+            .color(ColorRole::Primary);
+        let expected_primary = build_theme_with(
+            ThemeMode::Light,
+            window.appearance(),
+            olive_argb,
+            UiDensity::Standard,
+        )
+        .colors
+        .color(ColorRole::Primary);
+        assert_ne!(before_primary, after_primary);
+        assert_eq!(after_primary, expected_primary);
+
+        // 4. Switch Interface Density -> Compact -> verify persistence + live Material density
+        window.click("settings-ui-density-tile", cx);
+        window.render_frame(cx);
+        window.click((ElementId::from("settings-ui-density-tile"), "compact"), cx);
+        window.render_frame(cx);
+        assert_eq!(store.read(cx).ui_density(), UiDensity::Compact);
+        assert_eq!(
+            current_material_theme(window, cx).layout.density,
+            Density::Compact
+        );
+    })
+    .unwrap();
+
+    // 5. Reopen a brand-new AppStore on disk and verify all 3 appearance settings persisted!
+    let reopened = open_idle_store(DataPaths::from_root(data_root));
+    assert_eq!(reopened.theme_mode(), ThemeMode::Light);
+    assert_eq!(reopened.theme_seed(), olive_argb);
+    assert_eq!(reopened.ui_density(), UiDensity::Compact);
+}
+
+#[gpui::test]
+fn manage_hides_conflict_and_missing_texture_badges_and_home_audio_shows_size(
+    cx: &mut TestAppContext,
+) {
+    let temp = TempDir::new().unwrap();
+
+    // Skin referencing a missing texture file (`missing_wing.dds`)
+    let skin_dir = temp.path().join("BrokenTexSkin");
+    write_file(
+        &skin_dir.join("j_35d.blk"),
+        b"name:t=\"user\"\nreplace_tex{\n from:t=\"a*\"\n to:t=\"present.dds\"\n}\nreplace_tex{\n from:t=\"b*\"\n to:t=\"missing_wing.dds\"\n}\n",
+    );
+    write_file(&skin_dir.join("present.dds"), b"DDS_OK_PAYLOAD");
+
+    // Two conflicting sound mods sharing `aircraft_gui.bank`
+    let snd1_dir = temp.path().join("VoicePackOne");
+    write_file(
+        &snd1_dir.join("aircraft_gui.bank"),
+        b"BANK_ONE_PAYLOAD_12345",
+    );
+    let snd2_dir = temp.path().join("VoicePackTwo");
+    write_file(
+        &snd2_dir.join("aircraft_gui.bank"),
+        b"BANK_TWO_PAYLOAD_67890",
+    );
+
+    let paths = DataPaths::from_root(temp.path().join("WT-Wingman-Data"));
+    let initial_store = open_idle_store(paths);
+
+    let store = cx.update(|cx| {
+        gpui_material::init(build_theme(WindowAppearance::Light), cx);
+        set_reduce_motion_preference(ReduceMotionPreference::Reduce, cx);
+        apply_locale(AppLocale::ZhCn, cx);
+        let entity = cx.new(|_| initial_store);
+
+        let ps = entity
+            .update(cx, |s, cx| s.create_playset("陆战测试方案", cx))
+            .unwrap();
+        entity
+            .update(cx, |s, cx| s.switch_playset_sync(Some(ps.id.clone()), cx))
+            .unwrap();
+        entity.update(cx, |s, cx| s.set_manage_playset_id(Some(ps.id.clone()), cx));
+
+        let core = entity.read(cx).core_handle();
+        let enable_opts = CommitImportOptions {
+            enable_in_active_playset: true,
+            ..Default::default()
+        };
+
+        let p_skin = sniff_on_core(&core, &skin_dir).unwrap();
+        let _ = commit_import_on_core(&core, &p_skin, vec![], enable_opts.clone());
+
+        let p_s1 = sniff_on_core(&core, &snd1_dir).unwrap();
+        let _ = commit_import_on_core(&core, &p_s1, vec![], enable_opts.clone());
+
+        let p_s2 = sniff_on_core(&core, &snd2_dir).unwrap();
+        let (_, snap) = commit_import_on_core(&core, &p_s2, vec![], enable_opts);
+        assert!(
+            !snap.sounds.conflicts.is_empty(),
+            "test setup expects real .bank conflict in backend snapshot"
+        );
+        assert!(
+            snap.skins.items[0].has_missing_textures,
+            "test setup expects real missing_textures in backend snapshot"
+        );
+        entity.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+        entity
+    });
+
+    let store_for_window = store.clone();
+    let (handle, _) = cx.open_material_window(WindowOptions::default(), move |window, cx| {
+        cx.new(|cx| AppShell::new(store_for_window, window, cx))
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+
+        // 1. Home: Audio summary card shows byte size, NEVER red "N 冲突" / "conflicts"
+        let sounds_bytes: u64 = store
+            .read(cx)
+            .snapshot()
+            .sounds
+            .items
+            .iter()
+            .map(|i| i.record.byte_size)
+            .sum();
+        let expected_size = format_bytes(sounds_bytes);
+        let audio_meta = window.find("home-cat-sounds-meta");
+        assert_eq!(
+            audio_meta.value(),
+            Some(expected_size.as_str()),
+            "Home Audio summary card must render formatted byte size `{expected_size}`"
+        );
+        for el in window.elements() {
+            for txt in [el.label(), el.value()].into_iter().flatten() {
+                assert!(
+                    !txt.contains("冲突") && !txt.contains("conflicts"),
+                    "Home must not render sound conflict badge/text; found `{txt}`"
+                );
+            }
+        }
+
+        // 2. Manage -> Skins: NO missing-texture warning badge
+        window.click("sidebar-item-manage", cx);
+        window.render_frame(cx);
+        for el in window.elements() {
+            for txt in [el.label(), el.value()].into_iter().flatten() {
+                assert!(
+                    !txt.contains("缺失") && !txt.contains("missing") && !txt.contains("缺图"),
+                    "Skins card must not display missing-texture badge; found `{txt}`"
+                );
+            }
+        }
+
+        // 3. Manage -> Sounds: NO conflict banner and NO per-row conflict badge
+        window.click((ElementId::from("manage-category-group"), "sounds"), cx);
+        window.render_frame(cx);
+        assert!(window.try_find("sounds-conflict-banner").is_none());
+        for el in window.elements() {
+            for txt in [el.label(), el.value()].into_iter().flatten() {
+                assert!(
+                    !txt.contains("冲突") && !txt.contains("Conflict"),
+                    "Sounds page must not display conflict banner or badges; found `{txt}`"
+                );
+            }
+        }
+    })
+    .unwrap();
+}
+
+#[gpui::test]
+fn manage_grid_cards_have_uniform_fixed_height_and_loc_keeps_stable_order(cx: &mut TestAppContext) {
+    let temp = TempDir::new().unwrap();
+
+    // Two skins with very different metadata lengths
+    let skin_short = temp.path().join("S1");
+    write_file(
+        &skin_short.join("j_35d.blk"),
+        b"name:t=\"user\"\nreplace_tex{\n from:t=\"a*\"\n to:t=\"a.dds\"\n}\n",
+    );
+    write_file(&skin_short.join("a.dds"), b"S1");
+
+    let skin_long = temp
+        .path()
+        .join("SuperLongSkinName_With_Very_Many_Characters_2026_Edition");
+    write_file(
+        &skin_long.join("germ_pzkpfw_VI_ausf_h1_tiger_very_long_vehicle_id_variant.blk"),
+        b"name:t=\"user\"\nreplace_tex{\n from:t=\"a*\"\n to:t=\"a.dds\"\n}\n",
+    );
+    write_file(&skin_long.join("a.dds"), b"S2_LONG");
+
+    // Two localization packs with very different metadata lengths
+    let loc1_dir = temp.path().join("LocOne");
+    write_file(
+        &loc1_dir.join("localization.blk"),
+        b"locTable{\r\n file:t=\"%lang/menu.csv\"\r\n file:t=\"%lang/L1/L1_menu.csv\"\r\n}\r\n",
+    );
+    write_file(
+        &loc1_dir.join("L1/L1_menu.csv"),
+        "<ID|readonly|noverify>;<Chinese>\r\nmainmenu/one;一\r\n".as_bytes(),
+    );
+
+    let loc2_dir = temp
+        .path()
+        .join("LocTwo_VeryLongLocalizationModTitle_2026_FullRelease");
+    write_file(
+        &loc2_dir.join("localization.blk"),
+        b"locTable{\r\n file:t=\"%lang/menu.csv\"\r\n file:t=\"%lang/L2/L2_menu.csv\"\r\n file:t=\"%lang/L2/L2_units.csv\"\r\n}\r\n",
+    );
+    write_file(
+        &loc2_dir.join("L2/L2_menu.csv"),
+        "<ID|readonly|noverify>;<Chinese>\r\nmainmenu/two;二\r\nmainmenu/three;三\r\n".as_bytes(),
+    );
+    write_file(
+        &loc2_dir.join("L2/L2_units.csv"),
+        "<ID|readonly|noverify>;<Chinese>\r\nunits/tank;坦克\r\n".as_bytes(),
+    );
+
+    // Two hangars: one minimal, one with custom content + multiple files (extra badges)
+    let hangar1_dir = temp.path().join("HangarMinimal");
+    write_file(
+        &hangar1_dir.join("minimal_hangar.blk"),
+        b"cameraPlanes:p2=1,13000\n",
+    );
+    let hangar2_dir = temp
+        .path()
+        .join("HangarCustomWithManyExtraBadgesAndLongName");
+    write_file(
+        &hangar2_dir.join("island_custom_very_long_entry_filename.blk"),
+        b"objectSphereDefaultScreenAspectRatio:r=1.77\nadditionalHangarCameraBias:r=0.13\n",
+    );
+    write_file(
+        &hangar2_dir.join("content/pkg_local/levels/island.blk"),
+        b"customLevelMap:t=\"levels\\island.jpg\"\n",
+    );
+    write_file(&hangar2_dir.join("content/pkg_local/levels/a.bin"), b"BIN1");
+    write_file(&hangar2_dir.join("content/pkg_local/levels/b.bin"), b"BIN2");
+
+    let paths = DataPaths::from_root(temp.path().join("WT-Wingman-Data"));
+    let initial_store = open_idle_store(paths);
+
+    let (store, s1_id, s2_id, l1_id, l2_id, h1_id, h2_id) = cx.update(|cx| {
+        gpui_material::init(build_theme(WindowAppearance::Dark), cx);
+        set_reduce_motion_preference(ReduceMotionPreference::Reduce, cx);
+        apply_locale(AppLocale::ZhCn, cx);
+        let entity = cx.new(|_| initial_store);
+
+        let ps = entity
+            .update(cx, |s, cx| s.create_playset("等高与文本顺序测试", cx))
+            .unwrap();
+        entity
+            .update(cx, |s, cx| s.switch_playset_sync(Some(ps.id.clone()), cx))
+            .unwrap();
+        entity.update(cx, |s, cx| s.set_manage_playset_id(Some(ps.id.clone()), cx));
+
+        let core = entity.read(cx).core_handle();
+        let opts = CommitImportOptions {
+            enable_in_active_playset: false,
+            ..Default::default()
+        };
+
+        let import_one = |dir: &Path| {
+            let plan = sniff_on_core(&core, dir).unwrap();
+            let (rep, snap) = commit_import_on_core(&core, &plan, vec![], opts.clone());
+            (rep.unwrap().import_report.imported[0].id().to_owned(), snap)
+        };
+
+        let (s1_id, _) = import_one(&skin_short);
+        let (s2_id, _) = import_one(&skin_long);
+        let (l1_id, _) = import_one(&loc1_dir);
+        let (l2_id, _) = import_one(&loc2_dir);
+        let (h1_id, _) = import_one(&hangar1_dir);
+        let (h2_id, snap) = import_one(&hangar2_dir);
+        entity.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+
+        (entity, s1_id, s2_id, l1_id, l2_id, h1_id, h2_id)
+    });
+
+    let store_for_window = store.clone();
+    let (handle, _) = cx.open_material_window(WindowOptions::default(), move |window, cx| {
+        cx.new(|cx| AppShell::new(store_for_window, window, cx))
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("sidebar-item-manage", cx);
+        window.render_frame(cx);
+
+        // 1. Skins: short vs long cards have 100% identical height
+        let skin1_h = window
+            .find(SharedString::from(format!("skin-card-{s1_id}")))
+            .bounds()
+            .size
+            .height;
+        let skin2_h = window
+            .find(SharedString::from(format!("skin-card-{s2_id}")))
+            .bounds()
+            .size
+            .height;
+        assert_eq!(
+            skin1_h, skin2_h,
+            "Skin cards with different metadata lengths must have identical height"
+        );
+
+        // 2. Hangars: minimal vs multi-badge custom-content cards have identical height (matching Skins!)
+        window.click((ElementId::from("manage-category-group"), "hangars"), cx);
+        window.render_frame(cx);
+        let hangar1_h = window
+            .find(SharedString::from(format!("hangar-card-{h1_id}")))
+            .bounds()
+            .size
+            .height;
+        let hangar2_h = window
+            .find(SharedString::from(format!("hangar-card-{h2_id}")))
+            .bounds()
+            .size
+            .height;
+        assert_eq!(
+            hangar1_h, hangar2_h,
+            "Hangar cards with different badge counts must have identical height"
+        );
+        assert_eq!(
+            hangar1_h, skin1_h,
+            "All grid card categories must share the exact same uniform fixed height"
+        );
+
+        // 3. Localization: identical fixed height AND toggling 2nd card ON does NOT move its position!
+        window.click(
+            (ElementId::from("manage-category-group"), "localization"),
+            cx,
+        );
+        window.render_frame(cx);
+        let loc1_before = window
+            .find(SharedString::from(format!("loc-card-{l1_id}")))
+            .bounds();
+        let loc2_before = window
+            .find(SharedString::from(format!("loc-card-{l2_id}")))
+            .bounds();
+        assert_eq!(loc1_before.size.height, loc2_before.size.height);
+        assert_eq!(loc1_before.size.height, skin1_h);
+
+        // Toggle 2nd localization card ON
+        window.click(SharedString::from(format!("mod-switch-{l2_id}")), cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let snap = store.read(cx).manage_snapshot().clone();
+        assert_eq!(snap.localization.items[0].record.id, l1_id);
+        assert!(!snap.localization.items[0].enabled);
+        assert_eq!(snap.localization.items[1].record.id, l2_id);
+        assert!(snap.localization.items[1].enabled);
+
+        let loc1_after = window
+            .find(SharedString::from(format!("loc-card-{l1_id}")))
+            .bounds();
+        let loc2_after = window
+            .find(SharedString::from(format!("loc-card-{l2_id}")))
+            .bounds();
+        assert!(
+            loc2_after.origin.x > loc1_after.origin.x,
+            "toggling 2nd localization card ON must keep it in its exact in-place slot (not jump left/up ahead of 1st card)"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui::test]
+fn manage_sounds_renders_compact_single_column_list_with_enabled_above_disabled(
+    cx: &mut TestAppContext,
+) {
+    let temp = TempDir::new().unwrap();
+
+    let snd1_dir = temp.path().join("SoundAlpha");
+    write_file(&snd1_dir.join("aircraft_gui.bank"), b"SND1_GUI");
+    let snd2_dir = temp.path().join("SoundBeta");
+    write_file(&snd2_dir.join("_crew_dialogs_ground_zh.bank"), b"SND2_CREW");
+    let snd3_dir = temp.path().join("SoundGammaDisabled");
+    write_file(&snd3_dir.join("aircraft_engines.bank"), b"SND3_ENGINE");
+
+    let paths = DataPaths::from_root(temp.path().join("WT-Wingman-Data"));
+    let initial_store = open_idle_store(paths);
+
+    let (store, snd1_id, snd2_id, snd3_id) = cx.update(|cx| {
+        gpui_material::init(build_theme(WindowAppearance::Light), cx);
+        set_reduce_motion_preference(ReduceMotionPreference::Reduce, cx);
+        apply_locale(AppLocale::ZhCn, cx);
+        let entity = cx.new(|_| initial_store);
+
+        let ps = entity
+            .update(cx, |s, cx| s.create_playset("音效排序方案", cx))
+            .unwrap();
+        entity
+            .update(cx, |s, cx| s.switch_playset_sync(Some(ps.id.clone()), cx))
+            .unwrap();
+        entity.update(cx, |s, cx| s.set_manage_playset_id(Some(ps.id.clone()), cx));
+
+        let core = entity.read(cx).core_handle();
+        let enable_opts = CommitImportOptions {
+            enable_in_active_playset: true,
+            ..Default::default()
+        };
+        let disabled_opts = CommitImportOptions {
+            enable_in_active_playset: false,
+            ..Default::default()
+        };
+
+        let p1 = sniff_on_core(&core, &snd1_dir).unwrap();
+        let (r1, _) = commit_import_on_core(&core, &p1, vec![], enable_opts.clone());
+        let snd1_id = r1.unwrap().import_report.imported[0].id().to_owned();
+
+        let p2 = sniff_on_core(&core, &snd2_dir).unwrap();
+        let (r2, _) = commit_import_on_core(&core, &p2, vec![], enable_opts);
+        let snd2_id = r2.unwrap().import_report.imported[0].id().to_owned();
+
+        let p3 = sniff_on_core(&core, &snd3_dir).unwrap();
+        let (r3, snap) = commit_import_on_core(&core, &p3, vec![], disabled_opts);
+        let snd3_id = r3.unwrap().import_report.imported[0].id().to_owned();
+
+        entity.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+        (entity, snd1_id, snd2_id, snd3_id)
+    });
+
+    let store_for_window = store.clone();
+    let (handle, _) = cx.open_material_window(WindowOptions::default(), move |window, cx| {
+        cx.new(|cx| AppShell::new(store_for_window, window, cx))
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("sidebar-item-manage", cx);
+        window.render_frame(cx);
+        window.click((ElementId::from("manage-category-group"), "sounds"), cx);
+        window.render_frame(cx);
+
+        let r1 = window
+            .find(SharedString::from(format!("sound-row-{snd1_id}")))
+            .bounds();
+        let r2 = window
+            .find(SharedString::from(format!("sound-row-{snd2_id}")))
+            .bounds();
+        let r3 = window
+            .find(SharedString::from(format!("sound-row-{snd3_id}")))
+            .bounds();
+
+        // 1. Single-column vertical list: identical X, full equal width, strictly stacked Y
+        assert_eq!(r1.origin.x, r2.origin.x);
+        assert_eq!(r2.origin.x, r3.origin.x);
+        assert_eq!(r1.size.width, r2.size.width);
+        assert_eq!(r2.size.width, r3.size.width);
+        assert!(
+            r1.origin.y < r2.origin.y && r2.origin.y < r3.origin.y,
+            "enabled rows ({:?}, {:?}) must stack above disabled row ({:?})",
+            r1.origin.y,
+            r2.origin.y,
+            r3.origin.y
+        );
+
+        // 2. Compact uniform row height (`64px`) with NO 6-dot drag handle and NO `#1`/`#2` rank pills
+        assert_eq!(r1.size.height, r2.size.height);
+        assert_eq!(r2.size.height, r3.size.height);
+        assert!(
+            r1.size.height <= px(64.),
+            "sound row must be compact (<= 64px), got {:?}",
+            r1.size.height
+        );
+        for id in [&snd1_id, &snd2_id, &snd3_id] {
+            assert!(
+                window
+                    .try_find(SharedString::from(format!("sound-drag-handle-{id}")))
+                    .is_none(),
+                "sound row must NOT render a 6-dot drag handle"
+            );
+            assert!(
+                window
+                    .try_find(SharedString::from(format!("sound-rank-{id}")))
+                    .is_none(),
+                "sound row must NOT render a #1/#2 priority number badge"
+            );
+        }
+        for el in window.elements() {
+            for txt in [el.label(), el.value()].into_iter().flatten() {
+                assert!(
+                    txt != "#1" && txt != "#2" && txt != "#3",
+                    "Sounds list must communicate priority via order alone, not `{txt}`"
+                );
+            }
+        }
+
+        // 3. Dragging snd2 up over snd1 via GPUI pointer events:
+        //    - While dragging (BEFORE mouse release): snd2 lifts into a 64px placeholder AND
+        //      immediately moves into slot 0 above snd1 in real time, WITHOUT writing to store yet
+        //      and WITHOUT triggering the external-file drop overlay!
+        //    - On mouse release: commits the reorder ONCE!
+        let from = r2.center();
+        let to = r1.center();
+        window.dispatch_event(
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position: from,
+                pressed_button: None,
+                modifiers: Modifiers::default(),
+            }),
+            cx,
+        );
+        window.dispatch_event(
+            PlatformInput::MouseDown(MouseDownEvent {
+                button: MouseButton::Left,
+                position: from,
+                modifiers: Modifiers::default(),
+                click_count: 1,
+                first_mouse: false,
+            }),
+            cx,
+        );
+        window.render_frame(cx);
+
+        for step in 1..=6 {
+            let fraction = step as f32 / 6.0;
+            window.dispatch_event(
+                PlatformInput::MouseMove(MouseMoveEvent {
+                    position: point(
+                        from.x + (to.x - from.x) * fraction,
+                        from.y + (to.y - from.y) * fraction,
+                    ),
+                    pressed_button: Some(MouseButton::Left),
+                    modifiers: Modifiers::default(),
+                }),
+                cx,
+            );
+            window.render_frame(cx);
+        }
+
+        // Mid-drag assertions (BEFORE releasing mouse!):
+        // - Dragged card snd2 is lifted out of the list (replaced by its 64px dashed slot)
+        // - Neighboring card snd1 IMMEDIATELY shifted down from slot 0 (r1.origin.y) into slot 1 (r2.origin.y)!
+        // - Store/disk is NOT mutated yet during hover
+        // - External-file drop overlay is NOT shown
+        assert!(
+            window
+                .try_find(SharedString::from(format!("sound-row-{snd2_id}")))
+                .is_none(),
+            "dragged sound card must be lifted out of its row into a placeholder while dragging"
+        );
+        let snd1_shifted_bounds = window
+            .find(SharedString::from(format!("sound-row-{snd1_id}")))
+            .bounds();
+        assert_eq!(
+            snd1_shifted_bounds.origin.y, r2.origin.y,
+            "live reorder must shift snd1 down from slot 0 ({:?}) to slot 1 ({:?}) BEFORE mouse release!",
+            r1.origin.y, r2.origin.y
+        );
+        assert_eq!(
+            store.read(cx).manage_snapshot().sounds.items[0].record.id,
+            snd1_id,
+            "store/disk must NOT be mutated while still hovering mid-drag"
+        );
+        assert!(
+            window.try_find("wingman-external-drop-overlay").is_none(),
+            "dragging an internal sound card must NEVER trigger the external-file drop overlay"
+        );
+
+        // Release mouse over slot 0 -> commits reorder once!
+        window.dispatch_event(
+            PlatformInput::MouseUp(MouseUpEvent {
+                button: MouseButton::Left,
+                position: to,
+                modifiers: Modifiers::default(),
+                click_count: 1,
+            }),
+            cx,
+        );
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let snap = store.read(cx).manage_snapshot().clone();
+        assert_eq!(
+            snap.sounds.items[0].record.id, snd2_id,
+            "dragging enabled snd2 onto enabled snd1 must reorder snd2 to top priority"
+        );
+        assert_eq!(snap.sounds.items[0].priority_index, Some(0));
+        assert_eq!(snap.sounds.items[1].record.id, snd1_id);
+        assert_eq!(snap.sounds.items[1].priority_index, Some(1));
+        assert_eq!(snap.sounds.items[2].record.id, snd3_id);
+        assert_eq!(snap.sounds.items[2].priority_index, None);
+
+        // No stuck placeholder after drag finishes
+        assert!(
+            window
+                .try_find(SharedString::from(format!("sound-placeholder-{snd2_id}")))
+                .is_none(),
+            "lifted placeholder must clear cleanly after drop"
+        );
+
+        // 4. Attempting to drag disabled snd3 onto enabled snd2 must do NOTHING!
+        let r_top = window
+            .find(SharedString::from(format!("sound-row-{snd2_id}")))
+            .bounds();
+        let r_disabled = window
+            .find(SharedString::from(format!("sound-row-{snd3_id}")))
+            .bounds();
+        window.drag(r_disabled.center(), r_top.center(), cx);
+        window.render_frame(cx);
+
+        // 5. Attempting to drag enabled snd2 onto disabled snd3 must do NOTHING!
+        window.drag(r_top.center(), r_disabled.center(), cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let snap = store.read(cx).manage_snapshot().clone();
+        assert_eq!(snap.sounds.items[0].record.id, snd2_id);
+        assert_eq!(snap.sounds.items[1].record.id, snd1_id);
+        assert_eq!(snap.sounds.items[2].record.id, snd3_id);
+        assert!(!snap.sounds.items[2].enabled);
+
+        // 6. Right-side Switch control still toggles normally without starting a drag
+        window.click(SharedString::from(format!("mod-switch-{snd2_id}")), cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let snap = store.read(cx).manage_snapshot().clone();
+        assert_eq!(
+            snap.sounds.enabled_count, 1,
+            "clicking Switch on a draggable sound row must still toggle normally"
+        );
+    })
+    .unwrap();
+}
+
+#[test]
+fn live_sound_reorder_helper_moves_enabled_only_and_rejects_disabled_zone() {
+    let mut order = vec!["a".to_owned(), "b".to_owned(), "c".to_owned()];
+
+    // Moving enabled item immediately shifts preview order
+    assert!(apply_live_sound_reorder(&mut order, "c", 0));
+    assert_eq!(order, vec!["c", "a", "b"]);
+
+    // No-op when already in target slot
+    assert!(!apply_live_sound_reorder(&mut order, "c", 0));
+    assert_eq!(order, vec!["c", "a", "b"]);
+
+    // Clamps target index to last enabled slot
+    assert!(apply_live_sound_reorder(&mut order, "c", 99));
+    assert_eq!(order, vec!["a", "b", "c"]);
+
+    // Disabled ID (not in enabled preview order) is never moved
+    assert!(!apply_live_sound_reorder(&mut order, "disabled_d", 0));
+    assert_eq!(order, vec!["a", "b", "c"]);
+
+    // Slot resolution maps Y coordinates accurately across enabled rows and rejects disabled zone
+    let bounds = vec![
+        Bounds::new(point(px(0.), px(100.)), size(px(600.), px(64.))),
+        Bounds::new(point(px(0.), px(172.)), size(px(600.), px(64.))),
+        Bounds::new(point(px(0.), px(244.)), size(px(600.), px(64.))),
+    ];
+    assert_eq!(resolve_sound_drag_slot(&bounds, px(80.), true), Some(0));
+    assert_eq!(resolve_sound_drag_slot(&bounds, px(130.), true), Some(0));
+    assert_eq!(resolve_sound_drag_slot(&bounds, px(200.), true), Some(1));
+    assert_eq!(resolve_sound_drag_slot(&bounds, px(280.), true), Some(2));
+    // Below last enabled row (bottom = 308) with disabled section present -> rejected (None)
+    assert_eq!(resolve_sound_drag_slot(&bounds, px(340.), true), None);
+    // Without disabled section -> clamps gently to last enabled slot
+    assert_eq!(resolve_sound_drag_slot(&bounds, px(340.), false), Some(2));
+}
+
+#[test]
+fn sound_reorder_slide_offsets_assign_exact_pitch_to_displaced_neighbors_only() {
+    assert_eq!(SOUND_ROW_PITCH_PX, 72.0);
+
+    // Dragging item "a" downward from slot 0 -> slot 2 displaces "b" (1->0) and "c" (2->1) upward
+    // by +1 row pitch (+72px start_dy -> slides to 0px), leaving untouched "d" and dragged "a" out.
+    let old_order = vec![
+        "a".to_owned(),
+        "b".to_owned(),
+        "c".to_owned(),
+        "d".to_owned(),
+    ];
+    let mut new_order = old_order.clone();
+    assert!(apply_live_sound_reorder(&mut new_order, "a", 2));
+    assert_eq!(new_order, vec!["b", "c", "a", "d"]);
+
+    let offsets_down = compute_sound_slide_offsets(&old_order, &new_order, "a");
+    assert_eq!(offsets_down.get("b"), Some(&SOUND_ROW_PITCH_PX));
+    assert_eq!(offsets_down.get("c"), Some(&SOUND_ROW_PITCH_PX));
+    assert_eq!(offsets_down.get("d"), None);
+    assert_eq!(offsets_down.get("a"), None);
+
+    // Dragging item "c" upward from slot 2 -> slot 0 displaces "a" (0->1) and "b" (1->2) downward
+    // by -1 row pitch (-72px start_dy -> slides down to 0px), leaving dragged "c" out.
+    let before_up = vec!["a".to_owned(), "b".to_owned(), "c".to_owned()];
+    let mut after_up = before_up.clone();
+    assert!(apply_live_sound_reorder(&mut after_up, "c", 0));
+    assert_eq!(after_up, vec!["c", "a", "b"]);
+
+    let offsets_up = compute_sound_slide_offsets(&before_up, &after_up, "c");
+    assert_eq!(offsets_up.get("a"), Some(&-SOUND_ROW_PITCH_PX));
+    assert_eq!(offsets_up.get("b"), Some(&-SOUND_ROW_PITCH_PX));
+    assert_eq!(offsets_up.get("c"), None);
+
+    // Reverting preview back to original order (e.g. cursor moved into disabled section) glides
+    // displaced non-dragged neighbors back cleanly too.
+    let revert_offsets = compute_sound_slide_offsets(&new_order, &old_order, "a");
+    assert_eq!(revert_offsets.get("b"), Some(&-SOUND_ROW_PITCH_PX));
+    assert_eq!(revert_offsets.get("c"), Some(&-SOUND_ROW_PITCH_PX));
+    assert_eq!(revert_offsets.get("d"), None);
+    assert_eq!(revert_offsets.get("a"), None);
+}
+
+#[gpui::test]
+fn manage_vanilla_mode_is_pure_read_only_without_guard_toast(cx: &mut TestAppContext) {
+    let temp = TempDir::new().unwrap();
+
+    let skin_dir = temp.path().join("VanillaReadOnlySkin");
+    write_file(
+        &skin_dir.join("j_35d.blk"),
+        b"name:t=\"user\"\nreplace_tex{\n from:t=\"a*\"\n to:t=\"a.dds\"\n}\n",
+    );
+    write_file(&skin_dir.join("a.dds"), b"SKIN_DATA");
+
+    let snd_dir = temp.path().join("VanillaReadOnlySound");
+    write_file(&snd_dir.join("aircraft_gui.bank"), b"SOUND_DATA");
+
+    let paths = DataPaths::from_root(temp.path().join("WT-Wingman-Data"));
+    let initial_store = open_idle_store(paths);
+
+    let (store, skin_id, snd_id) = cx.update(|cx| {
+        gpui_material::init(build_theme(WindowAppearance::Dark), cx);
+        set_reduce_motion_preference(ReduceMotionPreference::Reduce, cx);
+        apply_locale(AppLocale::ZhCn, cx);
+        let entity = cx.new(|_| initial_store);
+
+        // Stay in Vanilla (`manage_playset_id == None`) and import mods into the library
+        assert_eq!(entity.read(cx).manage_playset_id(), None);
+        let core = entity.read(cx).core_handle();
+        let opts = CommitImportOptions {
+            enable_in_active_playset: false,
+            ..Default::default()
+        };
+
+        let p_skin = sniff_on_core(&core, &skin_dir).unwrap();
+        let (r_skin, _) = commit_import_on_core(&core, &p_skin, vec![], opts.clone());
+        let skin_id = r_skin.unwrap().import_report.imported[0].id().to_owned();
+
+        let p_snd = sniff_on_core(&core, &snd_dir).unwrap();
+        let (r_snd, snap) = commit_import_on_core(&core, &p_snd, vec![], opts);
+        let snd_id = r_snd.unwrap().import_report.imported[0].id().to_owned();
+
+        entity.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+        (entity, skin_id, snd_id)
+    });
+
+    let store_for_window = store.clone();
+    let (handle, _) = cx.open_material_window(WindowOptions::default(), move |window, cx| {
+        cx.new(|cx| AppShell::new(store_for_window, window, cx))
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("sidebar-item-manage", cx);
+        window.render_frame(cx);
+
+        assert_eq!(store.read(cx).manage_playset_id(), None);
+
+        // 1. Skins in Vanilla: Switch & Delete are disabled; Reveal & Import remain enabled
+        let skin_switch = window.find(SharedString::from(format!("mod-switch-{skin_id}")));
+        let skin_del = window.find(SharedString::from(format!("mod-del-{skin_id}")));
+        let skin_reveal = window.find(SharedString::from(format!("mod-reveal-{skin_id}")));
+        let import_split = window.find("manage-import-split");
+
+        assert_eq!(
+            skin_switch.disabled(),
+            Some(true),
+            "Vanilla mode must disable mod Switch toggles"
+        );
+        assert_eq!(
+            skin_del.disabled(),
+            Some(true),
+            "Vanilla mode must disable mod Delete buttons"
+        );
+        assert_ne!(
+            skin_reveal.disabled(),
+            Some(true),
+            "Reveal in Explorer must remain enabled in Vanilla mode"
+        );
+        assert_ne!(
+            import_split.disabled(),
+            Some(true),
+            "Import controls must remain available in Vanilla mode"
+        );
+
+        // Clicking disabled Switch & Delete must NOT show any snackbar toast, dialog, or state change
+        window.click(SharedString::from(format!("mod-switch-{skin_id}")), cx);
+        window.click(SharedString::from(format!("mod-del-{skin_id}")), cx);
+        window.render_frame(cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find(("snackbar", 1usize)).is_none(),
+            "clicking a disabled Switch in Vanilla mode must NOT trigger a guard snackbar toast"
+        );
+        assert!(
+            window.try_find("delete-mod-dialog").is_none(),
+            "clicking a disabled Delete button in Vanilla mode must NOT open delete dialog"
+        );
+        assert_eq!(store.read(cx).manage_snapshot().skins.enabled_count, 0);
+
+        // 2. Sounds in Vanilla: Switch & Delete are disabled; Reveal stays enabled; click produces no toast
+        window.click((ElementId::from("manage-category-group"), "sounds"), cx);
+        window.render_frame(cx);
+
+        assert_eq!(
+            window
+                .find(SharedString::from(format!("mod-switch-{snd_id}")))
+                .disabled(),
+            Some(true),
+            "Vanilla mode must disable sound Switch toggles"
+        );
+        assert_eq!(
+            window
+                .find(SharedString::from(format!("mod-del-{snd_id}")))
+                .disabled(),
+            Some(true),
+            "Vanilla mode must disable sound Delete buttons"
+        );
+        assert_ne!(
+            window
+                .find(SharedString::from(format!("mod-reveal-{snd_id}")))
+                .disabled(),
+            Some(true),
+            "Reveal in Explorer must remain enabled for sounds in Vanilla mode"
+        );
+
+        window.click(SharedString::from(format!("mod-switch-{snd_id}")), cx);
+        window.render_frame(cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find(("snackbar", 1usize)).is_none(),
+            "clicking a disabled sound Switch in Vanilla mode must NOT trigger a toast"
+        );
+        assert_eq!(store.read(cx).manage_snapshot().sounds.enabled_count, 0);
+    })
+    .unwrap();
+}
+
+#[gpui::test]
+fn manage_and_home_cards_declutter_sights_loc_hangars_and_missions(cx: &mut TestAppContext) {
+    let temp = TempDir::new().unwrap();
+
+    // 1. Universal Sight (all_tanks)
+    let sight_dir = temp.path().join("UniversalSight");
+    write_file(
+        &sight_dir.join("all_tanks/clean_reticle.blk"),
+        b"crosshairHorVertSize:p2=3,2\nrangefinderProgressBarColor1:c=0,255,0,64\nmatchExpClass{\n  exp_tank:b=yes\n}\n",
+    );
+
+    // 2. Localization pack with CSVs and entries
+    let loc_dir = temp.path().join("CleanLocPack");
+    write_file(
+        &loc_dir.join("localization.blk"),
+        b"locTable{\r\n file:t=\"%lang/menu.csv\"\r\n file:t=\"%lang/CL/CL_menu.csv\"\r\n}\r\n",
+    );
+    write_file(
+        &loc_dir.join("CL/CL_menu.csv"),
+        "<ID|readonly|noverify>;<Chinese>\r\nmainmenu/one;一\r\nmainmenu/two;二\r\n".as_bytes(),
+    );
+
+    // 3. Hangar with multiple files & custom content
+    let hangar_dir = temp.path().join("CleanHangar");
+    write_file(
+        &hangar_dir.join("clean_island.blk"),
+        b"objectSphereDefaultScreenAspectRatio:r=1.77\nadditionalHangarCameraBias:r=0.13\n",
+    );
+    write_file(
+        &hangar_dir.join("content/pkg_local/levels/island.blk"),
+        b"customLevelMap:t=\"levels\\island.jpg\"\n",
+    );
+    write_file(
+        &hangar_dir.join("content/pkg_local/levels/island.bin"),
+        b"BIN_PAYLOAD",
+    );
+
+    // 4. Mission with bundled usr_*.csv localization
+    let mission_dir = temp.path().join("CleanMission");
+    write_file(
+        &mission_dir.join("UserMissions/clean_test.blk"),
+        b"selected_tag:t=\"\"\nmission_settings{\n  mission{\n    type:t=\"singleMission\"\n  }\n}\n",
+    );
+    write_file(
+        &mission_dir.join("UserMissions/usr_clean.csv"),
+        b"\"<ID|readonly|noverify>\";\"<English>\"\r\n\"missions/clean\";\"Clean Mission\"\r\n",
+    );
+
+    let paths = DataPaths::from_root(temp.path().join("WT-Wingman-Data"));
+    let initial_store = open_idle_store(paths);
+
+    let store = cx.update(|cx| {
+        gpui_material::init(build_theme(WindowAppearance::Light), cx);
+        set_reduce_motion_preference(ReduceMotionPreference::Reduce, cx);
+        apply_locale(AppLocale::ZhCn, cx);
+        let entity = cx.new(|_| initial_store);
+
+        let ps = entity
+            .update(cx, |s, cx| s.create_playset("界面精简测试", cx))
+            .unwrap();
+        entity
+            .update(cx, |s, cx| s.switch_playset_sync(Some(ps.id.clone()), cx))
+            .unwrap();
+        entity.update(cx, |s, cx| s.set_manage_playset_id(Some(ps.id.clone()), cx));
+
+        let core = entity.read(cx).core_handle();
+        let opts = CommitImportOptions {
+            enable_in_active_playset: true,
+            ..Default::default()
+        };
+
+        for dir in [&sight_dir, &loc_dir, &hangar_dir, &mission_dir] {
+            let plan = sniff_on_core(&core, dir).unwrap();
+            let (_, snap) = commit_import_on_core(&core, &plan, vec![], opts.clone());
+            entity.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+        }
+        entity
+    });
+
+    let store_for_window = store.clone();
+    let (handle, _) = cx.open_material_window(WindowOptions::default(), move |window, cx| {
+        cx.new(|cx| AppShell::new(store_for_window, window, cx))
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+
+        // 1. Home Localization summary card shows formatted byte size (NOT entry count)
+        let loc_bytes: u64 = store
+            .read(cx)
+            .snapshot()
+            .localization
+            .items
+            .iter()
+            .map(|i| i.record.byte_size)
+            .sum();
+        let expected_loc_size = format_bytes(loc_bytes);
+        let loc_meta = window.find("home-cat-loc-meta");
+        assert_eq!(
+            loc_meta.value(),
+            Some(expected_loc_size.as_str()),
+            "Home Localization summary card must display byte size `{expected_loc_size}`"
+        );
+
+        // 2. Manage -> Sights: shows `全载具` / `All vehicles`, NEVER `(all_tanks)` / `all_tanks`
+        window.click("sidebar-item-manage", cx);
+        window.render_frame(cx);
+        window.click((ElementId::from("manage-category-group"), "sights"), cx);
+        window.render_frame(cx);
+        let sight_id = store.read(cx).manage_snapshot().sights.items[0]
+            .record
+            .id
+            .clone();
+        assert!(
+            window
+                .try_find(SharedString::from(format!("sight-card-{sight_id}")))
+                .is_some(),
+            "expected sight card to render"
+        );
+        let sight_scope = window.find(SharedString::from(format!("sight-scope-{sight_id}")));
+        assert!(
+            matches!(sight_scope.value(), Some("全载具" | "All vehicles")),
+            "expected Sights card to render clean `全载具` / `All vehicles` pill, got {:?}",
+            sight_scope.value()
+        );
+        for el in window.elements() {
+            for txt in [el.label(), el.value()].into_iter().flatten() {
+                assert!(
+                    !txt.contains("(all_tanks)"),
+                    "Sights card must not display `(all_tanks)`; found `{txt}`"
+                );
+            }
+        }
+
+        // Verify both locale files define clean labels without `(all_tanks)` or removed keys
+        let zh_raw = include_str!("../locales/zh-CN.yml");
+        let en_raw = include_str!("../locales/en-US.yml");
+        assert!(zh_raw.contains("all_tanks: \"全载具\""));
+        assert!(zh_raw.contains("sight_scope_all: \"全载具\""));
+        assert!(en_raw.contains("all_tanks: \"All vehicles\""));
+        assert!(en_raw.contains("sight_scope_all: \"All vehicles\""));
+        for removed in [
+            "entries_count:",
+            "entries_badge:",
+            "csv_count:",
+            "has_loc:",
+            "(all_tanks)",
+        ] {
+            assert!(
+                !zh_raw.contains(removed) && !en_raw.contains(removed),
+                "removed/clutter token `{removed}` must not appear in locale files"
+            );
+        }
+
+        // 3. Manage -> Localization: NO CSV count (`N CSV`) and NO entry count (`N 条`)
+        window.click(
+            (ElementId::from("manage-category-group"), "localization"),
+            cx,
+        );
+        window.render_frame(cx);
+        let loc_id = store.read(cx).manage_snapshot().localization.items[0]
+            .record
+            .id
+            .clone();
+        assert!(
+            window
+                .try_find(SharedString::from(format!("loc-card-{loc_id}")))
+                .is_some(),
+            "expected localization card to render"
+        );
+        assert!(
+            window
+                .try_find(SharedString::from(format!("loc-card-{loc_id}-subtitle")))
+                .is_none(),
+            "Localization card must omit CSV/entry count subtitle"
+        );
+        assert!(
+            window
+                .try_find(SharedString::from(format!("loc-paradigm-{loc_id}")))
+                .is_some(),
+            "Localization card must keep paradigm pill"
+        );
+        assert!(
+            window
+                .try_find(SharedString::from(format!("loc-size-{loc_id}")))
+                .is_some(),
+            "Localization card must keep byte size pill"
+        );
+        for el in window.elements() {
+            for txt in [el.label(), el.value()].into_iter().flatten() {
+                assert!(
+                    !txt.contains(" CSV") && !txt.contains(" 条") && !txt.contains(" entries"),
+                    "Localization card must not display CSV count or entry count; found `{txt}`"
+                );
+            }
+        }
+
+        // 4. Manage -> Hangars: NO file count (`N 文件` / `N files`)
+        window.click((ElementId::from("manage-category-group"), "hangars"), cx);
+        window.render_frame(cx);
+        let hangar_id = store.read(cx).manage_snapshot().hangars.items[0]
+            .record
+            .id
+            .clone();
+        assert!(
+            window
+                .try_find(SharedString::from(format!("hangar-card-{hangar_id}")))
+                .is_some(),
+            "expected hangar card to render"
+        );
+        for el in window.elements() {
+            for txt in [el.label(), el.value()].into_iter().flatten() {
+                assert!(
+                    !txt.contains(" 文件") && !txt.contains(" files"),
+                    "Hangars card must not display file count; found `{txt}`"
+                );
+            }
+        }
+
+        // 5. Manage -> Missions: NO `含本地化` / `Localized` badge
+        window.click((ElementId::from("manage-category-group"), "missions"), cx);
+        window.render_frame(cx);
+        let mission_id = store.read(cx).manage_snapshot().missions.items[0]
+            .record
+            .id
+            .clone();
+        assert!(
+            window
+                .try_find(SharedString::from(format!("mission-card-{mission_id}")))
+                .is_some(),
+            "expected mission card to render"
+        );
+        for el in window.elements() {
+            for txt in [el.label(), el.value()].into_iter().flatten() {
+                assert!(
+                    !txt.contains("含本地化") && !txt.contains("Localized"),
+                    "Missions card must not display localization badge; found `{txt}`"
+                );
+            }
+        }
+    })
+    .unwrap();
+}
+
+#[gpui::test]
+fn snackbar_anchors_bottom_right_without_shifting_sidebar_settings(cx: &mut TestAppContext) {
+    let temp = TempDir::new().unwrap();
+    let paths = DataPaths::from_root(temp.path().join("WT-Wingman-Data"));
+    let initial_store = open_idle_store(paths);
+
+    let store = cx.update(|cx| {
+        gpui_material::init(build_theme(WindowAppearance::Light), cx);
+        set_reduce_motion_preference(ReduceMotionPreference::Reduce, cx);
+        apply_locale(AppLocale::ZhCn, cx);
+        cx.new(|_| initial_store)
+    });
+
+    let store_for_window = store.clone();
+    let (handle, _) = cx.open_material_window(WindowOptions::default(), move |window, cx| {
+        cx.new(|cx| AppShell::new(store_for_window, window, cx))
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        // Render initial frame so SnackbarHost measures its compact bottom-right container width
+        window.render_frame(cx);
+        window.render_frame(cx);
+
+        let settings_before = window.find("sidebar-item-settings").bounds();
+        let viewport = window.viewport_size();
+
+        // Trigger a real Snackbar via Settings -> Accent swatch click
+        window.click("sidebar-item-settings", cx);
+        window.render_frame(cx);
+        window.click("settings-accent-olive_green", cx);
+        window.render_frame(cx);
+        window.render_frame(cx);
+
+        // 1. Sidebar Settings button Y coordinate must NOT shift at all (diff == 0px)!
+        let settings_after = window.find("sidebar-item-settings").bounds();
+        assert_eq!(
+            settings_after.origin.y, settings_before.origin.y,
+            "showing a Snackbar must NOT shift sidebar Settings vertically (before={:?}, after={:?})",
+            settings_before.origin.y, settings_after.origin.y
+        );
+        assert_eq!(
+            settings_after.size.height, settings_before.size.height,
+            "showing a Snackbar must NOT resize sidebar Settings"
+        );
+
+        // 2. Visible Snackbar sits cleanly in the bottom-right quadrant of the window!
+        let snackbar = window.find(("snackbar", 1usize)).bounds();
+        assert!(
+            snackbar.origin.x > viewport.width * 0.5,
+            "Snackbar origin.x ({:?}) must be in the right half of viewport ({:?})",
+            snackbar.origin.x,
+            viewport.width
+        );
+        assert!(
+            snackbar.origin.y > viewport.height * 0.5,
+            "Snackbar origin.y ({:?}) must be in the bottom half of viewport ({:?})",
+            snackbar.origin.y,
+            viewport.height
+        );
+        assert!(
+            viewport.width - snackbar.right() <= px(40.),
+            "Snackbar right edge ({:?}) must be anchored near viewport right ({:?})",
+            snackbar.right(),
+            viewport.width
+        );
+        assert!(
+            viewport.height - snackbar.bottom() <= px(40.),
+            "Snackbar bottom edge ({:?}) must be anchored near viewport bottom ({:?})",
+            snackbar.bottom(),
+            viewport.height
+        );
+    })
+    .unwrap();
+}

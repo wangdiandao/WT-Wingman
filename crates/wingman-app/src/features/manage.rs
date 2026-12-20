@@ -1,64 +1,517 @@
-//! Manage feature view with connected pill `ButtonGroup` category switcher
-//! (`Skins` / `Sounds` / `Sights` / `Localization`) and minimalist 2-column Material 3 `Card` grids.
+//! Manage feature view with:
+//! - Left-aligned connected pill `ButtonGroup` category switcher (`Skins` / `Audio` / `Sights` / `Text` / `Hangars` / `Missions`)
+//! - Right-aligned Playset Dropdown Menu (`Vanilla`, user playsets with trailing delete button, divider, `New Playset`)
+//! - Filter chips (`All` / `Enabled` / `Disabled`) and `SplitButton` Import controls (Archives / Folder / Adopt UserSkins)
+//! - Strictly real-data-only uniform fixed-height 2-column Material 3 `Card` grids (Skins, Sights, Localization, Hangars, Missions)
+//!   and a compact single-column draggable priority list for Sounds.
 
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
+use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render,
-    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+    Anchor, Animation, AnimationExt as _, AnyElement, App, AppContext as _, Bounds, Context,
+    CursorStyle, ElementId, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    Pixels, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window, div,
+    px,
 };
-use gpui_material::theme::{ColorRole, CornerRole, LogicalEdges, TypeRole};
+use gpui_material::theme::{ColorRole, CornerRole, LogicalEdges};
 use gpui_material::{
-    Banner, Button, ButtonGroup, ButtonGroupItem, ButtonGroupSelection, ButtonGroupWidth, Card,
-    CardColors, Chip, ControlSize, EmptyView, IconButton, Scrollbar, SemanticTone, Switch, Text,
+    Button, ButtonGroup, ButtonGroupItem, ButtonGroupSelection, ButtonGroupWidth, ButtonVariant,
+    Card, CardColors, Chip, ControlSize, Divider, EmptyView, IconButton, MenuItem, Scrollbar,
+    SplitButton, Switch, Text, Tooltip,
 };
 use gpui_material_symbols::Symbol;
-
-use crate::icons::symbol_icon;
-use crate::mock::{
-    ManageCategory, MockLocOverlay, MockSight, MockSkin, MockSoundMod, MockStore, StatusFilter,
+use wingman_core::{
+    HangarViewItem, LocViewItem, MissionViewItem, ModKind, SightScope, SightViewItem, SkinViewItem,
+    SoundViewItem,
 };
+
+use crate::components::import_sheet::{loc_paradigm_label, sound_domain_label};
+use crate::components::playset_menu::{
+    PlaysetMenuActions, PlaysetMenuOptions, render_playset_menu,
+};
+use crate::components::{tonal_pill, tonal_pill_with_id};
+use crate::icons::symbol_icon;
+use crate::store::{AppStore, ManageCategory, StatusFilter, format_bytes};
 use crate::theme::role_color;
 
-type ToastFn = Rc<dyn Fn(SharedString, &mut Window, &mut App)>;
+/// Inner height of every 2-column grid card (`102px` inner + `32px` padding + `2px` border = `136px` total).
+const GRID_CARD_INNER_HEIGHT_PX: f32 = 102.0;
+/// Total height of every compact 1-per-row sound list item and lifted drag placeholder (`64px`).
+const SOUND_ROW_HEIGHT_PX: f32 = 64.0;
+/// Inner height of every sound `Card::elevated` (`62px` inner + `2px` card border = `64px` total).
+const SOUND_ROW_INNER_HEIGHT_PX: f32 = 62.0;
+/// Vertical gap between consecutive sound rows (`8px`).
+const SOUND_ROW_GAP_PX: f32 = 8.0;
+/// Exact vertical pixel pitch between consecutive enabled sound rows (`64px + 8px = 72px`).
+pub const SOUND_ROW_PITCH_PX: f32 = SOUND_ROW_HEIGHT_PX + SOUND_ROW_GAP_PX;
+/// Smooth slide-transition duration for displaced non-dragged sound cards during live reordering.
+const SOUND_SLIDE_DURATION: Duration = Duration::from_millis(200);
+/// Fallback floating drag card width when row bounds have not yet been measured.
+const SOUND_DRAG_PREVIEW_FALLBACK_WIDTH_PX: f32 = 640.0;
+/// Small forgiving vertical margin below the last enabled sound row before the disabled section
+/// begins rejecting drags (`4px`, well above the divider and first disabled row).
+const SOUND_ENABLED_DROP_MARGIN_PX: f32 = 4.0;
 
-/// Mod management workspace with top pill switcher and minimalist Card grids.
+/// Action callback taking no payload.
+pub type ManageActionFn = Rc<dyn Fn(&mut Window, &mut App)>;
+/// Callback to toggle a mod in the active playset (`kind`, `id`, `display_name`, `next_enabled`).
+pub type ToggleModFn = Rc<dyn Fn(ModKind, String, String, bool, &mut Window, &mut App)>;
+/// Callback to reorder an enabled sound mod to `target_index` (`id`, `display_name`, `target_index`).
+pub type ReorderSoundFn = Rc<dyn Fn(String, String, usize, &mut Window, &mut App)>;
+/// Callback to reveal a mod in OS Explorer (`kind`, `id`).
+pub type RevealModFn = Rc<dyn Fn(ModKind, String, &mut Window, &mut App)>;
+/// Callback to request confirmation for deleting a mod (`kind`, `id`, `display_name`).
+pub type DeleteModFn = Rc<dyn Fn(ModKind, String, String, &mut Window, &mut App)>;
+
+/// Pure helper updating the live drag-reorder preview order of enabled sound IDs.
+///
+/// Moves `dragged_id` within `preview_order` to `target_index` (clamped to `0..preview_order.len()`).
+/// Returns `true` if the order actually changed, or `false` if `dragged_id` is not in
+/// `preview_order` (for example, a disabled sound mod) or is already at `target_index`.
+pub fn apply_live_sound_reorder(
+    preview_order: &mut Vec<String>,
+    dragged_id: &str,
+    target_index: usize,
+) -> bool {
+    let Some(current_index) = preview_order.iter().position(|id| id == dragged_id) else {
+        return false;
+    };
+    if preview_order.len() <= 1 {
+        return false;
+    }
+    let clamped_target = target_index.min(preview_order.len() - 1);
+    if current_index == clamped_target {
+        return false;
+    }
+    let moved = preview_order.remove(current_index);
+    preview_order.insert(clamped_target, moved);
+    true
+}
+
+/// Computes vertical slide-animation start offsets (`start_dy` in logical pixels) for every
+/// non-dragged enabled sound card whose slot index changed between `old_order` and `new_order`.
+///
+/// - Positive `start_dy` means the card moved **upward** (`old_idx > new_idx`) and glides from
+///   `+start_dy` up to `0px`.
+/// - Negative `start_dy` means the card moved **downward** (`old_idx < new_idx`) and glides from
+///   `-|start_dy|` down to `0px`.
+/// - The `dragged_id` card itself is never included.
+pub fn compute_sound_slide_offsets(
+    old_order: &[String],
+    new_order: &[String],
+    dragged_id: &str,
+) -> HashMap<String, f32> {
+    let old_positions: HashMap<&str, usize> = old_order
+        .iter()
+        .enumerate()
+        .map(|(idx, id)| (id.as_str(), idx))
+        .collect();
+    let mut offsets = HashMap::new();
+    for (new_idx, id) in new_order.iter().enumerate() {
+        if id == dragged_id {
+            continue;
+        }
+        if let Some(&old_idx) = old_positions.get(id.as_str())
+            && old_idx != new_idx
+        {
+            let start_dy = (old_idx as f32 - new_idx as f32) * SOUND_ROW_PITCH_PX;
+            offsets.insert(id.clone(), start_dy);
+        }
+    }
+    offsets
+}
+
+/// Resolves which enabled sound slot index `cursor_y` targets from prepainted enabled row bounds.
+///
+/// Returns `None` when `has_disabled_section` is `true` and `cursor_y` enters the divider /
+/// disabled-sounds zone below the last enabled row, ensuring enabled rows can never be dragged
+/// into or below disabled rows.
+pub fn resolve_sound_drag_slot(
+    row_bounds: &[Bounds<Pixels>],
+    cursor_y: Pixels,
+    has_disabled_section: bool,
+) -> Option<usize> {
+    let last = row_bounds.last()?;
+    if has_disabled_section && cursor_y > last.bottom() + px(SOUND_ENABLED_DROP_MARGIN_PX) {
+        return None;
+    }
+    if cursor_y < row_bounds[0].top() {
+        return Some(0);
+    }
+    for idx in 0..row_bounds.len().saturating_sub(1) {
+        let midpoint = (row_bounds[idx].bottom() + row_bounds[idx + 1].top()) / 2.0;
+        if cursor_y <= midpoint {
+            return Some(idx);
+        }
+    }
+    Some(row_bounds.len() - 1)
+}
+
+fn same_id_set(a: &[String], b: &[String]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let set_a: BTreeSet<&str> = a.iter().map(String::as_str).collect();
+    let set_b: BTreeSet<&str> = b.iter().map(String::as_str).collect();
+    set_a == set_b
+}
+
+/// Drag payload for live whole-card reordering of enabled sound mods via GPUI drag-and-drop.
+#[derive(Clone)]
+struct DraggedSound {
+    mod_id: String,
+    name: String,
+    meta_line: String,
+    domain_tags: Vec<String>,
+}
+
+/// Elevated whole-card floating preview displayed directly beneath the cursor while dragging
+/// an enabled sound row.
+struct SoundDragPreview {
+    name: String,
+    meta_line: String,
+    domain_tags: Vec<String>,
+    width: Pixels,
+}
+
+impl Render for SoundDragPreview {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut meta_row = div()
+            .flex()
+            .items_center()
+            .flex_nowrap()
+            .gap(px(6.))
+            .min_w_0()
+            .overflow_hidden()
+            .child(
+                div().flex_shrink_0().child(
+                    Text::label_medium(self.meta_line.clone())
+                        .monospace(true)
+                        .color(ColorRole::OnSurfaceVariant),
+                ),
+            );
+
+        for tag in &self.domain_tags {
+            meta_row = meta_row.child(tonal_pill(
+                tag,
+                ColorRole::SecondaryContainer,
+                ColorRole::OnSecondaryContainer,
+                false,
+                window,
+                cx,
+            ));
+        }
+
+        // Non-interactive visual replica of the right-side controls (reveal, delete, active Switch)
+        // so the entire card floats cleanly without registering duplicate element IDs.
+        let icon_color = role_color(ColorRole::OnSurfaceVariant, window, cx).opacity(0.85);
+        let visual_controls = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .flex_shrink_0()
+            .child(
+                div()
+                    .size(px(28.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        symbol_icon(Symbol::FOLDER_OPEN)
+                            .size(px(18.))
+                            .color_override(icon_color),
+                    ),
+            )
+            .child(
+                div()
+                    .size(px(28.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        symbol_icon(Symbol::DELETE)
+                            .size(px(18.))
+                            .color_override(icon_color),
+                    ),
+            )
+            .child(
+                div()
+                    .w(px(46.))
+                    .h(px(26.))
+                    .px(px(3.))
+                    .rounded_full()
+                    .bg(role_color(ColorRole::Primary, window, cx))
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .child(div().size(px(20.)).rounded_full().bg(role_color(
+                        ColorRole::OnPrimary,
+                        window,
+                        cx,
+                    ))),
+            );
+
+        div()
+            .w(self.width)
+            .h(px(SOUND_ROW_HEIGHT_PX))
+            .px(px(16.))
+            .rounded(px(12.))
+            .bg(role_color(ColorRole::SurfaceContainerHighest, window, cx))
+            .border_1()
+            .border_color(role_color(ColorRole::Primary, window, cx).opacity(0.75))
+            .shadow_lg()
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .gap(px(3.))
+                    .overflow_hidden()
+                    .child(
+                        Text::title_small(self.name.clone())
+                            .color(ColorRole::OnSurface)
+                            .truncate_to_container(),
+                    )
+                    .child(meta_row),
+            )
+            .child(visual_controls)
+    }
+}
+
+/// Callbacks wired from [`crate::shell::AppShell`] into [`ManageView`].
+#[derive(Clone)]
+pub struct ManageCallbacks {
+    /// Open native file picker for archives/files (`files: true, directories: false`).
+    pub on_import_files: ManageActionFn,
+    /// Open native folder picker (`files: false, directories: true`).
+    pub on_import_folder: ManageActionFn,
+    /// Scan `<WT_ROOT>/UserSkins/` and adopt unmanaged skins.
+    pub on_adopt_skins: ManageActionFn,
+    /// Toggle a mod in the active playset (`kind`, `id`, `display_name`, `next_enabled`).
+    pub on_toggle_mod: ToggleModFn,
+    /// Reorder an enabled sound mod to `target_index` (`id`, `display_name`, `target_index`).
+    pub on_reorder_sound: ReorderSoundFn,
+    /// Reveal mod directory/file in OS Explorer (`kind`, `id`).
+    pub on_reveal_mod: RevealModFn,
+    /// Request confirmation to delete a mod from library (`kind`, `id`, `display_name`).
+    pub on_delete_mod: DeleteModFn,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CardInteractionState {
+    is_read_only: bool,
+    delete_disabled: bool,
+}
+
+/// Mod management workspace backed by [`AppStore`].
 pub struct ManageView {
-    store: Entity<MockStore>,
+    store: Entity<AppStore>,
     category: ManageCategory,
     filter: StatusFilter,
+    playset_menu_open: bool,
     scroll: ScrollHandle,
-    on_toast: ToastFn,
+    playset_actions: PlaysetMenuActions,
+    callbacks: ManageCallbacks,
+
+    // Transient in-memory state for live whole-card sound drag-reordering
+    drag_sound_id: Option<String>,
+    drag_sound_name: Option<String>,
+    drag_original_order: Option<Vec<String>>,
+    drag_preview_order: Option<Vec<String>>,
+    drag_source_width: Option<Pixels>,
+    /// Optimistic order retained for the brief window after drop until `apply_snapshot` lands
+    /// with a new `revision`, avoiding any 1-frame snap-back flash.
+    pending_reorder: Option<(u64, Option<String>, Vec<String>)>,
+    /// Prepainted bounds of enabled sound rows in current vertical slot order.
+    enabled_row_bounds: Rc<RefCell<Vec<Bounds<Pixels>>>>,
+    /// Active vertical slide animations `(start_dy_px, generation)` for non-dragged sound cards
+    /// displaced during live drag reordering. Cleared when drag finishes so resting rows stay 0fps.
+    sound_slide_anims: HashMap<String, (f32, u64)>,
+    /// Monotonic counter bumped on each live slot shift so GPUI mounts a fresh slide animation.
+    sound_slide_gen: u64,
 }
 
 impl ManageView {
     /// Creates a new Manage view starting on `initial_category`.
     pub fn new(
-        store: Entity<MockStore>,
+        store: Entity<AppStore>,
         initial_category: ManageCategory,
-        on_toast: impl Fn(SharedString, &mut Window, &mut App) + 'static,
+        playset_actions: PlaysetMenuActions,
+        callbacks: ManageCallbacks,
     ) -> Self {
         Self {
             store,
             category: initial_category,
             filter: StatusFilter::All,
+            playset_menu_open: false,
             scroll: ScrollHandle::new(),
-            on_toast: Rc::new(on_toast),
+            playset_actions,
+            callbacks,
+            drag_sound_id: None,
+            drag_sound_name: None,
+            drag_original_order: None,
+            drag_preview_order: None,
+            drag_source_width: None,
+            pending_reorder: None,
+            enabled_row_bounds: Rc::new(RefCell::new(Vec::new())),
+            sound_slide_anims: HashMap::new(),
+            sound_slide_gen: 0,
         }
     }
 
-    /// Programmatically switches the active top category (e.g. from Home summary cards).
-    pub fn set_category(&mut self, category: ManageCategory, cx: &mut Context<Self>) {
-        if self.category != category {
-            self.category = category;
-            self.filter = StatusFilter::All;
+    fn clear_sound_drag(&mut self) {
+        self.drag_sound_id = None;
+        self.drag_sound_name = None;
+        self.drag_original_order = None;
+        self.drag_preview_order = None;
+        self.drag_source_width = None;
+        self.sound_slide_anims.clear();
+    }
+
+    fn record_sound_slide_anims(
+        &mut self,
+        old_order: &[String],
+        new_order: &[String],
+        dragged_id: &str,
+    ) {
+        let offsets = compute_sound_slide_offsets(old_order, new_order, dragged_id);
+        if offsets.is_empty() {
+            return;
+        }
+        self.sound_slide_gen = self.sound_slide_gen.wrapping_add(1);
+        let generation = self.sound_slide_gen;
+        for (mod_id, start_dy) in offsets {
+            self.sound_slide_anims
+                .insert(mod_id, (start_dy, generation));
+        }
+        self.sound_slide_anims.remove(dragged_id);
+    }
+
+    fn begin_sound_drag(
+        &mut self,
+        mod_id: String,
+        name: String,
+        enabled_ids: Vec<String>,
+        row_width: Option<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.drag_sound_id = Some(mod_id);
+        self.drag_sound_name = Some(name);
+        self.drag_original_order = Some(enabled_ids.clone());
+        self.drag_preview_order = Some(enabled_ids);
+        self.drag_source_width = row_width;
+        self.pending_reorder = None;
+        self.sound_slide_anims.clear();
+        cx.notify();
+    }
+
+    fn handle_sound_drag_move(
+        &mut self,
+        dragged_id: &str,
+        target_slot: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.drag_sound_id.as_deref() != Some(dragged_id) {
+            return;
+        }
+        match target_slot {
+            Some(slot) => {
+                let mut next_orders = None;
+                if let Some(preview) = self.drag_preview_order.as_mut() {
+                    let old_order = preview.clone();
+                    if apply_live_sound_reorder(preview, dragged_id, slot) {
+                        next_orders = Some((old_order, preview.clone()));
+                    }
+                }
+                if let Some((old_order, new_order)) = next_orders {
+                    self.record_sound_slide_anims(&old_order, &new_order, dragged_id);
+                    cx.notify();
+                }
+            }
+            None => {
+                // Cursor moved into the disabled-sounds section: revert preview back to original
+                // order so dragging onto disabled rows visually rejects and never commits.
+                let mut reverted_orders = None;
+                if let (Some(orig), Some(preview)) = (
+                    self.drag_original_order.as_ref(),
+                    self.drag_preview_order.as_mut(),
+                ) && preview != orig
+                {
+                    let old_order = preview.clone();
+                    *preview = orig.clone();
+                    reverted_orders = Some((old_order, preview.clone()));
+                }
+                if let Some((old_order, new_order)) = reverted_orders {
+                    self.record_sound_slide_anims(&old_order, &new_order, dragged_id);
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    fn finish_sound_drag(
+        &mut self,
+        snap_revision: u64,
+        manage_playset_id: Option<String>,
+        defer_commit: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mod_id) = self.drag_sound_id.take() else {
+            self.clear_sound_drag();
+            return;
+        };
+        let name = self.drag_sound_name.take().unwrap_or_default();
+        let orig_order = self.drag_original_order.take();
+        let preview_order = self.drag_preview_order.take();
+        self.drag_source_width = None;
+        self.sound_slide_anims.clear();
+
+        if let (Some(orig), Some(preview)) = (orig_order, preview_order)
+            && let (Some(orig_idx), Some(final_idx)) = (
+                orig.iter().position(|id| id == &mod_id),
+                preview.iter().position(|id| id == &mod_id),
+            )
+            && orig_idx != final_idx
+        {
+            self.pending_reorder = Some((snap_revision, manage_playset_id, preview));
+            let on_reorder = Rc::clone(&self.callbacks.on_reorder_sound);
+            if defer_commit {
+                window.defer(cx, move |window, cx| {
+                    on_reorder(mod_id, name, final_idx, window, cx);
+                });
+            } else {
+                on_reorder(mod_id, name, final_idx, window, cx);
+            }
+        }
+
+        if !defer_commit {
             cx.notify();
         }
     }
 
-    /// Connected Material 3 pill `ButtonGroup` with spring sliding indicator (matching Verve).
+    /// Programmatically switches the active top category (e.g. from Home summary cards or import).
+    pub fn set_category(&mut self, category: ManageCategory, cx: &mut Context<Self>) {
+        if self.category != category {
+            self.category = category;
+            self.filter = StatusFilter::All;
+            self.clear_sound_drag();
+            self.pending_reorder = None;
+            cx.notify();
+        }
+    }
+
+    /// Connected Material 3 pill `ButtonGroup` with spring sliding indicator (left-aligned).
     fn render_category_switcher(
         &self,
         window: &Window,
@@ -82,6 +535,14 @@ impl ManageView {
                 ManageCategory::Localization.as_id(),
                 rust_i18n::t!("manage.tabs.localization").into_owned(),
             ),
+            ButtonGroupItem::new(
+                ManageCategory::Hangars.as_id(),
+                rust_i18n::t!("manage.tabs.hangars").into_owned(),
+            ),
+            ButtonGroupItem::new(
+                ManageCategory::Missions.as_id(),
+                rust_i18n::t!("manage.tabs.missions").into_owned(),
+            ),
         ];
 
         let group = ButtonGroup::connected(
@@ -104,6 +565,8 @@ impl ManageView {
                     if view.category != next {
                         view.category = next;
                         view.filter = StatusFilter::All;
+                        view.clear_sound_drag();
+                        view.pending_reorder = None;
                         cx.notify();
                     }
                 });
@@ -119,11 +582,42 @@ impl ManageView {
             .child(group)
     }
 
-    fn render_filter_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_filter_bar(&self, has_game_dir: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let weak_all = cx.entity().downgrade();
         let weak_on = cx.entity().downgrade();
         let weak_off = cx.entity().downgrade();
-        let on_toast = Rc::clone(&self.on_toast);
+
+        let on_files_primary = Rc::clone(&self.callbacks.on_import_files);
+        let on_files_menu = Rc::clone(&self.callbacks.on_import_files);
+        let on_folder_menu = Rc::clone(&self.callbacks.on_import_folder);
+        let on_adopt_menu = Rc::clone(&self.callbacks.on_adopt_skins);
+
+        let mut import_menu_items = vec![
+            MenuItem::new(
+                "manage-import-files",
+                rust_i18n::t!("manage.import_files").into_owned(),
+            )
+            .leading(|| symbol_icon(Symbol::UPLOAD_FILE).size(px(18.)))
+            .on_activate(move |window, cx| on_files_menu(window, cx)),
+            MenuItem::new(
+                "manage-import-folder",
+                rust_i18n::t!("manage.import_folder").into_owned(),
+            )
+            .leading(|| symbol_icon(Symbol::DRIVE_FOLDER_UPLOAD).size(px(18.)))
+            .on_activate(move |window, cx| on_folder_menu(window, cx)),
+        ];
+
+        if self.category == ManageCategory::Skins && has_game_dir {
+            import_menu_items.push(MenuItem::divider("manage-import-divider"));
+            import_menu_items.push(
+                MenuItem::new(
+                    "manage-adopt-skins",
+                    rust_i18n::t!("manage.adopt_skins").into_owned(),
+                )
+                .leading(|| symbol_icon(Symbol::FOLDER_OPEN).size(px(18.)))
+                .on_activate(move |window, cx| on_adopt_menu(window, cx)),
+            );
+        }
 
         div()
             .w_full()
@@ -147,6 +641,7 @@ impl ManageView {
                             let _ = weak_all.update(cx, |view, cx| {
                                 if view.filter != StatusFilter::All {
                                     view.filter = StatusFilter::All;
+                                    view.clear_sound_drag();
                                     cx.notify();
                                 }
                             });
@@ -163,6 +658,7 @@ impl ManageView {
                             let _ = weak_on.update(cx, |view, cx| {
                                 if view.filter != StatusFilter::Enabled {
                                     view.filter = StatusFilter::Enabled;
+                                    view.clear_sound_drag();
                                     cx.notify();
                                 }
                             });
@@ -179,6 +675,7 @@ impl ManageView {
                             let _ = weak_off.update(cx, |view, cx| {
                                 if view.filter != StatusFilter::Disabled {
                                     view.filter = StatusFilter::Disabled;
+                                    view.clear_sound_drag();
                                     cx.notify();
                                 }
                             });
@@ -186,615 +683,1125 @@ impl ManageView {
                     ),
             )
             .child(
-                Button::tonal(
-                    "manage-import-btn",
+                SplitButton::new(
+                    "manage-import-split",
                     rust_i18n::t!("manage.import_action").into_owned(),
+                    rust_i18n::t!("manage.import_more_label").into_owned(),
+                    import_menu_items,
                 )
+                .variant(ButtonVariant::FilledTonal)
                 .size(ControlSize::Small)
+                .menu_anchor(Anchor::TopRight)
                 .leading_icon(symbol_icon(Symbol::UPLOAD))
-                .on_activate(move |window, cx| {
-                    on_toast(
-                        rust_i18n::t!("manage.import_mock_toast")
-                            .into_owned()
-                            .into(),
-                        window,
-                        cx,
-                    );
-                }),
+                .on_activate(move |window, cx| on_files_primary(window, cx)),
             )
     }
 
-    /// Skins Card: ONLY name, vehicle ID, size, and switch.
-    fn render_skin_card(
+    /// Shared fixed-height 2-column grid card container ensuring 100% identical height and
+    /// flush-aligned bottom action rows across Skins, Sights, Localization, Hangars, and Missions.
+    #[allow(clippy::too_many_arguments)]
+    fn render_grid_card(
         &self,
-        skin: &MockSkin,
-        locale: crate::i18n::AppLocale,
+        card_id: SharedString,
+        title: String,
+        subtitle: Option<String>,
+        badges: Vec<AnyElement>,
+        controls: impl IntoElement,
+        enabled: bool,
         window: &Window,
         cx: &App,
     ) -> AnyElement {
-        let store = self.store.clone();
-        let on_toast = Rc::clone(&self.on_toast);
-        let skin_id = skin.id;
-        let title_str = skin.title.get(locale).to_owned();
-        let title_for_toast = title_str.clone();
+        let card_bg = card_container_color(enabled, window, cx);
+        let badge_row = div()
+            .flex()
+            .items_center()
+            .flex_nowrap()
+            .gap(px(6.))
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .children(badges);
 
-        let card_bg = if skin.enabled {
-            role_color(ColorRole::SurfaceContainerLow, window, cx)
-        } else {
-            role_color(ColorRole::SurfaceContainerLowest, window, cx)
-        };
-
-        Card::elevated(SharedString::from(format!("skin-card-{}", skin.id)))
+        let subtitle_id = SharedString::from(format!("{card_id}-subtitle"));
+        Card::elevated(card_id)
             .shape(CornerRole::Large.shape())
             .content_padding(LogicalEdges::all(16.))
-            .gap(px(12.))
+            .gap(px(0.))
             .colors(CardColors {
                 container: Some(card_bg),
                 ..CardColors::default()
             })
             .child(
                 div()
+                    .w_full()
+                    .h(px(GRID_CARD_INNER_HEIGHT_PX))
                     .flex()
                     .flex_col()
-                    .gap(px(4.))
+                    .justify_between()
                     .min_w_0()
-                    .child(
-                        Text::title_small(title_str)
-                            .color(ColorRole::OnSurface)
-                            .truncate_to_container(),
-                    )
-                    .child(
-                        Text::label_medium(skin.vehicle_id)
-                            .monospace(true)
-                            .color(ColorRole::OnSurfaceVariant)
-                            .truncate_to_container(),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.))
-                    .child(tonal_pill(
-                        &format!("{} MB", skin.size_mb),
-                        ColorRole::SurfaceContainerHigh,
-                        ColorRole::OnSurfaceVariant,
-                        window,
-                        cx,
-                    ))
-                    .child(
-                        Switch::new(
-                            SharedString::from(format!("skin-switch-{}", skin.id)),
-                            skin.title.get(locale),
-                            skin.enabled,
-                        )
-                        .show_label(false)
-                        .on_change(move |checked, window, cx| {
-                            store.update(cx, |s, cx| {
-                                if let Some(item) = s.skins.iter_mut().find(|i| i.id == skin_id) {
-                                    item.enabled = checked;
-                                    cx.notify();
-                                }
-                            });
-                            let msg = if checked {
-                                rust_i18n::t!("manage.toggled_on", name = title_for_toast)
-                            } else {
-                                rust_i18n::t!("manage.toggled_off", name = title_for_toast)
-                            };
-                            on_toast(msg.into_owned().into(), window, cx);
-                        }),
-                    ),
-            )
-            .into_any_element()
-    }
-
-    /// Sounds Card: no category tags, version number only (color-coded), priority controls, switch.
-    fn render_sound_card(
-        &self,
-        slot: (usize, usize),
-        pack: &MockSoundMod,
-        conflicts: &BTreeMap<&'static str, Vec<&'static str>>,
-        locale: crate::i18n::AppLocale,
-        window: &Window,
-        cx: &App,
-    ) -> AnyElement {
-        let (rank, total_packs) = slot;
-        let store_toggle = self.store.clone();
-        let store_up = self.store.clone();
-        let store_down = self.store.clone();
-        let toast_toggle = Rc::clone(&self.on_toast);
-        let toast_up = Rc::clone(&self.on_toast);
-        let toast_down = Rc::clone(&self.on_toast);
-
-        let pack_id = pack.id;
-        let title_str = pack.title.get(locale).to_owned();
-        let title_for_toast = title_str.clone();
-        let pack_conflicts = conflicts.get(pack.id);
-
-        let card_bg = if pack.enabled {
-            role_color(ColorRole::SurfaceContainerLow, window, cx)
-        } else {
-            role_color(ColorRole::SurfaceContainerLowest, window, cx)
-        };
-
-        let ver_label = format!("v{}", pack.verified_version);
-        let ver_badge = if pack.version_current {
-            tonal_pill(
-                &ver_label,
-                ColorRole::SuccessContainer,
-                ColorRole::OnSuccessContainer,
-                window,
-                cx,
-            )
-        } else {
-            tonal_pill(
-                &ver_label,
-                ColorRole::ErrorContainer,
-                ColorRole::OnErrorContainer,
-                window,
-                cx,
-            )
-        };
-
-        let mut conflict_row = div().flex().items_center().flex_wrap().gap(px(6.));
-        if let Some(banks) = pack_conflicts {
-            for bank in banks {
-                conflict_row = conflict_row.child(tonal_pill(
-                    &rust_i18n::t!("manage.sounds.conflict_chip", bank = bank),
-                    ColorRole::ErrorContainer,
-                    ColorRole::OnErrorContainer,
-                    window,
-                    cx,
-                ));
-            }
-        }
-
-        Card::elevated(SharedString::from(format!("sound-card-{}", pack.id)))
-            .shape(CornerRole::Large.shape())
-            .content_padding(LogicalEdges::all(16.))
-            .gap(px(10.))
-            .colors(CardColors {
-                container: Some(card_bg),
-                ..CardColors::default()
-            })
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.))
+                    .overflow_hidden()
                     .child(
                         div()
                             .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .flex_1()
+                            .flex_col()
+                            .gap(px(4.))
                             .min_w_0()
                             .child(
-                                div()
-                                    .px(px(7.))
-                                    .py(px(2.))
-                                    .rounded(px(8.))
-                                    .bg(role_color(ColorRole::PrimaryContainer, window, cx))
-                                    .flex_shrink_0()
-                                    .child(
-                                        Text::label_medium(format!("#{}", rank + 1))
-                                            .monospace(true)
-                                            .color(ColorRole::OnPrimaryContainer),
-                                    ),
+                                Text::title_small(title)
+                                    .color(ColorRole::OnSurface)
+                                    .truncate_to_container(),
                             )
-                            .child(
-                                div().flex_1().min_w_0().child(
-                                    Text::title_small(title_str)
-                                        .color(ColorRole::OnSurface)
+                            .when_some(subtitle, |col, sub| {
+                                col.child(
+                                    Text::label_medium(sub)
+                                        .id(subtitle_id)
+                                        .monospace(true)
+                                        .color(ColorRole::OnSurfaceVariant)
                                         .truncate_to_container(),
-                                ),
-                            ),
+                                )
+                            }),
                     )
-                    .child(ver_badge),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(Text::label_medium(pack.author).color(ColorRole::OnSurfaceVariant))
-                    .child(tonal_pill(
-                        &format!(
-                            "{} · {} MB",
-                            rust_i18n::t!("manage.sounds.banks_count", count = pack.banks.len()),
-                            pack.size_mb
-                        ),
-                        ColorRole::SurfaceContainerHigh,
-                        ColorRole::OnSurfaceVariant,
-                        window,
-                        cx,
-                    )),
-            )
-            .when(pack_conflicts.is_some(), |card| card.child(conflict_row))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.))
-                    .pt(px(2.))
                     .child(
                         div()
+                            .w_full()
                             .flex()
                             .items_center()
-                            .gap(px(4.))
-                            .child(
-                                IconButton::standard(
-                                    SharedString::from(format!("sound-up-{}", pack.id)),
-                                    rust_i18n::t!("manage.sounds.priority_up").into_owned(),
-                                    symbol_icon(Symbol::ARROW_UPWARD),
-                                )
-                                .size(ControlSize::Small)
-                                .disabled(rank == 0)
-                                .on_activate(move |window, cx| {
-                                    let moved = store_up.update(cx, |s, cx| {
-                                        let r = s.move_sound_priority(pack_id, -1);
-                                        if r.is_some() {
-                                            cx.notify();
-                                        }
-                                        r.map(|t| t.get(s.locale).to_owned())
-                                    });
-                                    if let Some(name) = moved {
-                                        toast_up(
-                                            rust_i18n::t!("manage.priority_moved", name = name)
-                                                .into_owned()
-                                                .into(),
-                                            window,
-                                            cx,
-                                        );
-                                    }
-                                }),
-                            )
-                            .child(
-                                IconButton::standard(
-                                    SharedString::from(format!("sound-down-{}", pack.id)),
-                                    rust_i18n::t!("manage.sounds.priority_down").into_owned(),
-                                    symbol_icon(Symbol::ARROW_DOWNWARD),
-                                )
-                                .size(ControlSize::Small)
-                                .disabled(rank + 1 >= total_packs)
-                                .on_activate(move |window, cx| {
-                                    let moved = store_down.update(cx, |s, cx| {
-                                        let r = s.move_sound_priority(pack_id, 1);
-                                        if r.is_some() {
-                                            cx.notify();
-                                        }
-                                        r.map(|t| t.get(s.locale).to_owned())
-                                    });
-                                    if let Some(name) = moved {
-                                        toast_down(
-                                            rust_i18n::t!("manage.priority_moved", name = name)
-                                                .into_owned()
-                                                .into(),
-                                            window,
-                                            cx,
-                                        );
-                                    }
-                                }),
-                            ),
-                    )
-                    .child(
-                        Switch::new(
-                            SharedString::from(format!("sound-switch-{}", pack.id)),
-                            pack.title.get(locale),
-                            pack.enabled,
-                        )
-                        .show_label(false)
-                        .on_change(move |checked, window, cx| {
-                            store_toggle.update(cx, |s, cx| {
-                                if let Some(item) = s.sounds.iter_mut().find(|i| i.id == pack_id) {
-                                    item.enabled = checked;
-                                    cx.notify();
-                                }
-                            });
-                            let msg = if checked {
-                                rust_i18n::t!("manage.toggled_on", name = title_for_toast)
-                            } else {
-                                rust_i18n::t!("manage.toggled_off", name = title_for_toast)
-                            };
-                            toast_toggle(msg.into_owned().into(), window, cx);
-                        }),
+                            .justify_between()
+                            .gap(px(8.))
+                            .min_w_0()
+                            .child(badge_row)
+                            .child(controls),
                     ),
             )
             .into_any_element()
     }
 
-    /// Sights Card: ONLY `.blk`-derivable essential info (title, scope/vehicle, `.blk` filename, switch).
-    fn render_sight_card(
+    /// Skins Card: ONLY real fields (display name, vehicle IDs / .blk count, byte size,
+    /// reveal, delete, switch).
+    fn render_skin_card(
         &self,
-        sight: &MockSight,
-        locale: crate::i18n::AppLocale,
+        item: &SkinViewItem,
+        state: CardInteractionState,
         window: &Window,
         cx: &App,
     ) -> AnyElement {
-        let store = self.store.clone();
-        let on_toast = Rc::clone(&self.on_toast);
-        let sight_id = sight.id;
-        let title_str = sight.title.get(locale).to_owned();
-        let title_for_toast = title_str.clone();
-
-        let card_bg = if sight.enabled {
-            role_color(ColorRole::SurfaceContainerLow, window, cx)
+        let rec = &item.record;
+        let subtitle = if !rec.vehicle_ids.is_empty() {
+            rec.vehicle_ids.join(" · ")
         } else {
-            role_color(ColorRole::SurfaceContainerLowest, window, cx)
+            rust_i18n::t!("manage.skins.blk_count", count = rec.blk_files.len()).into_owned()
         };
 
-        Card::elevated(SharedString::from(format!("sight-card-{}", sight.id)))
-            .shape(CornerRole::Large.shape())
-            .content_padding(LogicalEdges::all(16.))
+        let badges = vec![
+            tonal_pill_with_id(
+                SharedString::from(format!("mission-size-{}", rec.id)),
+                &format_bytes(rec.byte_size),
+                ColorRole::SurfaceContainerHigh,
+                ColorRole::OnSurfaceVariant,
+                true,
+                window,
+                cx,
+            )
+            .into_any_element(),
+        ];
+
+        let controls = self.render_card_controls(
+            ModKind::Skin,
+            &rec.id,
+            &rec.display_name,
+            item.enabled,
+            state,
+        );
+
+        self.render_grid_card(
+            SharedString::from(format!("skin-card-{}", rec.id)),
+            rec.display_name.clone(),
+            Some(subtitle),
+            badges,
+            controls,
+            item.enabled,
+            window,
+            cx,
+        )
+    }
+
+    /// Compact single-column Sounds row (`h(px(64.))`):
+    /// - Enabled rows render at the top in vertical priority order (no 6-dot handle, no `#1`
+    ///   number badge) and support whole-card floating drag with real-time live reordering
+    ///   among enabled rows when the viewed playset is unlocked.
+    /// - While an enabled row is being dragged, its current slot renders as a sleek dashed tonal
+    ///   placeholder of identical `64px` height so the lifted card visibly floats out of its slot.
+    /// - Disabled rows render below a divider with NO drag or drop handlers so disabled rows can
+    ///   neither be dragged nor receive drops.
+    fn render_sound_row(
+        &self,
+        item: &SoundViewItem,
+        state: CardInteractionState,
+        enabled_ids_snapshot: &[String],
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let rec = &item.record;
+        let is_dragged_placeholder =
+            item.enabled && self.drag_sound_id.as_deref() == Some(rec.id.as_str());
+
+        if is_dragged_placeholder {
+            return div()
+                .id(SharedString::from(format!("sound-placeholder-{}", rec.id)))
+                .w_full()
+                .h(px(SOUND_ROW_HEIGHT_PX))
+                .rounded(px(12.))
+                .bg(role_color(ColorRole::PrimaryContainer, window, cx).opacity(0.20))
+                .border_2()
+                .border_dashed()
+                .border_color(role_color(ColorRole::Primary, window, cx).opacity(0.55))
+                .into_any_element();
+        }
+
+        let card_bg = card_container_color(item.enabled, window, cx);
+        let can_drag = item.enabled && item.priority_index.is_some() && !state.is_read_only;
+        let meta_line = format!(
+            "{} · {}",
+            rust_i18n::t!("manage.sounds.banks_count", count = rec.bank_files.len()),
+            format_bytes(rec.byte_size)
+        );
+        let domain_labels: Vec<String> = rec.domain_tags.iter().map(sound_domain_label).collect();
+
+        let mut meta_row = div()
+            .flex()
+            .items_center()
+            .flex_nowrap()
+            .gap(px(6.))
+            .min_w_0()
+            .overflow_hidden()
+            .child(
+                div().flex_shrink_0().child(
+                    Text::label_medium(meta_line.clone())
+                        .monospace(true)
+                        .color(ColorRole::OnSurfaceVariant),
+                ),
+            );
+
+        for label in &domain_labels {
+            meta_row = meta_row.child(tonal_pill(
+                label,
+                ColorRole::SecondaryContainer,
+                ColorRole::OnSecondaryContainer,
+                false,
+                window,
+                cx,
+            ));
+        }
+
+        // Stop MouseDown propagation on the right-side controls so clicking Reveal / Delete /
+        // Switch never initiates a card drag.
+        let controls = div()
+            .flex_shrink_0()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(self.render_card_controls(
+                ModKind::Sound,
+                &rec.id,
+                &rec.display_name,
+                item.enabled,
+                state,
+            ));
+
+        let row_content = div()
+            .w_full()
+            .h(px(SOUND_ROW_INNER_HEIGHT_PX))
+            .flex()
+            .items_center()
             .gap(px(12.))
+            .min_w_0()
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .gap(px(3.))
+                    .overflow_hidden()
+                    .child(
+                        Text::title_small(rec.display_name.clone())
+                            .color(ColorRole::OnSurface)
+                            .truncate_to_container(),
+                    )
+                    .child(meta_row),
+            )
+            .child(controls);
+
+        let card = Card::elevated(SharedString::from(format!("sound-row-{}", rec.id)))
+            .shape(CornerRole::Medium.shape())
+            .content_padding(LogicalEdges::new(0., 16., 0., 16.))
+            .gap(px(0.))
             .colors(CardColors {
                 container: Some(card_bg),
                 ..CardColors::default()
             })
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.))
-                    .min_w_0()
-                    .child(
-                        Text::title_small(title_str)
-                            .color(ColorRole::OnSurface)
-                            .truncate_to_container(),
-                    )
-                    .child(
-                        Text::label_medium(sight.blk_file)
-                            .monospace(true)
-                            .color(ColorRole::OnSurfaceVariant)
-                            .truncate_to_container(),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.))
-                    .child(tonal_pill(
-                        sight.target_scope,
-                        if sight.is_universal {
-                            ColorRole::PrimaryContainer
-                        } else {
-                            ColorRole::SecondaryContainer
-                        },
-                        if sight.is_universal {
-                            ColorRole::OnPrimaryContainer
-                        } else {
-                            ColorRole::OnSecondaryContainer
-                        },
-                        window,
-                        cx,
-                    ))
-                    .child(
-                        Switch::new(
-                            SharedString::from(format!("sight-switch-{}", sight.id)),
-                            sight.title.get(locale),
-                            sight.enabled,
-                        )
-                        .show_label(false)
-                        .on_change(move |checked, window, cx| {
-                            store.update(cx, |s, cx| {
-                                if let Some(item) = s.sights.iter_mut().find(|i| i.id == sight_id) {
-                                    item.enabled = checked;
-                                    cx.notify();
-                                }
-                            });
-                            let msg = if checked {
-                                rust_i18n::t!("manage.toggled_on", name = title_for_toast)
-                            } else {
-                                rust_i18n::t!("manage.toggled_off", name = title_for_toast)
-                            };
-                            on_toast(msg.into_owned().into(), window, cx);
-                        }),
-                    ),
-            )
-            .into_any_element()
-    }
+            .child(row_content);
 
-    /// Localization Card: no kind pill, no preview box — title, CSV targets, color-coded base version, count, switch.
-    fn render_loc_card(
-        &self,
-        overlay: &MockLocOverlay,
-        locale: crate::i18n::AppLocale,
-        window: &Window,
-        cx: &App,
-    ) -> AnyElement {
-        let store = self.store.clone();
-        let on_toast = Rc::clone(&self.on_toast);
-        let overlay_id = overlay.id;
-        let title_str = overlay.title.get(locale).to_owned();
-        let title_for_toast = title_str.clone();
+        let mut wrapper = div()
+            .id(SharedString::from(format!("sound-drop-{}", rec.id)))
+            .w_full()
+            .h(px(SOUND_ROW_HEIGHT_PX));
 
-        let card_bg = if overlay.enabled {
-            role_color(ColorRole::SurfaceContainerLow, window, cx)
-        } else {
-            role_color(ColorRole::SurfaceContainerLowest, window, cx)
-        };
+        if can_drag {
+            let drag_payload = DraggedSound {
+                mod_id: rec.id.clone(),
+                name: rec.display_name.clone(),
+                meta_line,
+                domain_tags: domain_labels,
+            };
+            let weak_view = cx.entity().downgrade();
+            let row_bounds_ref = Rc::clone(&self.enabled_row_bounds);
+            let initial_enabled_ids = enabled_ids_snapshot.to_vec();
 
-        let ver_label = format!("v{}", overlay.base_version);
-        let sync_pill = if overlay.base_synced {
-            tonal_pill(
-                &ver_label,
-                ColorRole::SuccessContainer,
-                ColorRole::OnSuccessContainer,
-                window,
-                cx,
-            )
-        } else {
-            tonal_pill(
-                &ver_label,
-                ColorRole::ErrorContainer,
-                ColorRole::OnErrorContainer,
-                window,
-                cx,
-            )
-        };
-
-        let mut csv_row = div().flex().items_center().flex_wrap().gap(px(6.));
-        for csv in overlay.target_csvs {
-            csv_row = csv_row.child(
-                div()
-                    .px(px(8.))
-                    .py(px(2.))
-                    .rounded(px(6.))
-                    .bg(role_color(ColorRole::SurfaceContainerHigh, window, cx))
-                    .child(
-                        Text::label_small(*csv)
-                            .monospace(true)
-                            .color(ColorRole::OnSurfaceVariant),
-                    ),
+            wrapper = wrapper.cursor_grab().on_drag(
+                drag_payload,
+                move |dragged, _offset, _window, cx| {
+                    let captured_width = row_bounds_ref
+                        .borrow()
+                        .first()
+                        .map(|b| b.size.width)
+                        .filter(|w| *w > px(120.));
+                    let preview_width =
+                        captured_width.unwrap_or(px(SOUND_DRAG_PREVIEW_FALLBACK_WIDTH_PX));
+                    let _ = weak_view.update(cx, |view, cx| {
+                        view.begin_sound_drag(
+                            dragged.mod_id.clone(),
+                            dragged.name.clone(),
+                            initial_enabled_ids.clone(),
+                            captured_width,
+                            cx,
+                        );
+                    });
+                    let name = dragged.name.clone();
+                    let meta_line = dragged.meta_line.clone();
+                    let domain_tags = dragged.domain_tags.clone();
+                    cx.new(|_| SoundDragPreview {
+                        name,
+                        meta_line,
+                        domain_tags,
+                        width: preview_width,
+                    })
+                },
             );
         }
 
-        Card::elevated(SharedString::from(format!("loc-card-{}", overlay.id)))
-            .shape(CornerRole::Large.shape())
-            .content_padding(LogicalEdges::all(16.))
-            .gap(px(10.))
-            .colors(CardColors {
-                container: Some(card_bg),
-                ..CardColors::default()
-            })
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.))
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            Text::title_small(title_str)
-                                .color(ColorRole::OnSurface)
-                                .truncate_to_container(),
-                        ),
+        let row_body: AnyElement = if item.enabled
+            && !cx.reduce_motion()
+            && let Some(&(start_dy, generation)) = self.sound_slide_anims.get(&rec.id)
+            && start_dy.abs() > 0.5
+        {
+            let anim_id = ElementId::Name(format!("sound-slide-{}-{generation}", rec.id).into());
+            div()
+                .relative()
+                .w_full()
+                .h(px(SOUND_ROW_HEIGHT_PX))
+                .child(card)
+                .with_animation(
+                    anim_id,
+                    Animation::new(SOUND_SLIDE_DURATION).with_easing(gpui::ease_out_quint()),
+                    move |el, delta| el.top(px(start_dy * (1.0 - delta))),
+                )
+                .into_any_element()
+        } else {
+            card.into_any_element()
+        };
+
+        wrapper.child(row_body).into_any_element()
+    }
+
+    /// Sights Card: ONLY real fields (display name, .blk filename or count, real scope,
+    /// byte size, reveal, delete, switch).
+    fn render_sight_card(
+        &self,
+        item: &SightViewItem,
+        state: CardInteractionState,
+        window: &Window,
+        cx: &App,
+    ) -> AnyElement {
+        let rec = &item.record;
+
+        let blk_subtitle = if rec.blk_files.len() == 1 {
+            rec.blk_files[0].clone()
+        } else {
+            rust_i18n::t!("manage.sights.blk_count", count = rec.blk_files.len()).into_owned()
+        };
+
+        let (scope_label, is_universal) = match &rec.scope {
+            SightScope::AllTanks => (rust_i18n::t!("manage.sights.all_tanks").into_owned(), true),
+            SightScope::Vehicles(vs) => {
+                if vs.len() <= 2 {
+                    (vs.join(", "), false)
+                } else {
+                    (
+                        rust_i18n::t!("manage.sights.vehicles_count", count = vs.len())
+                            .into_owned(),
+                        false,
                     )
-                    .child(sync_pill),
+                }
+            }
+        };
+
+        let badges = vec![
+            tonal_pill_with_id(
+                SharedString::from(format!("sight-scope-{}", rec.id)),
+                &scope_label,
+                if is_universal {
+                    ColorRole::PrimaryContainer
+                } else {
+                    ColorRole::SecondaryContainer
+                },
+                if is_universal {
+                    ColorRole::OnPrimaryContainer
+                } else {
+                    ColorRole::OnSecondaryContainer
+                },
+                !is_universal,
+                window,
+                cx,
             )
-            .child(csv_row)
+            .into_any_element(),
+            tonal_pill_with_id(
+                SharedString::from(format!("sight-size-{}", rec.id)),
+                &format_bytes(rec.byte_size),
+                ColorRole::SurfaceContainerHigh,
+                ColorRole::OnSurfaceVariant,
+                true,
+                window,
+                cx,
+            )
+            .into_any_element(),
+        ];
+
+        let controls = self.render_card_controls(
+            ModKind::Sight,
+            &rec.id,
+            &rec.display_name,
+            item.enabled,
+            state,
+        );
+
+        self.render_grid_card(
+            SharedString::from(format!("sight-card-{}", rec.id)),
+            rec.display_name.clone(),
+            Some(blk_subtitle),
+            badges,
+            controls,
+            item.enabled,
+            window,
+            cx,
+        )
+    }
+
+    /// Localization Card: ONLY clean real fields (display name, real paradigm badge, byte size,
+    /// reveal, delete, switch — no redundant CSV count or entry count clutter).
+    fn render_loc_card(
+        &self,
+        item: &LocViewItem,
+        state: CardInteractionState,
+        window: &Window,
+        cx: &App,
+    ) -> AnyElement {
+        let rec = &item.record;
+
+        let controls = self.render_card_controls(
+            ModKind::Localization,
+            &rec.id,
+            &rec.display_name,
+            item.enabled,
+            state,
+        );
+
+        let badges = vec![
+            tonal_pill_with_id(
+                SharedString::from(format!("loc-paradigm-{}", rec.id)),
+                &loc_paradigm_label(rec.paradigm),
+                ColorRole::SecondaryContainer,
+                ColorRole::OnSecondaryContainer,
+                true,
+                window,
+                cx,
+            )
+            .into_any_element(),
+            tonal_pill_with_id(
+                SharedString::from(format!("loc-size-{}", rec.id)),
+                &format_bytes(rec.byte_size),
+                ColorRole::SurfaceContainerHigh,
+                ColorRole::OnSurfaceVariant,
+                true,
+                window,
+                cx,
+            )
+            .into_any_element(),
+        ];
+
+        self.render_grid_card(
+            SharedString::from(format!("loc-card-{}", rec.id)),
+            rec.display_name.clone(),
+            None,
+            badges,
+            controls,
+            item.enabled,
+            window,
+            cx,
+        )
+    }
+
+    /// Hangars Card: ONLY clean real fields (display name, entry `.blk` filename, byte size,
+    /// optional custom-assets pill when `has_custom_content`, reveal, delete, switch — backend
+    /// enforces single-active hangar per playset).
+    fn render_hangar_card(
+        &self,
+        item: &HangarViewItem,
+        state: CardInteractionState,
+        window: &Window,
+        cx: &App,
+    ) -> AnyElement {
+        let rec = &item.record;
+
+        let mut badges = vec![
+            tonal_pill_with_id(
+                SharedString::from(format!("hangar-size-{}", rec.id)),
+                &format_bytes(rec.byte_size),
+                ColorRole::SurfaceContainerHigh,
+                ColorRole::OnSurfaceVariant,
+                true,
+                window,
+                cx,
+            )
+            .into_any_element(),
+        ];
+
+        if rec.has_custom_content {
+            badges.push(
+                tonal_pill_with_id(
+                    SharedString::from(format!("hangar-custom-{}", rec.id)),
+                    &rust_i18n::t!("manage.hangars.custom_assets"),
+                    ColorRole::SecondaryContainer,
+                    ColorRole::OnSecondaryContainer,
+                    false,
+                    window,
+                    cx,
+                )
+                .into_any_element(),
+            );
+        }
+
+        let controls = self.render_card_controls(
+            ModKind::Hangar,
+            &rec.id,
+            &rec.display_name,
+            item.enabled,
+            state,
+        );
+
+        self.render_grid_card(
+            SharedString::from(format!("hangar-card-{}", rec.id)),
+            rec.display_name.clone(),
+            Some(rec.entry_blk.clone()),
+            badges,
+            controls,
+            item.enabled,
+            window,
+            cx,
+        )
+    }
+
+    /// Missions Card: ONLY clean real fields (display name, `.blk` count or single `.blk`
+    /// filename, byte size, reveal, delete, switch — no redundant localization badge).
+    fn render_mission_card(
+        &self,
+        item: &MissionViewItem,
+        state: CardInteractionState,
+        window: &Window,
+        cx: &App,
+    ) -> AnyElement {
+        let rec = &item.record;
+
+        let blk_subtitle = if rec.mission_blks.len() == 1 {
+            rec.mission_blks[0].clone()
+        } else {
+            rust_i18n::t!("manage.missions.blk_count", count = rec.mission_blks.len()).into_owned()
+        };
+
+        let badges = vec![
+            tonal_pill_with_id(
+                SharedString::from(format!("mission-size-{}", rec.id)),
+                &format_bytes(rec.byte_size),
+                ColorRole::SurfaceContainerHigh,
+                ColorRole::OnSurfaceVariant,
+                true,
+                window,
+                cx,
+            )
+            .into_any_element(),
+        ];
+
+        let controls = self.render_card_controls(
+            ModKind::Mission,
+            &rec.id,
+            &rec.display_name,
+            item.enabled,
+            state,
+        );
+
+        self.render_grid_card(
+            SharedString::from(format!("mission-card-{}", rec.id)),
+            rec.display_name.clone(),
+            Some(blk_subtitle),
+            badges,
+            controls,
+            item.enabled,
+            window,
+            cx,
+        )
+    }
+
+    fn render_card_controls(
+        &self,
+        kind: ModKind,
+        mod_id: &str,
+        display_name: &str,
+        enabled: bool,
+        state: CardInteractionState,
+    ) -> impl IntoElement {
+        let on_reveal = Rc::clone(&self.callbacks.on_reveal_mod);
+        let on_delete = Rc::clone(&self.callbacks.on_delete_mod);
+        let on_toggle = Rc::clone(&self.callbacks.on_toggle_mod);
+
+        let id_reveal = mod_id.to_owned();
+        let id_delete = mod_id.to_owned();
+        let name_delete = display_name.to_owned();
+        let id_toggle = mod_id.to_owned();
+        let name_toggle = display_name.to_owned();
+
+        let reveal_tip = rust_i18n::t!("manage.reveal_action").into_owned();
+        let delete_tip = rust_i18n::t!("manage.delete_mod_action").into_owned();
+
+        div()
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .flex_shrink_0()
+            .child(Tooltip::plain(
+                SharedString::from(format!("tip-reveal-{mod_id}")),
+                IconButton::standard(
+                    SharedString::from(format!("mod-reveal-{mod_id}")),
+                    reveal_tip.clone(),
+                    symbol_icon(Symbol::FOLDER_OPEN),
+                )
+                .size(ControlSize::ExtraSmall)
+                .on_activate(move |window, cx| {
+                    on_reveal(kind, id_reveal.clone(), window, cx);
+                }),
+                reveal_tip,
+            ))
+            .child(Tooltip::plain(
+                SharedString::from(format!("tip-del-{mod_id}")),
+                IconButton::standard(
+                    SharedString::from(format!("mod-del-{mod_id}")),
+                    delete_tip.clone(),
+                    symbol_icon(Symbol::DELETE),
+                )
+                .size(ControlSize::ExtraSmall)
+                .disabled(state.delete_disabled)
+                .on_activate(move |window, cx| {
+                    on_delete(kind, id_delete.clone(), name_delete.clone(), window, cx);
+                }),
+                delete_tip,
+            ))
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.))
-                    .pt(px(2.))
-                    .child(tonal_pill(
-                        &rust_i18n::t!("manage.loc.entries_badge", count = overlay.entry_count),
-                        ColorRole::SurfaceContainerHigh,
-                        ColorRole::OnSurfaceVariant,
-                        window,
-                        cx,
-                    ))
-                    .child(
-                        Switch::new(
-                            SharedString::from(format!("loc-switch-{}", overlay.id)),
-                            overlay.title.get(locale),
-                            overlay.enabled,
-                        )
-                        .show_label(false)
-                        .on_change(move |checked, window, cx| {
-                            store.update(cx, |s, cx| {
-                                if let Some(item) =
-                                    s.localizations.iter_mut().find(|i| i.id == overlay_id)
-                                {
-                                    item.enabled = checked;
-                                    cx.notify();
-                                }
-                            });
-                            let msg = if checked {
-                                rust_i18n::t!("manage.toggled_on", name = title_for_toast)
-                            } else {
-                                rust_i18n::t!("manage.toggled_off", name = title_for_toast)
-                            };
-                            on_toast(msg.into_owned().into(), window, cx);
-                        }),
-                    ),
+                Switch::new(
+                    SharedString::from(format!("mod-switch-{mod_id}")),
+                    display_name.to_owned(),
+                    enabled,
+                )
+                .show_label(false)
+                .disabled(state.is_read_only)
+                .on_change(move |checked, window, cx| {
+                    if !state.is_read_only {
+                        on_toggle(
+                            kind,
+                            id_toggle.clone(),
+                            name_toggle.clone(),
+                            checked,
+                            window,
+                            cx,
+                        );
+                    }
+                }),
             )
-            .into_any_element()
     }
 }
 
 impl Render for ManageView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let snap = self.store.read(cx).clone();
-        let locale = snap.locale;
+        let (snap, manage_playset_id, is_locked, active_snap) = {
+            let s = self.store.read(cx);
+            (
+                s.manage_snapshot().clone(),
+                s.manage_playset_id().map(str::to_owned),
+                s.is_manage_playset_locked(),
+                s.snapshot().clone(),
+            )
+        };
+        let ov = &snap.overview;
+        let is_viewing_vanilla = manage_playset_id.is_none();
+        let is_read_only = is_viewing_vanilla || is_locked;
+        let has_game_dir = ov.game_dir.is_some();
+        let game_running = ov.game_running;
         let filter = self.filter;
-        let conflicts = snap.sound_bank_conflicts();
-        let distinct_conflicts = snap.distinct_bank_conflict_count();
 
-        let cards: Vec<AnyElement> = match self.category {
-            ManageCategory::Skins => snap
-                .skins
-                .iter()
-                .filter(|item| filter.matches(item.enabled))
-                .map(|skin| self.render_skin_card(skin, locale, window, cx))
-                .collect(),
-            ManageCategory::Sounds => {
-                let total = snap.sounds.len();
-                snap.sounds
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, item)| filter.matches(item.enabled))
-                    .map(|(idx, pack)| {
-                        self.render_sound_card((idx, total), pack, &conflicts, locale, window, cx)
-                    })
-                    .collect()
+        // Clear optimistic post-drop order once a newer snapshot or different playset arrives.
+        if let Some((rev, ref ps_id, _)) = self.pending_reorder
+            && (snap.revision != rev || *ps_id != manage_playset_id)
+        {
+            self.pending_reorder = None;
+        }
+
+        // Guard against stuck placeholder state if an active drag ended outside the drop container
+        // or the view switched away / became read-only while dragging.
+        if self.drag_sound_id.is_some() {
+            if self.category != ManageCategory::Sounds || is_read_only {
+                self.clear_sound_drag();
+            } else if !cx.has_active_drag() {
+                self.finish_sound_drag(snap.revision, manage_playset_id.clone(), true, window, cx);
             }
-            ManageCategory::Sights => snap
-                .sights
-                .iter()
-                .filter(|item| filter.matches(item.enabled))
-                .map(|sight| self.render_sight_card(sight, locale, window, cx))
-                .collect(),
-            ManageCategory::Localization => snap
-                .localizations
-                .iter()
-                .filter(|item| filter.matches(item.enabled))
-                .map(|overlay| self.render_loc_card(overlay, locale, window, cx))
-                .collect(),
+        }
+
+        enum ManageItems {
+            Grid(Vec<AnyElement>),
+            Sounds {
+                enabled: Vec<AnyElement>,
+                disabled: Vec<AnyElement>,
+            },
+        }
+
+        let (total_in_cat, items): (usize, ManageItems) = match self.category {
+            ManageCategory::Skins => {
+                let active_ids: BTreeSet<&str> = if game_running && !is_locked {
+                    active_snap
+                        .skins
+                        .items
+                        .iter()
+                        .filter(|i| i.enabled)
+                        .map(|i| i.record.id.as_str())
+                        .collect()
+                } else {
+                    BTreeSet::new()
+                };
+                (
+                    snap.skins.total_count,
+                    ManageItems::Grid(
+                        snap.skins
+                            .items
+                            .iter()
+                            .filter(|item| filter.matches(item.enabled))
+                            .map(|item| {
+                                let state = CardInteractionState {
+                                    is_read_only,
+                                    delete_disabled: is_read_only
+                                        || (game_running
+                                            && active_ids.contains(item.record.id.as_str())),
+                                };
+                                self.render_skin_card(item, state, window, cx)
+                            })
+                            .collect(),
+                    ),
+                )
+            }
+            ManageCategory::Sounds => {
+                let active_ids: BTreeSet<&str> = if game_running && !is_locked {
+                    active_snap
+                        .sounds
+                        .items
+                        .iter()
+                        .filter(|i| i.enabled)
+                        .map(|i| i.record.id.as_str())
+                        .collect()
+                } else {
+                    BTreeSet::new()
+                };
+
+                let enabled_items: Vec<&SoundViewItem> = snap
+                    .sounds
+                    .items
+                    .iter()
+                    .filter(|item| item.enabled && filter.matches(true))
+                    .collect();
+                let disabled_items: Vec<&SoundViewItem> = snap
+                    .sounds
+                    .items
+                    .iter()
+                    .filter(|item| !item.enabled && filter.matches(false))
+                    .collect();
+
+                let canonical_enabled_ids: Vec<String> = enabled_items
+                    .iter()
+                    .map(|item| item.record.id.clone())
+                    .collect();
+
+                // If enabled IDs diverged externally during an active drag, cancel drag cleanly.
+                if let Some(ref preview) = self.drag_preview_order
+                    && !same_id_set(preview, &canonical_enabled_ids)
+                {
+                    self.clear_sound_drag();
+                }
+
+                let display_enabled_ids: Vec<String> =
+                    if let Some(ref preview) = self.drag_preview_order {
+                        preview.clone()
+                    } else if let Some((_, _, ref pending)) = self.pending_reorder
+                        && same_id_set(pending, &canonical_enabled_ids)
+                    {
+                        pending.clone()
+                    } else {
+                        canonical_enabled_ids.clone()
+                    };
+
+                let enabled_by_id: HashMap<&str, &SoundViewItem> = enabled_items
+                    .iter()
+                    .map(|item| (item.record.id.as_str(), *item))
+                    .collect();
+
+                let mut enabled_rows = Vec::with_capacity(display_enabled_ids.len());
+                for id in &display_enabled_ids {
+                    if let Some(item) = enabled_by_id.get(id.as_str()) {
+                        let state = CardInteractionState {
+                            is_read_only,
+                            delete_disabled: is_read_only
+                                || (game_running && active_ids.contains(item.record.id.as_str())),
+                        };
+                        enabled_rows.push(self.render_sound_row(
+                            item,
+                            state,
+                            &canonical_enabled_ids,
+                            window,
+                            cx,
+                        ));
+                    }
+                }
+
+                let mut disabled_rows = Vec::with_capacity(disabled_items.len());
+                for item in disabled_items {
+                    let state = CardInteractionState {
+                        is_read_only,
+                        delete_disabled: is_read_only
+                            || (game_running && active_ids.contains(item.record.id.as_str())),
+                    };
+                    disabled_rows.push(self.render_sound_row(
+                        item,
+                        state,
+                        &canonical_enabled_ids,
+                        window,
+                        cx,
+                    ));
+                }
+
+                if enabled_rows.is_empty() {
+                    self.enabled_row_bounds.borrow_mut().clear();
+                }
+
+                (
+                    snap.sounds.total_count,
+                    ManageItems::Sounds {
+                        enabled: enabled_rows,
+                        disabled: disabled_rows,
+                    },
+                )
+            }
+            ManageCategory::Sights => {
+                let active_ids: BTreeSet<&str> = if game_running && !is_locked {
+                    active_snap
+                        .sights
+                        .items
+                        .iter()
+                        .filter(|i| i.enabled)
+                        .map(|i| i.record.id.as_str())
+                        .collect()
+                } else {
+                    BTreeSet::new()
+                };
+                (
+                    snap.sights.total_count,
+                    ManageItems::Grid(
+                        snap.sights
+                            .items
+                            .iter()
+                            .filter(|item| filter.matches(item.enabled))
+                            .map(|item| {
+                                let state = CardInteractionState {
+                                    is_read_only,
+                                    delete_disabled: is_read_only
+                                        || (game_running
+                                            && active_ids.contains(item.record.id.as_str())),
+                                };
+                                self.render_sight_card(item, state, window, cx)
+                            })
+                            .collect(),
+                    ),
+                )
+            }
+            ManageCategory::Localization => {
+                let active_ids: BTreeSet<&str> = if game_running && !is_locked {
+                    active_snap
+                        .localization
+                        .items
+                        .iter()
+                        .filter(|i| i.enabled)
+                        .map(|i| i.record.id.as_str())
+                        .collect()
+                } else {
+                    BTreeSet::new()
+                };
+                (
+                    snap.localization.total_count,
+                    ManageItems::Grid(
+                        snap.localization
+                            .items
+                            .iter()
+                            .filter(|item| filter.matches(item.enabled))
+                            .map(|item| {
+                                let state = CardInteractionState {
+                                    is_read_only,
+                                    delete_disabled: is_read_only
+                                        || (game_running
+                                            && active_ids.contains(item.record.id.as_str())),
+                                };
+                                self.render_loc_card(item, state, window, cx)
+                            })
+                            .collect(),
+                    ),
+                )
+            }
+            ManageCategory::Hangars => {
+                let active_hangar_id = if game_running && !is_locked {
+                    active_snap.hangars.active_hangar_id.as_deref()
+                } else {
+                    None
+                };
+                (
+                    snap.hangars.total_count,
+                    ManageItems::Grid(
+                        snap.hangars
+                            .items
+                            .iter()
+                            .filter(|item| filter.matches(item.enabled))
+                            .map(|item| {
+                                let state = CardInteractionState {
+                                    is_read_only,
+                                    delete_disabled: is_read_only
+                                        || (game_running
+                                            && active_hangar_id == Some(item.record.id.as_str())),
+                                };
+                                self.render_hangar_card(item, state, window, cx)
+                            })
+                            .collect(),
+                    ),
+                )
+            }
+            ManageCategory::Missions => {
+                let active_ids: BTreeSet<&str> = if game_running && !is_locked {
+                    active_snap
+                        .missions
+                        .items
+                        .iter()
+                        .filter(|i| i.enabled)
+                        .map(|i| i.record.id.as_str())
+                        .collect()
+                } else {
+                    BTreeSet::new()
+                };
+                (
+                    snap.missions.total_count,
+                    ManageItems::Grid(
+                        snap.missions
+                            .items
+                            .iter()
+                            .filter(|item| filter.matches(item.enabled))
+                            .map(|item| {
+                                let state = CardInteractionState {
+                                    is_read_only,
+                                    delete_disabled: is_read_only
+                                        || (game_running
+                                            && active_ids.contains(item.record.id.as_str())),
+                                };
+                                self.render_mission_card(item, state, window, cx)
+                            })
+                            .collect(),
+                    ),
+                )
+            }
         };
 
-        let show_conflict_banner =
-            self.category == ManageCategory::Sounds && distinct_conflicts > 0;
+        let is_empty = match &items {
+            ManageItems::Grid(cards) => cards.is_empty(),
+            ManageItems::Sounds { enabled, disabled } => enabled.is_empty() && disabled.is_empty(),
+        };
 
-        let grid: AnyElement = if cards.is_empty() {
+        let content_area: AnyElement = if is_empty {
+            let empty_title = if total_in_cat == 0 {
+                rust_i18n::t!("manage.empty_library").into_owned()
+            } else {
+                rust_i18n::t!("manage.empty_filtered").into_owned()
+            };
+            let on_import = Rc::clone(&self.callbacks.on_import_files);
+            let on_adopt = Rc::clone(&self.callbacks.on_adopt_skins);
+
+            let mut empty_view =
+                EmptyView::new("manage-empty", empty_title).icon(symbol_icon(Symbol::INVENTORY_2));
+            if total_in_cat == 0 {
+                empty_view = empty_view.primary_action(
+                    Button::filled(
+                        "manage-empty-import-btn",
+                        rust_i18n::t!("manage.import_action").into_owned(),
+                    )
+                    .size(ControlSize::Small)
+                    .leading_icon(symbol_icon(Symbol::UPLOAD))
+                    .on_activate(move |window, cx| on_import(window, cx)),
+                );
+                if self.category == ManageCategory::Skins && has_game_dir {
+                    empty_view = empty_view.secondary_action(
+                        Button::tonal(
+                            "manage-empty-adopt-btn",
+                            rust_i18n::t!("manage.adopt_skins").into_owned(),
+                        )
+                        .size(ControlSize::Small)
+                        .leading_icon(symbol_icon(Symbol::FOLDER_OPEN))
+                        .on_activate(move |window, cx| on_adopt(window, cx)),
+                    );
+                }
+            }
+
             div()
                 .w_full()
                 .py(px(48.))
-                .child(
-                    EmptyView::new(
-                        "manage-empty",
-                        rust_i18n::t!("manage.empty_filtered").into_owned(),
-                    )
-                    .icon(symbol_icon(Symbol::INVENTORY_2)),
-                )
+                .child(empty_view)
                 .into_any_element()
         } else {
-            let mut col = div().w_full().flex().flex_col().gap(px(14.));
-            let mut iter = cards.into_iter();
-            while let Some(left) = iter.next() {
-                let right = iter.next();
-                let row = div()
-                    .w_full()
-                    .flex()
-                    .items_stretch()
-                    .gap(px(14.))
-                    .child(div().flex_1().min_w_0().child(left))
-                    .child(match right {
-                        Some(card) => div().flex_1().min_w_0().child(card),
-                        None => div().flex_1().min_w_0(),
-                    });
-                col = col.child(row);
+            match items {
+                ManageItems::Grid(cards) => {
+                    let mut col = div().w_full().flex().flex_col().gap(px(14.));
+                    let mut iter = cards.into_iter();
+                    while let Some(left) = iter.next() {
+                        let right = iter.next();
+                        let row = div()
+                            .w_full()
+                            .flex()
+                            .items_stretch()
+                            .gap(px(14.))
+                            .child(div().flex_1().min_w_0().child(left))
+                            .child(match right {
+                                Some(card) => div().flex_1().min_w_0().child(card),
+                                None => div().flex_1().min_w_0(),
+                            });
+                        col = col.child(row);
+                    }
+                    col.into_any_element()
+                }
+                ManageItems::Sounds { enabled, disabled } => {
+                    let has_enabled = !enabled.is_empty();
+                    let has_disabled = !disabled.is_empty();
+                    let has_both = has_enabled && has_disabled;
+
+                    let row_bounds_for_prepaint = Rc::clone(&self.enabled_row_bounds);
+                    let row_bounds_for_move = Rc::clone(&self.enabled_row_bounds);
+                    let weak_move = cx.entity().downgrade();
+                    let weak_drop = cx.entity().downgrade();
+                    let snap_rev = snap.revision;
+                    let drop_playset_id = manage_playset_id.clone();
+
+                    div()
+                        .id("manage-sounds-list")
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(SOUND_ROW_GAP_PX))
+                        .when(has_enabled, |col| {
+                            let enabled_list = div()
+                                .w_full()
+                                .flex()
+                                .flex_col()
+                                .gap(px(SOUND_ROW_GAP_PX))
+                                .on_children_prepainted(move |bounds, _, _| {
+                                    *row_bounds_for_prepaint.borrow_mut() = bounds;
+                                })
+                                .id("sounds-enabled-list")
+                                .when(!is_read_only, |list| {
+                                    list.can_drop(|any, _, _| any.is::<DraggedSound>())
+                                        .on_drag_move::<DraggedSound>(move |event, window, cx| {
+                                            cx.set_active_drag_cursor_style(
+                                                CursorStyle::ClosedHand,
+                                                window,
+                                            );
+                                            let bounds = row_bounds_for_move.borrow();
+                                            let cursor_y = event.event.position.y;
+                                            let dragged_id = event.drag(cx).mod_id.clone();
+                                            let slot = resolve_sound_drag_slot(
+                                                &bounds,
+                                                cursor_y,
+                                                has_disabled,
+                                            );
+                                            drop(bounds);
+                                            let _ = weak_move.update(cx, |view, cx| {
+                                                view.handle_sound_drag_move(&dragged_id, slot, cx);
+                                            });
+                                        })
+                                        .on_drop::<DraggedSound>(move |_, window, cx| {
+                                            let _ = weak_drop.update(cx, |view, cx| {
+                                                view.finish_sound_drag(
+                                                    snap_rev,
+                                                    drop_playset_id.clone(),
+                                                    false,
+                                                    window,
+                                                    cx,
+                                                );
+                                            });
+                                        })
+                                })
+                                .children(enabled);
+                            col.child(enabled_list)
+                        })
+                        .when(has_both, |col| {
+                            col.child(
+                                div()
+                                    .id("sounds-enabled-disabled-divider")
+                                    .w_full()
+                                    .py(px(4.))
+                                    .child(Divider::horizontal()),
+                            )
+                        })
+                        .children(disabled)
+                        .into_any_element()
+                }
             }
-            col.into_any_element()
         };
+
+        let weak_menu = cx.entity().downgrade();
+        let playset_menu = render_playset_menu(
+            "manage-playset-menu",
+            ov,
+            self.playset_menu_open,
+            move |next, _, cx| {
+                let _ = weak_menu.update(cx, |view, cx| {
+                    view.playset_menu_open = next;
+                    cx.notify();
+                });
+            },
+            self.playset_actions.clone(),
+            PlaysetMenuOptions {
+                selected_playset_id: manage_playset_id.as_deref(),
+                on_hero_surface: false,
+                disabled: false,
+                lock_active_playset: game_running,
+            },
+            window,
+            cx,
+        );
 
         let scroll_body = div()
             .id("manage-cards-scroll")
@@ -809,27 +1816,13 @@ impl Render for ManageView {
                     .max_w(px(1120.))
                     .mx_auto()
                     .px(px(28.))
-                    .pt(px(16.))
+                    .pt(px(14.))
                     .pb(px(28.))
                     .flex()
                     .flex_col()
                     .gap(px(16.))
-                    .child(self.render_filter_bar(cx))
-                    .when(show_conflict_banner, |col| {
-                        col.child(
-                            Banner::new(
-                                "sounds-conflict-banner",
-                                rust_i18n::t!(
-                                    "manage.sounds.conflict_banner",
-                                    count = distinct_conflicts
-                                )
-                                .into_owned(),
-                            )
-                            .tone(SemanticTone::Warning)
-                            .icon(symbol_icon(Symbol::WARNING)),
-                        )
-                    })
-                    .child(grid),
+                    .child(self.render_filter_bar(has_game_dir, cx))
+                    .child(content_area),
             );
 
         div()
@@ -837,7 +1830,7 @@ impl Render for ManageView {
             .flex()
             .flex_col()
             .min_h_0()
-            // Top pill category switcher bar (no redundant page title)
+            // Top bar: Left-aligned category switcher + Right-aligned Playset dropdown menu
             .child(
                 div()
                     .w_full()
@@ -852,8 +1845,10 @@ impl Render for ManageView {
                             .pb(px(4.))
                             .flex()
                             .items_center()
-                            .justify_center()
-                            .child(self.render_category_switcher(window, cx)),
+                            .justify_between()
+                            .gap(px(16.))
+                            .child(self.render_category_switcher(window, cx))
+                            .child(div().flex_shrink_0().child(playset_menu)),
                     ),
             )
             // Scrollable cards area with native interactive Material 3 scrollbar
@@ -869,22 +1864,10 @@ impl Render for ManageView {
     }
 }
 
-fn tonal_pill(
-    label: &str,
-    bg_role: ColorRole,
-    fg_role: ColorRole,
-    window: &Window,
-    cx: &App,
-) -> impl IntoElement + use<> {
-    div()
-        .px(px(9.))
-        .py(px(3.))
-        .rounded(px(999.))
-        .bg(role_color(bg_role, window, cx))
-        .child(
-            Text::new(label.to_owned())
-                .role(TypeRole::LabelSmall)
-                .monospace(true)
-                .color(fg_role),
-        )
+fn card_container_color(enabled: bool, window: &Window, cx: &App) -> gpui::Hsla {
+    if enabled {
+        role_color(ColorRole::SurfaceContainerLow, window, cx)
+    } else {
+        role_color(ColorRole::SurfaceContainerLowest, window, cx)
+    }
 }

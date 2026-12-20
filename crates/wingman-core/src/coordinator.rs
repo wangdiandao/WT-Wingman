@@ -1,0 +1,1457 @@
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use wingman_config::{
+    ConfigStore, DataPaths, DeployStrategy, DetectedGameDirRecord, GameDirSource, Language,
+    Playset, SightScope, SkinRecord, StoreNotice, ThemeMode, UiDensity, WindowGeometry,
+    backups_dir_for, library_dir_for,
+};
+use wingman_game::{
+    ConfigBlkManager, ConfigBlkStatus, DetectedInstallation, GamePaths, InstallSource,
+    UserSightsLocation, discover_installations, discover_user_sights_dirs, read_game_version,
+    validate_game_root,
+};
+use wingman_mods::{
+    ImportOptions, ImportReport, ModKind, ReconcileOptions, ReconcileReport, SniffResult,
+    compute_sound_conflicts, import_from_path, reconcile_playset, scan_and_adopt_user_skins,
+    sniff_path,
+};
+use wingman_sys::{ProcessChecker, SystemProcessChecker, open_path, reveal_in_file_explorer};
+
+use crate::error::CoreError;
+use crate::snapshot::{
+    AppSnapshot, HangarItem, HangarsSlice, LocSlice, LocViewItem, MissionItem, MissionsSlice,
+    OverviewSlice, PlaysetSummary, SettingsSlice, SightViewItem, SightsSlice, SkinViewItem,
+    SkinsSlice, SoundViewItem, SoundsSlice,
+};
+
+/// Options passed to [`WingmanCore::commit_import`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CommitImportOptions {
+    /// Optional display name override (for single-variant imports).
+    pub display_name_override: Option<String>,
+    /// Optional sight scope override.
+    pub sight_scope_override: Option<SightScope>,
+    /// Optional language column filter when importing Paradigm B/C/D localization packs.
+    pub loc_languages: Option<Vec<String>>,
+    /// Include unreferenced CSVs inside Paradigm A modular subdirectories.
+    pub include_unreferenced_loc_csvs: bool,
+    /// When `true`, automatically enables imported mod(s) in `target_playset_id` (or the active
+    /// playset when `target_playset_id` is `None`). Reconciles `<WT_ROOT>` only when enabling in
+    /// the active playset and War Thunder is not running.
+    pub enable_in_active_playset: bool,
+    /// Optional explicit playset ID to enable imported mod(s) into when
+    /// `enable_in_active_playset` is `true`. When `None`, falls back to `active_playset_id`.
+    #[serde(default)]
+    pub target_playset_id: Option<String>,
+}
+
+/// Combined result of importing mod(s) and optionally enabling & reconciling them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitImportReport {
+    pub import_report: ImportReport,
+    pub enabled_in_playset_id: Option<String>,
+    pub reconcile_report: Option<ReconcileReport>,
+}
+
+/// Ergonomic headless coordinator managing WT-Wingman's configuration, discovery, mod library,
+/// playsets, deployment ledger, and domain-sliced snapshots.
+///
+/// Designed to have ZERO GPUI dependencies so it can be called directly from GPUI background
+/// executors, CLI tools, or headless integration tests.
+#[derive(Debug)]
+pub struct WingmanCore<P: ProcessChecker = SystemProcessChecker> {
+    store: ConfigStore,
+    process_checker: P,
+    discovered_installations: Vec<DetectedInstallation>,
+    discovered_user_sights: Vec<UserSightsLocation>,
+    override_user_sights_dir: Option<PathBuf>,
+    cached_config_blk: Option<ConfigBlkStatus>,
+    cached_game_version: Option<String>,
+    cached_running_processes: Vec<String>,
+    revision: u64,
+    snapshot: AppSnapshot,
+}
+
+impl WingmanCore<SystemProcessChecker> {
+    /// Opens or initializes [`WingmanCore`] using the standard data directory resolution
+    /// (`--data-dir` / `WT_WINGMAN_DATA_DIR` / `.portable` / `<exe_dir>/WT-Wingman-Data`).
+    pub fn open_default(cli_data_dir: Option<&Path>) -> Result<Self, CoreError> {
+        let data_paths = DataPaths::resolve_default(cli_data_dir);
+        Self::open(data_paths)
+    }
+
+    /// Opens or initializes [`WingmanCore`] at the given [`DataPaths`] using the live OS process
+    /// checker.
+    pub fn open(data_paths: DataPaths) -> Result<Self, CoreError> {
+        Self::open_with_process_checker(data_paths, SystemProcessChecker)
+    }
+}
+
+impl<P: ProcessChecker> WingmanCore<P> {
+    /// Opens or initializes [`WingmanCore`] with an explicit [`ProcessChecker`] (ideal for
+    /// deterministic headless testing).
+    pub fn open_with_process_checker(
+        data_paths: DataPaths,
+        process_checker: P,
+    ) -> Result<Self, CoreError> {
+        data_paths.ensure_dirs()?;
+        let store = ConfigStore::open(data_paths)?;
+        let lib_paths = DataPaths::from_root(store.local.backup_dir.clone());
+        lib_paths.ensure_dirs()?;
+
+        let placeholder_snapshot = build_snapshot(1, &store, &[], &[], None, None, None, &[], None);
+
+        let mut core = Self {
+            store,
+            process_checker,
+            discovered_installations: Vec::new(),
+            discovered_user_sights: Vec::new(),
+            override_user_sights_dir: None,
+            cached_config_blk: None,
+            cached_game_version: None,
+            cached_running_processes: Vec::new(),
+            revision: 0,
+            snapshot: placeholder_snapshot,
+        };
+        core.refresh_environment();
+        Ok(core)
+    }
+
+    /// Returns the latest immutable, domain-sliced [`AppSnapshot`] projected for the currently
+    /// active (deployed) playset.
+    #[must_use]
+    pub fn snapshot(&self) -> AppSnapshot {
+        self.snapshot.clone()
+    }
+
+    /// Returns an immutable, domain-sliced [`AppSnapshot`] whose category slices (`skins`,
+    /// `sounds`, `sights`, `localization`, `hangars`, `missions`) are projected for
+    /// `viewed_playset_id` (`None` = Vanilla), while `overview` always reflects the real deployed
+    /// `active_playset_id`.
+    #[must_use]
+    pub fn snapshot_for_playset(&self, viewed_playset_id: Option<&str>) -> AppSnapshot {
+        if viewed_playset_id == self.store.syncable.active_playset_id.as_deref() {
+            return self.snapshot.clone();
+        }
+        let active_sights = self.resolve_effective_user_sights_dir().or_else(|| {
+            self.store
+                .local
+                .game_dir
+                .as_ref()
+                .map(|g| GamePaths::new(g.clone()).user_sights_dir())
+        });
+        build_snapshot(
+            self.revision,
+            &self.store,
+            &self.discovered_installations,
+            &self.discovered_user_sights,
+            active_sights,
+            self.cached_config_blk.clone(),
+            self.cached_game_version.clone(),
+            &self.cached_running_processes,
+            viewed_playset_id,
+        )
+    }
+
+    /// Queries the underlying [`ProcessChecker`] directly for whether War Thunder is running.
+    #[must_use]
+    pub fn is_war_thunder_running(&self) -> bool {
+        self.process_checker.is_war_thunder_running()
+    }
+
+    /// Exposes read-only access to the underlying [`ConfigStore`].
+    #[must_use]
+    pub fn store(&self) -> &ConfigStore {
+        &self.store
+    }
+
+    /// Returns the active [`DataPaths`] for managed library assets (anchored at `backup_dir`).
+    #[must_use]
+    pub fn library_data_paths(&self) -> DataPaths {
+        DataPaths::from_root(self.store.local.backup_dir.clone())
+    }
+
+    /// Takes and clears any startup config/library recovery notices.
+    pub fn take_store_notices(&mut self) -> Vec<StoreNotice> {
+        let notices = self.store.take_notices();
+        self.rebuild_snapshot();
+        notices
+    }
+
+    /// Refreshes live environment signals (running `aces.exe` status, `config.blk` switches,
+    /// client version, and discovered `UserSights` directories) and returns the refreshed snapshot.
+    pub fn refresh_environment(&mut self) -> AppSnapshot {
+        self.cached_running_processes = self
+            .process_checker
+            .running_war_thunder_processes()
+            .into_iter()
+            .map(|p| p.name)
+            .collect();
+
+        if let Some(game_dir) = &self.store.local.game_dir {
+            self.cached_game_version = read_game_version(game_dir);
+            let mgr = ConfigBlkManager::with_process_checker(
+                game_dir,
+                BorrowedProcessChecker(&self.process_checker),
+            );
+            self.cached_config_blk = mgr.inspect().ok();
+            self.discovered_user_sights = discover_user_sights_dirs(Some(game_dir));
+        } else {
+            self.cached_game_version = None;
+            self.cached_config_blk = None;
+            self.discovered_user_sights = discover_user_sights_dirs(None);
+        }
+
+        self.rebuild_snapshot();
+        self.snapshot.clone()
+    }
+
+    /// Scans the machine for War Thunder installations across Steam, Gaijin Launcher, Epic, and
+    /// common drive paths, recording discovered installations in `local.known_game_dirs`.
+    ///
+    /// If `game_dir` is currently unset and at least one installation is found, automatically
+    /// selects the first discovered installation.
+    pub fn discover_games(&mut self) -> Result<Vec<DetectedInstallation>, CoreError> {
+        let found = discover_installations();
+        let now = unix_timestamp_secs();
+
+        for inst in &found {
+            self.store
+                .local
+                .upsert_known_game_dir(DetectedGameDirRecord {
+                    path: inst.root.clone(),
+                    source: map_install_source(inst.source),
+                    version: inst.version.clone(),
+                    last_verified_at: Some(now),
+                });
+        }
+
+        if self.store.local.game_dir.is_none()
+            && let Some(first) = found.first()
+        {
+            self.store.local.game_dir = Some(first.root.clone());
+        }
+
+        self.discovered_installations = found.clone();
+        self.store.save_local()?;
+        self.refresh_environment();
+        Ok(found)
+    }
+
+    /// Validates and sets the active War Thunder installation directory.
+    pub fn set_game_dir(&mut self, dir: PathBuf) -> Result<DetectedInstallation, CoreError> {
+        let validated = validate_game_root(&dir)?;
+        let now = unix_timestamp_secs();
+        self.store.local.game_dir = Some(validated.root.clone());
+        self.store
+            .local
+            .upsert_known_game_dir(DetectedGameDirRecord {
+                path: validated.root.clone(),
+                source: map_install_source(validated.source),
+                version: validated.version.clone(),
+                last_verified_at: Some(now),
+            });
+        self.store.save_local()?;
+        self.refresh_environment();
+        Ok(validated)
+    }
+
+    /// Changes the managed library & backup root directory (`backup_dir`).
+    ///
+    /// When `migrate_existing` is `true`, copies existing `<old_backup_dir>/library/` files to
+    /// `<new_backup_dir>/library/`, updates every `stored_path` in [`wingman_config::ModLibrary`],
+    /// and reconciles the active playset if a game directory is configured (so junctions/links stay
+    /// valid).
+    pub fn set_backup_dir(
+        &mut self,
+        new_backup_dir: PathBuf,
+        migrate_existing: bool,
+    ) -> Result<(), CoreError> {
+        let old_backup_dir = self.store.local.backup_dir.clone();
+        if old_backup_dir == new_backup_dir {
+            return Ok(());
+        }
+
+        let new_paths = DataPaths::from_root(new_backup_dir.clone());
+        new_paths.ensure_dirs()?;
+
+        if migrate_existing {
+            let old_lib = library_dir_for(&old_backup_dir);
+            let new_lib = library_dir_for(&new_backup_dir);
+            if old_lib.is_dir() {
+                copy_dir_recursive(&old_lib, &new_lib)?;
+            }
+            remap_library_paths(&mut self.store.library, &old_lib, &new_lib);
+            self.store.save_library()?;
+        }
+
+        self.store.local.backup_dir = new_backup_dir;
+        self.store.save_local()?;
+
+        // If a non-vanilla playset is active and game dir is set, re-reconcile so junctions point
+        // to the updated library location.
+        if migrate_existing
+            && self.store.local.game_dir.is_some()
+            && !self.store.syncable.is_vanilla()
+        {
+            let _ = self.reconcile_active_playset();
+        } else {
+            self.rebuild_snapshot();
+        }
+        Ok(())
+    }
+
+    /// Updates the file deployment strategy (`AutoHardlink` vs `AlwaysCopy`).
+    pub fn set_deploy_strategy(&mut self, strategy: DeployStrategy) -> Result<(), CoreError> {
+        self.store.syncable.deploy_strategy = strategy;
+        self.store.save_settings()?;
+        self.rebuild_snapshot();
+        Ok(())
+    }
+
+    /// Updates the UI language preference (`ZhCn` / `EnUs`).
+    pub fn set_language(&mut self, language: Language) -> Result<(), CoreError> {
+        self.store.syncable.language = language;
+        self.store.save_settings()?;
+        self.rebuild_snapshot();
+        Ok(())
+    }
+
+    /// Updates the color scheme / theme mode preference (`System` / `Light` / `Dark`), persisting
+    /// atomically to `settings.toml` and bumping the snapshot revision.
+    pub fn set_theme_mode(&mut self, mode: ThemeMode) -> Result<(), CoreError> {
+        self.store.syncable.theme_mode = mode;
+        self.store.save_settings()?;
+        self.rebuild_snapshot();
+        Ok(())
+    }
+
+    /// Updates the theme accent seed color (ARGB `0xAARRGGBB`, default Steel Blue `0xFF2B_5E82`),
+    /// persisting atomically to `settings.toml` and bumping the snapshot revision.
+    pub fn set_theme_seed(&mut self, seed: u32) -> Result<(), CoreError> {
+        self.store.syncable.theme_seed = seed;
+        self.store.save_settings()?;
+        self.rebuild_snapshot();
+        Ok(())
+    }
+
+    /// Updates the UI density preference (`Compact` / `Standard` / `Comfortable`).
+    pub fn set_ui_density(&mut self, density: UiDensity) -> Result<(), CoreError> {
+        self.store.local.ui_density = density;
+        self.store.save_local()?;
+        self.rebuild_snapshot();
+        Ok(())
+    }
+
+    /// Persists main window geometry.
+    pub fn set_window_geometry(
+        &mut self,
+        geometry: Option<WindowGeometry>,
+    ) -> Result<(), CoreError> {
+        self.store.local.window_geometry = geometry;
+        self.store.save_local()?;
+        self.rebuild_snapshot();
+        Ok(())
+    }
+
+    /// Sets an explicit `UserSights` deployment directory override (e.g. selecting a specific
+    /// account UID under `Saves/<UID>/production/UserSights`, or `None` for automatic resolution).
+    pub fn set_user_sights_dir(&mut self, dir: Option<PathBuf>) {
+        self.override_user_sights_dir = dir;
+        self.rebuild_snapshot();
+    }
+
+    /// Inspects any dropped or selected archive (`.zip`, `.rar`, `.7z`), raw folder, or single
+    /// file (`.blk`, `.csv`, `.bank`) without mutating the library or game directory.
+    pub fn sniff_path(&self, path: &Path) -> Result<SniffResult, CoreError> {
+        Ok(sniff_path(path)?)
+    }
+
+    /// Commits a sniffed [`SniffResult`] into the managed library, optionally enabling imported
+    /// mod(s) in the active playset and reconciling `<WT_ROOT>`.
+    pub fn commit_import(
+        &mut self,
+        plan: &SniffResult,
+        selected_variants: Vec<String>,
+        options: CommitImportOptions,
+    ) -> Result<CommitImportReport, CoreError> {
+        let lib_paths = self.library_data_paths();
+        let loc_base_lang_dir = self
+            .store
+            .local
+            .game_dir
+            .as_ref()
+            .map(|g| GamePaths::new(g.clone()).lang_dir())
+            .filter(|p| p.is_dir());
+
+        let import_opts = ImportOptions {
+            selected_variant_ids: selected_variants,
+            display_name_override: options.display_name_override,
+            sight_scope_override: options.sight_scope_override,
+            loc_base_lang_dir,
+            loc_languages: options.loc_languages,
+            include_unreferenced_loc_csvs: options.include_unreferenced_loc_csvs,
+        };
+
+        let import_report = import_from_path(
+            &plan.source_path,
+            &lib_paths,
+            &mut self.store.library,
+            &import_opts,
+        )?;
+        self.store.save_library()?;
+
+        let mut enabled_in_playset_id = None;
+        let mut reconcile_report = None;
+
+        if options.enable_in_active_playset
+            && let Some(target_id) = options
+                .target_playset_id
+                .or_else(|| self.store.syncable.active_playset_id.clone())
+        {
+            let is_active =
+                self.store.syncable.active_playset_id.as_deref() == Some(target_id.as_str());
+            let game_running = self.process_checker.is_war_thunder_running();
+
+            if !is_active {
+                // Inactive playset: mutate only settings.toml without touching <WT_ROOT>.
+                if let Some(ps) = self.store.syncable.get_playset_mut(&target_id) {
+                    for item in &import_report.imported {
+                        ps.toggle_mod(item.kind(), item.id(), true);
+                    }
+                    enabled_in_playset_id = Some(target_id);
+                    self.store.save_settings()?;
+                }
+            } else if !game_running {
+                if let Some(ps) = self.store.syncable.get_playset_mut(&target_id) {
+                    for item in &import_report.imported {
+                        ps.toggle_mod(item.kind(), item.id(), true);
+                    }
+                    enabled_in_playset_id = Some(target_id);
+                }
+                self.store.save_settings()?;
+                if self.store.local.game_dir.is_some() {
+                    reconcile_report = Some(self.reconcile_active_playset()?);
+                }
+            }
+            // When targeting the active playset while War Thunder is running, keep the imported
+            // mod safely in the library without mutating the locked active playset or <WT_ROOT>.
+        }
+
+        self.rebuild_snapshot();
+        Ok(CommitImportReport {
+            import_report,
+            enabled_in_playset_id,
+            reconcile_report,
+        })
+    }
+
+    /// Scans `<WT_ROOT>/UserSkins/` for pre-existing player skins not yet managed by WT-Wingman
+    /// and adopts clean copies into the managed library without deleting anything in `<WT_ROOT>`.
+    pub fn adopt_existing_user_skins(&mut self) -> Result<Vec<SkinRecord>, CoreError> {
+        let game_dir = self
+            .store
+            .local
+            .game_dir
+            .clone()
+            .ok_or(CoreError::NoGameDirConfigured)?;
+        let game_paths = GamePaths::new(game_dir);
+        let lib_paths = self.library_data_paths();
+        let adopted = scan_and_adopt_user_skins(
+            &game_paths,
+            &lib_paths,
+            &mut self.store.library,
+            &self.store.ledger,
+        )?;
+        self.store.save_library()?;
+        self.rebuild_snapshot();
+        Ok(adopted)
+    }
+
+    /// Creates a new named playset.
+    pub fn create_playset(&mut self, name: impl AsRef<str>) -> Result<Playset, CoreError> {
+        let created = self.store.syncable.create_playset(name)?.clone();
+        self.store.save_settings()?;
+        self.rebuild_snapshot();
+        Ok(created)
+    }
+
+    /// Renames an existing playset.
+    pub fn rename_playset(
+        &mut self,
+        id: &str,
+        new_name: impl AsRef<str>,
+    ) -> Result<Playset, CoreError> {
+        let updated = self.store.syncable.rename_playset(id, new_name)?.clone();
+        self.store.save_settings()?;
+        self.rebuild_snapshot();
+        Ok(updated)
+    }
+
+    /// Clones an existing playset under a new unique name.
+    pub fn clone_playset(
+        &mut self,
+        source_id: &str,
+        new_name: impl AsRef<str>,
+    ) -> Result<Playset, CoreError> {
+        let cloned = self
+            .store
+            .syncable
+            .clone_playset(source_id, new_name)?
+            .clone();
+        self.store.save_settings()?;
+        self.rebuild_snapshot();
+        Ok(cloned)
+    }
+
+    /// Deletes a playset. If it was currently active, refuses while War Thunder is running;
+    /// otherwise falls back cleanly to Vanilla (`纯净模式`) and reconciles `<WT_ROOT>` when
+    /// configured. Deleting a non-active playset always succeeds without touching `<WT_ROOT>`.
+    pub fn delete_playset(&mut self, id: &str) -> Result<Option<ReconcileReport>, CoreError> {
+        let was_active = self.store.syncable.active_playset_id.as_deref() == Some(id);
+        if was_active {
+            self.ensure_game_not_running()?;
+        }
+
+        self.store.syncable.delete_playset(id)?;
+        self.store.save_settings()?;
+
+        let report = if was_active && self.store.local.game_dir.is_some() {
+            Some(self.reconcile_active_playset()?)
+        } else {
+            self.rebuild_snapshot();
+            None
+        };
+        Ok(report)
+    }
+
+    /// Switches to the given playset ID, or enters **Vanilla (`纯净模式`)** when `playset_id` is
+    /// `None`. Refuses while War Thunder is running, and immediately reconciles `<WT_ROOT>` when
+    /// a game directory is configured.
+    pub fn switch_playset(
+        &mut self,
+        playset_id: Option<String>,
+    ) -> Result<Option<ReconcileReport>, CoreError> {
+        if let Some(id) = &playset_id
+            && self.store.syncable.get_playset(id).is_none()
+        {
+            return Err(wingman_config::ConfigError::PlaysetNotFound(id.clone()).into());
+        }
+
+        if self.store.local.game_dir.is_some() {
+            let prev = self.store.syncable.active_playset_id.clone();
+            self.store
+                .syncable
+                .set_active_playset(playset_id.as_deref())?;
+
+            // `reconcile_active_playset` performs the game-running process check once as its first
+            // step, avoiding duplicate OS process enumeration.
+            match self.reconcile_active_playset() {
+                Ok(report) => {
+                    self.store.save_settings()?;
+                    Ok(Some(report))
+                }
+                Err(err) => {
+                    // Roll back active_playset_id if reconciliation failed.
+                    let _ = self.store.syncable.set_active_playset(prev.as_deref());
+                    self.rebuild_snapshot();
+                    Err(err)
+                }
+            }
+        } else {
+            self.ensure_game_not_running()?;
+            self.store
+                .syncable
+                .set_active_playset(playset_id.as_deref())?;
+            self.store.save_settings()?;
+            self.rebuild_snapshot();
+            Ok(None)
+        }
+    }
+
+    /// Enables or disables a mod inside the specified `playset_id`.
+    ///
+    /// - If `playset_id` is the active playset: enforces War Thunder is not running and reconciles
+    ///   `<WT_ROOT>` if configured.
+    /// - If `playset_id` is an inactive playset: mutates only `settings.toml` without touching
+    ///   `<WT_ROOT>` and returns `Ok(None)`, even while War Thunder is running.
+    pub fn toggle_mod_in_playset(
+        &mut self,
+        playset_id: &str,
+        kind: ModKind,
+        mod_id: &str,
+        enabled: bool,
+    ) -> Result<Option<ReconcileReport>, CoreError> {
+        self.ensure_mod_exists(kind, mod_id)?;
+        if self.store.syncable.get_playset(playset_id).is_none() {
+            return Err(
+                wingman_config::ConfigError::PlaysetNotFound(playset_id.to_string()).into(),
+            );
+        }
+
+        let is_active = self.store.syncable.active_playset_id.as_deref() == Some(playset_id);
+        if is_active {
+            self.ensure_game_not_running()?;
+        }
+
+        let ps = self
+            .store
+            .syncable
+            .get_playset_mut(playset_id)
+            .ok_or_else(|| wingman_config::ConfigError::PlaysetNotFound(playset_id.to_string()))?;
+        ps.toggle_mod(kind, mod_id, enabled);
+
+        self.store.save_settings()?;
+        if is_active {
+            self.reconcile_if_game_configured()
+        } else {
+            self.rebuild_snapshot();
+            Ok(None)
+        }
+    }
+
+    /// Enables or disables a mod inside the currently active playset and reconciles `<WT_ROOT>`.
+    pub fn toggle_mod_in_active_playset(
+        &mut self,
+        kind: ModKind,
+        mod_id: &str,
+        enabled: bool,
+    ) -> Result<Option<ReconcileReport>, CoreError> {
+        let active_id = self
+            .store
+            .syncable
+            .active_playset_id
+            .clone()
+            .ok_or(CoreError::NoActivePlayset)?;
+        self.toggle_mod_in_playset(&active_id, kind, mod_id, enabled)
+    }
+
+    /// Disables or re-enables a specific `.bank` file for a sound mod inside `playset_id`.
+    ///
+    /// Mutates only `settings.toml` (without touching `<WT_ROOT>` or blocking on `aces.exe`) when
+    /// `playset_id` is not the active playset.
+    pub fn set_sound_bank_disabled_in_playset(
+        &mut self,
+        playset_id: &str,
+        sound_mod_id: &str,
+        bank_name: &str,
+        disabled: bool,
+    ) -> Result<Option<ReconcileReport>, CoreError> {
+        self.ensure_mod_exists(ModKind::Sound, sound_mod_id)?;
+        if self.store.syncable.get_playset(playset_id).is_none() {
+            return Err(
+                wingman_config::ConfigError::PlaysetNotFound(playset_id.to_string()).into(),
+            );
+        }
+
+        let is_active = self.store.syncable.active_playset_id.as_deref() == Some(playset_id);
+        if is_active {
+            self.ensure_game_not_running()?;
+        }
+
+        let ps = self
+            .store
+            .syncable
+            .get_playset_mut(playset_id)
+            .ok_or_else(|| wingman_config::ConfigError::PlaysetNotFound(playset_id.to_string()))?;
+        ps.set_sound_bank_disabled(sound_mod_id, bank_name, disabled);
+
+        self.store.save_settings()?;
+        if is_active {
+            self.reconcile_if_game_configured()
+        } else {
+            self.rebuild_snapshot();
+            Ok(None)
+        }
+    }
+
+    /// Disables or re-enables a specific `.bank` file for a sound mod in the active playset and
+    /// reconciles `<WT_ROOT>`.
+    pub fn set_sound_bank_disabled_in_active_playset(
+        &mut self,
+        sound_mod_id: &str,
+        bank_name: &str,
+        disabled: bool,
+    ) -> Result<Option<ReconcileReport>, CoreError> {
+        let active_id = self
+            .store
+            .syncable
+            .active_playset_id
+            .clone()
+            .ok_or(CoreError::NoActivePlayset)?;
+        self.set_sound_bank_disabled_in_playset(&active_id, sound_mod_id, bank_name, disabled)
+    }
+
+    /// Reorders an enabled sound mod to `target_index` (clamped to valid bounds) inside
+    /// `playset_id`.
+    ///
+    /// - Returns `CoreError::ModNotFound` if `mod_id` is not currently enabled in `playset_id`
+    ///   (disabled sounds cannot be reordered).
+    /// - Mutates only `settings.toml` (without touching `<WT_ROOT>` or blocking on `aces.exe`)
+    ///   when `playset_id` is not the active playset.
+    /// - Reconciles `<WT_ROOT>` only when `playset_id` is the active playset, War Thunder is idle,
+    ///   and a game directory is configured.
+    pub fn reorder_sound_in_playset(
+        &mut self,
+        playset_id: &str,
+        mod_id: &str,
+        target_index: usize,
+    ) -> Result<Option<ReconcileReport>, CoreError> {
+        if self.store.syncable.get_playset(playset_id).is_none() {
+            return Err(
+                wingman_config::ConfigError::PlaysetNotFound(playset_id.to_string()).into(),
+            );
+        }
+
+        let is_active = self.store.syncable.active_playset_id.as_deref() == Some(playset_id);
+        if is_active {
+            self.ensure_game_not_running()?;
+        }
+
+        let ps = self
+            .store
+            .syncable
+            .get_playset_mut(playset_id)
+            .ok_or_else(|| wingman_config::ConfigError::PlaysetNotFound(playset_id.to_string()))?;
+
+        let Some(pos) = ps.enabled_sounds.iter().position(|id| id == mod_id) else {
+            return Err(CoreError::ModNotFound(mod_id.to_string()));
+        };
+        let target = target_index.min(ps.enabled_sounds.len().saturating_sub(1));
+        if pos == target {
+            return Ok(None);
+        }
+        ps.move_sound_priority(mod_id, target);
+        self.store.save_settings()?;
+        if is_active {
+            self.reconcile_if_game_configured()
+        } else {
+            self.rebuild_snapshot();
+            Ok(None)
+        }
+    }
+
+    /// Moves an enabled sound mod up (`delta < 0`) or down (`delta > 0`) in priority inside
+    /// `playset_id`.
+    ///
+    /// Mutates only `settings.toml` (without touching `<WT_ROOT>` or blocking on `aces.exe`) when
+    /// `playset_id` is not the active playset.
+    pub fn move_sound_priority_in_playset(
+        &mut self,
+        playset_id: &str,
+        mod_id: &str,
+        delta: isize,
+    ) -> Result<Option<ReconcileReport>, CoreError> {
+        let Some(ps) = self.store.syncable.get_playset(playset_id) else {
+            return Err(
+                wingman_config::ConfigError::PlaysetNotFound(playset_id.to_string()).into(),
+            );
+        };
+        let Some(pos) = ps.enabled_sounds.iter().position(|id| id == mod_id) else {
+            return Err(CoreError::ModNotFound(mod_id.to_string()));
+        };
+        let target = compute_clamped_index(pos, delta, ps.enabled_sounds.len());
+        self.reorder_sound_in_playset(playset_id, mod_id, target)
+    }
+
+    /// Moves an enabled sound mod up (`delta < 0`) or down (`delta > 0`) in priority inside the
+    /// active playset and reconciles `<WT_ROOT>`.
+    pub fn move_sound_priority(
+        &mut self,
+        mod_id: &str,
+        delta: isize,
+    ) -> Result<Option<ReconcileReport>, CoreError> {
+        let active_id = self
+            .store
+            .syncable
+            .active_playset_id
+            .clone()
+            .ok_or(CoreError::NoActivePlayset)?;
+        self.move_sound_priority_in_playset(&active_id, mod_id, delta)
+    }
+
+    /// Moves an enabled localization mod up (`delta < 0`) or down (`delta > 0`) in overlay order
+    /// inside `playset_id`.
+    ///
+    /// Mutates only `settings.toml` (without touching `<WT_ROOT>` or blocking on `aces.exe`) when
+    /// `playset_id` is not the active playset.
+    pub fn move_loc_priority_in_playset(
+        &mut self,
+        playset_id: &str,
+        mod_id: &str,
+        delta: isize,
+    ) -> Result<Option<ReconcileReport>, CoreError> {
+        if self.store.syncable.get_playset(playset_id).is_none() {
+            return Err(
+                wingman_config::ConfigError::PlaysetNotFound(playset_id.to_string()).into(),
+            );
+        }
+
+        let is_active = self.store.syncable.active_playset_id.as_deref() == Some(playset_id);
+        if is_active {
+            self.ensure_game_not_running()?;
+        }
+
+        let ps = self
+            .store
+            .syncable
+            .get_playset_mut(playset_id)
+            .ok_or_else(|| wingman_config::ConfigError::PlaysetNotFound(playset_id.to_string()))?;
+
+        let Some(pos) = ps.enabled_locs.iter().position(|id| id == mod_id) else {
+            return Err(CoreError::ModNotFound(mod_id.to_string()));
+        };
+        let target = compute_clamped_index(pos, delta, ps.enabled_locs.len());
+        ps.move_loc_priority(mod_id, target);
+        self.store.save_settings()?;
+        if is_active {
+            self.reconcile_if_game_configured()
+        } else {
+            self.rebuild_snapshot();
+            Ok(None)
+        }
+    }
+
+    /// Moves an enabled localization mod up (`delta < 0`) or down (`delta > 0`) in overlay order
+    /// inside the active playset and reconciles `<WT_ROOT>`.
+    pub fn move_loc_priority(
+        &mut self,
+        mod_id: &str,
+        delta: isize,
+    ) -> Result<Option<ReconcileReport>, CoreError> {
+        let active_id = self
+            .store
+            .syncable
+            .active_playset_id
+            .clone()
+            .ok_or(CoreError::NoActivePlayset)?;
+        self.move_loc_priority_in_playset(&active_id, mod_id, delta)
+    }
+
+    /// Permanently removes a mod from the managed library, prunes it from all playsets, reconciles
+    /// `<WT_ROOT>` if it was enabled in the active playset (cleaning any deployed copies/junctions
+    /// first!), and deletes its managed library folder on disk.
+    ///
+    /// Refuses with `GameRunning` while War Thunder is running **only** if the mod is currently
+    /// enabled in the active playset.
+    pub fn remove_mod_from_library(
+        &mut self,
+        kind: ModKind,
+        mod_id: &str,
+    ) -> Result<Option<ReconcileReport>, CoreError> {
+        self.ensure_mod_exists(kind, mod_id)?;
+
+        let enabled_in_active = self
+            .store
+            .syncable
+            .active_playset()
+            .is_some_and(|ps| ps.is_mod_enabled(kind, mod_id));
+        if enabled_in_active {
+            self.ensure_game_not_running()?;
+        }
+
+        let stored_path = match kind {
+            ModKind::Skin => self
+                .store
+                .library
+                .remove_skin(mod_id)
+                .map(|r| r.stored_path),
+            ModKind::Sound => self
+                .store
+                .library
+                .remove_sound(mod_id)
+                .map(|r| r.stored_path),
+            ModKind::Sight => self
+                .store
+                .library
+                .remove_sight(mod_id)
+                .map(|r| r.stored_path),
+            ModKind::Localization => self.store.library.remove_loc(mod_id).map(|r| r.stored_path),
+            ModKind::Hangar => self
+                .store
+                .library
+                .remove_hangar(mod_id)
+                .map(|r| r.stored_path),
+            ModKind::Mission => self
+                .store
+                .library
+                .remove_mission(mod_id)
+                .map(|r| r.stored_path),
+        }
+        .ok_or_else(|| CoreError::ModNotFound(mod_id.to_string()))?;
+
+        self.store.prune_playsets_against_library();
+        self.store.save_settings()?;
+        self.store.save_library()?;
+
+        // Reconcile BEFORE deleting the library folder when this mod was active so junctions are
+        // cleanly removed first; skip <WT_ROOT> writes when the mod wasn't deployed in the active
+        // playset (allowing safe deletion while War Thunder is running).
+        let report = if enabled_in_active {
+            self.reconcile_if_game_configured()?
+        } else {
+            None
+        };
+
+        if stored_path.exists() {
+            if stored_path.is_dir() {
+                let _ = fs::remove_dir_all(&stored_path);
+            } else {
+                let _ = fs::remove_file(&stored_path);
+            }
+        }
+
+        self.rebuild_snapshot();
+        Ok(report)
+    }
+
+    /// Reconciles `<WT_ROOT>` (and `UserSights`) to match the current active playset or Vanilla.
+    pub fn reconcile_active_playset(&mut self) -> Result<ReconcileReport, CoreError> {
+        let game_dir = self
+            .store
+            .local
+            .game_dir
+            .clone()
+            .ok_or(CoreError::NoGameDirConfigured)?;
+        let game_paths = GamePaths::new(game_dir);
+
+        let effective_sights = self.resolve_effective_user_sights_dir();
+        let options = ReconcileOptions {
+            strategy: self.store.syncable.deploy_strategy,
+            user_sights_dir: effective_sights,
+            sync_config_blk: true,
+        };
+
+        let active_playset = self.store.syncable.active_playset().cloned();
+        let report = reconcile_playset(
+            active_playset.as_ref(),
+            &game_paths,
+            &self.store.library,
+            &mut self.store.ledger,
+            &self.process_checker,
+            &options,
+        )?;
+
+        self.store.save_ledger()?;
+
+        // Update cached environment state incrementally without triggering redundant OS process
+        // snapshots or crawling `Documents/My Games/WarThunder/Saves` on every switch.
+        self.cached_running_processes.clear();
+        if report.config_blk_updated || self.cached_config_blk.is_none() {
+            let mgr = ConfigBlkManager::with_process_checker(
+                game_paths.root(),
+                BorrowedProcessChecker(&self.process_checker),
+            );
+            self.cached_config_blk = mgr.inspect().ok();
+        } else if let (Some(cached), Some(switches)) =
+            (self.cached_config_blk.as_mut(), &report.config_switches)
+        {
+            cached.switches = switches.clone();
+            cached.hangar_blk = switches.hangar_blk.clone();
+        }
+        self.rebuild_snapshot();
+        Ok(report)
+    }
+
+    /// Opens the configured War Thunder game directory in the OS file manager.
+    pub fn open_game_dir(&self) -> Result<(), CoreError> {
+        let game_dir = self
+            .store
+            .local
+            .game_dir
+            .as_ref()
+            .ok_or(CoreError::NoGameDirConfigured)?;
+        open_path(game_dir)?;
+        Ok(())
+    }
+
+    /// Opens the configured managed library / backup directory in the OS file manager.
+    pub fn open_backup_dir(&self) -> Result<(), CoreError> {
+        let dir = &self.store.local.backup_dir;
+        fs::create_dir_all(dir).map_err(|e| CoreError::io(dir, e))?;
+        open_path(dir)?;
+        Ok(())
+    }
+
+    /// Reveals a managed mod's stored location in the OS file manager.
+    pub fn reveal_mod(&self, kind: ModKind, mod_id: &str) -> Result<(), CoreError> {
+        let path = match kind {
+            ModKind::Skin => self.store.library.get_skin(mod_id).map(|r| &r.stored_path),
+            ModKind::Sound => self.store.library.get_sound(mod_id).map(|r| &r.stored_path),
+            ModKind::Sight => self.store.library.get_sight(mod_id).map(|r| &r.stored_path),
+            ModKind::Localization => self.store.library.get_loc(mod_id).map(|r| &r.stored_path),
+            ModKind::Hangar => self
+                .store
+                .library
+                .get_hangar(mod_id)
+                .map(|r| &r.stored_path),
+            ModKind::Mission => self
+                .store
+                .library
+                .get_mission(mod_id)
+                .map(|r| &r.stored_path),
+        }
+        .ok_or_else(|| CoreError::ModNotFound(mod_id.to_string()))?;
+
+        reveal_in_file_explorer(path)?;
+        Ok(())
+    }
+
+    fn resolve_effective_user_sights_dir(&self) -> Option<PathBuf> {
+        if let Some(explicit) = &self.override_user_sights_dir {
+            return Some(explicit.clone());
+        }
+        // Prefer modern per-UID `Saves/<UID>/production/UserSights` when detected, else fall back
+        // to `<WT_ROOT>/UserSights` (represented by `None` in `ReconcileOptions`).
+        self.discovered_user_sights
+            .iter()
+            .find(|loc| !loc.is_legacy_game_dir)
+            .map(|loc| loc.path.clone())
+    }
+
+    fn ensure_game_not_running(&self) -> Result<(), CoreError> {
+        let running = self.process_checker.running_war_thunder_processes();
+        if !running.is_empty() {
+            return Err(wingman_mods::ModsError::GameRunning {
+                processes: running.into_iter().map(|p| p.name).collect(),
+            }
+            .into());
+        }
+        Ok(())
+    }
+
+    fn ensure_mod_exists(&self, kind: ModKind, mod_id: &str) -> Result<(), CoreError> {
+        let exists = match kind {
+            ModKind::Skin => self.store.library.get_skin(mod_id).is_some(),
+            ModKind::Sound => self.store.library.get_sound(mod_id).is_some(),
+            ModKind::Sight => self.store.library.get_sight(mod_id).is_some(),
+            ModKind::Localization => self.store.library.get_loc(mod_id).is_some(),
+            ModKind::Hangar => self.store.library.get_hangar(mod_id).is_some(),
+            ModKind::Mission => self.store.library.get_mission(mod_id).is_some(),
+        };
+        if exists {
+            Ok(())
+        } else {
+            Err(CoreError::ModNotFound(mod_id.to_string()))
+        }
+    }
+
+    fn reconcile_if_game_configured(&mut self) -> Result<Option<ReconcileReport>, CoreError> {
+        if self.store.local.game_dir.is_some() {
+            Ok(Some(self.reconcile_active_playset()?))
+        } else {
+            self.rebuild_snapshot();
+            Ok(None)
+        }
+    }
+
+    fn rebuild_snapshot(&mut self) {
+        self.revision = self.revision.saturating_add(1);
+        let active_sights = self.resolve_effective_user_sights_dir().or_else(|| {
+            self.store
+                .local
+                .game_dir
+                .as_ref()
+                .map(|g| GamePaths::new(g.clone()).user_sights_dir())
+        });
+
+        self.snapshot = build_snapshot(
+            self.revision,
+            &self.store,
+            &self.discovered_installations,
+            &self.discovered_user_sights,
+            active_sights,
+            self.cached_config_blk.clone(),
+            self.cached_game_version.clone(),
+            &self.cached_running_processes,
+            self.store.syncable.active_playset_id.as_deref(),
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_snapshot(
+    revision: u64,
+    store: &ConfigStore,
+    discovered_installations: &[DetectedInstallation],
+    discovered_user_sights: &[UserSightsLocation],
+    active_user_sights_dir: Option<PathBuf>,
+    config_blk: Option<ConfigBlkStatus>,
+    game_version: Option<String>,
+    running_processes: &[String],
+    viewed_playset_id: Option<&str>,
+) -> AppSnapshot {
+    let active_ps = store.syncable.active_playset();
+    let viewed_ps = viewed_playset_id.and_then(|id| store.syncable.get_playset(id));
+    let is_vanilla = active_ps.is_none();
+
+    let enabled_skins_set: BTreeSet<&str> = viewed_ps
+        .map(|p| p.enabled_skins.iter().map(String::as_str).collect())
+        .unwrap_or_default();
+    let enabled_sights_set: BTreeSet<&str> = viewed_ps
+        .map(|p| p.enabled_sights.iter().map(String::as_str).collect())
+        .unwrap_or_default();
+    let enabled_hangar_id: Option<&str> = viewed_ps.and_then(|p| p.enabled_hangar.as_deref());
+    let enabled_missions_set: BTreeSet<&str> = viewed_ps
+        .map(|p| p.enabled_missions.iter().map(String::as_str).collect())
+        .unwrap_or_default();
+
+    // Skins slice (projected for viewed_ps)
+    let skin_items: Vec<SkinViewItem> = store
+        .library
+        .skins
+        .iter()
+        .map(|rec| SkinViewItem {
+            enabled: enabled_skins_set.contains(rec.id.as_str()),
+            has_missing_textures: !rec.missing_textures.is_empty(),
+            record: rec.clone(),
+        })
+        .collect();
+    let enabled_skins_count = skin_items.iter().filter(|i| i.enabled).count();
+
+    // Sounds slice + deterministic conflict graph (projected for viewed_ps)
+    let sound_graph = if let Some(ps) = viewed_ps {
+        compute_sound_conflicts(&ps.enabled_sounds, &store.library, &ps.disabled_sound_banks)
+    } else {
+        Default::default()
+    };
+
+    let mut sound_items: Vec<SoundViewItem> = store
+        .library
+        .sounds
+        .iter()
+        .map(|rec| {
+            let priority_index =
+                viewed_ps.and_then(|ps| ps.enabled_sounds.iter().position(|id| id == &rec.id));
+            let disabled_banks = viewed_ps
+                .and_then(|ps| ps.disabled_sound_banks.get(&rec.id))
+                .cloned()
+                .unwrap_or_default();
+            let conflicting_banks: Vec<String> = sound_graph
+                .conflicts
+                .iter()
+                .filter(|c| {
+                    c.winner_mod_id == rec.id || c.overridden_mod_ids.iter().any(|id| id == &rec.id)
+                })
+                .map(|c| c.bank_name.clone())
+                .collect();
+            SoundViewItem {
+                record: rec.clone(),
+                enabled: priority_index.is_some(),
+                priority_index,
+                disabled_banks,
+                conflicting_banks,
+            }
+        })
+        .collect();
+    // Present enabled sounds first in priority order, then disabled sounds sorted by name.
+    sound_items.sort_by(|a, b| match (a.priority_index, b.priority_index) {
+        (Some(pa), Some(pb)) => pa.cmp(&pb),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => a.record.display_name.cmp(&b.record.display_name),
+    });
+    let enabled_sounds_count = sound_items.iter().filter(|i| i.enabled).count();
+
+    // Sights slice (projected for viewed_ps)
+    let sight_items: Vec<SightViewItem> = store
+        .library
+        .sights
+        .iter()
+        .map(|rec| SightViewItem {
+            enabled: enabled_sights_set.contains(rec.id.as_str()),
+            record: rec.clone(),
+        })
+        .collect();
+    let enabled_sights_count = sight_items.iter().filter(|i| i.enabled).count();
+
+    // Localization slice (projected for viewed_ps): keep deterministic library order so toggling
+    // a localization mod on/off leaves it in place while `Playset.enabled_locs` retains overlay order.
+    let loc_items: Vec<LocViewItem> = store
+        .library
+        .locs
+        .iter()
+        .map(|rec| {
+            let priority_index =
+                viewed_ps.and_then(|ps| ps.enabled_locs.iter().position(|id| id == &rec.id));
+            LocViewItem {
+                record: rec.clone(),
+                enabled: priority_index.is_some(),
+                priority_index,
+            }
+        })
+        .collect();
+    let enabled_locs_count = loc_items.iter().filter(|i| i.enabled).count();
+
+    let (has_lang_dir, has_localization_blk) = store
+        .local
+        .game_dir
+        .as_ref()
+        .map(|g| {
+            let gp = GamePaths::new(g.clone());
+            (gp.lang_dir().is_dir(), gp.localization_blk().is_file())
+        })
+        .unwrap_or((false, false));
+
+    // Hangars slice (mutually exclusive — at most one enabled in viewed_ps)
+    let hangar_items: Vec<HangarItem> = store
+        .library
+        .hangars
+        .iter()
+        .map(|rec| HangarItem {
+            enabled: enabled_hangar_id == Some(rec.id.as_str()),
+            record: rec.clone(),
+        })
+        .collect();
+    let enabled_hangars_count = hangar_items.iter().filter(|i| i.enabled).count();
+    let active_hangar_blk = config_blk.as_ref().and_then(|c| c.hangar_blk.clone());
+
+    // Missions slice (multi-select in viewed_ps)
+    let mission_items: Vec<MissionItem> = store
+        .library
+        .missions
+        .iter()
+        .map(|rec| MissionItem {
+            enabled: enabled_missions_set.contains(rec.id.as_str()),
+            record: rec.clone(),
+        })
+        .collect();
+    let enabled_missions_count = mission_items.iter().filter(|i| i.enabled).count();
+
+    // Overview counts ALWAYS reflect the real deployed `active_playset_id` (even when Manage is
+    // viewing/editing an inactive playset).
+    let (
+        ov_enabled_skins,
+        ov_enabled_sounds,
+        ov_enabled_sights,
+        ov_enabled_locs,
+        ov_hangars_enabled,
+        ov_missions_enabled,
+        ov_sound_conflict_count,
+    ) = if viewed_playset_id == store.syncable.active_playset_id.as_deref() {
+        (
+            enabled_skins_count,
+            enabled_sounds_count,
+            enabled_sights_count,
+            enabled_locs_count,
+            enabled_hangars_count,
+            enabled_missions_count,
+            sound_graph.conflicts.len(),
+        )
+    } else if let Some(ps) = active_ps {
+        let active_sound_graph =
+            compute_sound_conflicts(&ps.enabled_sounds, &store.library, &ps.disabled_sound_banks);
+        (
+            ps.enabled_skins.len(),
+            ps.enabled_sounds.len(),
+            ps.enabled_sights.len(),
+            ps.enabled_locs.len(),
+            usize::from(ps.enabled_hangar.is_some()),
+            ps.enabled_missions.len(),
+            active_sound_graph.conflicts.len(),
+        )
+    } else {
+        (0, 0, 0, 0, 0, 0, 0)
+    };
+
+    // Playset summaries
+    let playsets: Vec<PlaysetSummary> = store
+        .syncable
+        .playsets
+        .iter()
+        .map(|ps| PlaysetSummary {
+            id: ps.id.clone(),
+            name: ps.name.clone(),
+            is_active: store.syncable.active_playset_id.as_deref() == Some(ps.id.as_str()),
+            total_enabled_mods: ps.total_enabled_mods(),
+            enabled_skins_count: ps.enabled_skins.len(),
+            enabled_sounds_count: ps.enabled_sounds.len(),
+            enabled_sights_count: ps.enabled_sights.len(),
+            enabled_locs_count: ps.enabled_locs.len(),
+            enabled_hangars_count: usize::from(ps.enabled_hangar.is_some()),
+            enabled_missions_count: ps.enabled_missions.len(),
+        })
+        .collect();
+
+    let overview = Arc::new(OverviewSlice {
+        game_dir: store.local.game_dir.clone(),
+        game_version,
+        game_running: !running_processes.is_empty(),
+        running_processes: running_processes.to_vec(),
+        config_blk,
+        hangar_blk: active_hangar_blk.clone(),
+        active_playset_id: store.syncable.active_playset_id.clone(),
+        active_playset_name: active_ps.map(|p| p.name.clone()),
+        is_vanilla,
+        playsets,
+        total_skins: skin_items.len(),
+        enabled_skins: ov_enabled_skins,
+        total_sounds: sound_items.len(),
+        enabled_sounds: ov_enabled_sounds,
+        total_sights: sight_items.len(),
+        enabled_sights: ov_enabled_sights,
+        total_locs: loc_items.len(),
+        enabled_locs: ov_enabled_locs,
+        hangars_total: hangar_items.len(),
+        hangars_enabled: ov_hangars_enabled,
+        missions_total: mission_items.len(),
+        missions_enabled: ov_missions_enabled,
+        sound_conflict_count: ov_sound_conflict_count,
+        library_total_bytes: store.library.total_byte_size(),
+        deployed_entry_count: store.ledger.entries.len(),
+        discovered_user_sights: discovered_user_sights.to_vec(),
+        active_user_sights_dir,
+    });
+
+    let skins = Arc::new(SkinsSlice {
+        total_count: skin_items.len(),
+        enabled_count: enabled_skins_count,
+        items: skin_items,
+    });
+
+    let sounds = Arc::new(SoundsSlice {
+        total_count: sound_items.len(),
+        enabled_count: enabled_sounds_count,
+        items: sound_items,
+        conflicts: sound_graph.conflicts,
+        effective_banks: sound_graph.effective_banks,
+    });
+
+    let sights = Arc::new(SightsSlice {
+        total_count: sight_items.len(),
+        enabled_count: enabled_sights_count,
+        items: sight_items,
+    });
+
+    let localization = Arc::new(LocSlice {
+        total_count: loc_items.len(),
+        enabled_count: enabled_locs_count,
+        items: loc_items,
+        has_lang_dir,
+        has_localization_blk,
+        mounted_blk_entries: store.ledger.managed_blk_entries.clone(),
+    });
+
+    let hangars = Arc::new(HangarsSlice {
+        total_count: hangar_items.len(),
+        enabled_count: enabled_hangars_count,
+        active_hangar_id: enabled_hangar_id.map(str::to_owned),
+        active_hangar_blk,
+        items: hangar_items,
+    });
+
+    let missions = Arc::new(MissionsSlice {
+        total_count: mission_items.len(),
+        enabled_count: enabled_missions_count,
+        items: mission_items,
+    });
+
+    let settings = Arc::new(SettingsSlice {
+        settings: store.app_settings(),
+        data_root: store.paths().root().to_path_buf(),
+        library_dir: library_dir_for(&store.local.backup_dir),
+        backups_dir: backups_dir_for(&store.local.backup_dir),
+        discovered_installations: discovered_installations.to_vec(),
+        notices: store.notices().to_vec(),
+    });
+
+    AppSnapshot {
+        revision,
+        overview,
+        skins,
+        sounds,
+        sights,
+        localization,
+        hangars,
+        missions,
+        settings,
+    }
+}
+
+fn compute_clamped_index(current: usize, delta: isize, len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let next = (current as isize).saturating_add(delta);
+    next.clamp(0, (len - 1) as isize) as usize
+}
+
+const fn map_install_source(src: InstallSource) -> GameDirSource {
+    match src {
+        InstallSource::Steam => GameDirSource::Steam,
+        InstallSource::Gaijin | InstallSource::Epic => GameDirSource::GaijinLauncher,
+        InstallSource::Manual => GameDirSource::Manual,
+    }
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), CoreError> {
+    fs::create_dir_all(dst).map_err(|e| CoreError::io(dst, e))?;
+    for entry in fs::read_dir(src).map_err(|e| CoreError::io(src, e))? {
+        let entry = entry.map_err(|e| CoreError::io(src, e))?;
+        let child_src = entry.path();
+        let child_dst = dst.join(entry.file_name());
+        let ft = entry
+            .file_type()
+            .map_err(|e| CoreError::io(&child_src, e))?;
+        if ft.is_dir() {
+            copy_dir_recursive(&child_src, &child_dst)?;
+        } else if ft.is_file() {
+            fs::copy(&child_src, &child_dst).map_err(|e| CoreError::io(&child_dst, e))?;
+        }
+    }
+    Ok(())
+}
+
+fn remap_library_paths(
+    library: &mut wingman_config::ModLibrary,
+    old_lib_root: &Path,
+    new_lib_root: &Path,
+) {
+    let remap = |p: &mut PathBuf| {
+        if let Ok(rel) = p.strip_prefix(old_lib_root) {
+            *p = new_lib_root.join(rel);
+        }
+    };
+    for s in &mut library.skins {
+        remap(&mut s.stored_path);
+    }
+    for s in &mut library.sounds {
+        remap(&mut s.stored_path);
+    }
+    for s in &mut library.sights {
+        remap(&mut s.stored_path);
+    }
+    for l in &mut library.locs {
+        remap(&mut l.stored_path);
+    }
+    for h in &mut library.hangars {
+        remap(&mut h.stored_path);
+    }
+    for m in &mut library.missions {
+        remap(&mut m.stored_path);
+    }
+}
+
+fn unix_timestamp_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+struct BorrowedProcessChecker<'a, P: ProcessChecker>(&'a P);
+
+impl<P: ProcessChecker> ProcessChecker for BorrowedProcessChecker<'_, P> {
+    fn running_processes_matching(&self, names: &[&str]) -> Vec<wingman_sys::RunningProcess> {
+        self.0.running_processes_matching(names)
+    }
+
+    fn running_war_thunder_processes(&self) -> Vec<wingman_sys::RunningProcess> {
+        self.0.running_war_thunder_processes()
+    }
+}
