@@ -716,8 +716,8 @@ impl ManageView {
         )
     }
 
-    /// Localization Card: ONLY real fields (display name, real paradigm badge, CSV count,
-    /// entry count, byte size, reveal, delete, switch).
+    /// Localization Card: ONLY real fields (display name, CSV count · entry count subtitle,
+    /// real paradigm badge, byte size, reveal, delete, switch).
     fn render_loc_card(
         &self,
         item: &LocViewItem,
@@ -732,6 +732,15 @@ impl ManageView {
         } else {
             rec.modular_blk_files.len()
         };
+        let csv_label = rust_i18n::t!("manage.loc.csv_count", count = csv_count).into_owned();
+        let subtitle = if rec.entry_count > 0 {
+            format!(
+                "{csv_label} · {}",
+                rust_i18n::t!("manage.loc.entries_badge", count = rec.entry_count)
+            )
+        } else {
+            csv_label
+        };
 
         let controls = self.render_card_controls(
             ModKind::Localization,
@@ -741,7 +750,7 @@ impl ManageView {
             state,
         );
 
-        let mut badges = vec![
+        let badges = vec![
             tonal_pill(
                 &loc_paradigm_label(rec.paradigm),
                 ColorRole::SecondaryContainer,
@@ -752,7 +761,7 @@ impl ManageView {
             )
             .into_any_element(),
             tonal_pill(
-                &rust_i18n::t!("manage.loc.csv_count", count = csv_count),
+                &format_bytes(rec.byte_size),
                 ColorRole::SurfaceContainerHigh,
                 ColorRole::OnSurfaceVariant,
                 true,
@@ -762,36 +771,10 @@ impl ManageView {
             .into_any_element(),
         ];
 
-        if rec.entry_count > 0 {
-            badges.push(
-                tonal_pill(
-                    &rust_i18n::t!("manage.loc.entries_badge", count = rec.entry_count),
-                    ColorRole::SurfaceContainerHigh,
-                    ColorRole::OnSurfaceVariant,
-                    true,
-                    window,
-                    cx,
-                )
-                .into_any_element(),
-            );
-        }
-
-        badges.push(
-            tonal_pill(
-                &format_bytes(rec.byte_size),
-                ColorRole::SurfaceContainerHigh,
-                ColorRole::OnSurfaceVariant,
-                true,
-                window,
-                cx,
-            )
-            .into_any_element(),
-        );
-
         self.render_grid_card(
             SharedString::from(format!("loc-card-{}", rec.id)),
             rec.display_name.clone(),
-            None,
+            Some(subtitle),
             badges,
             controls,
             item.enabled,
