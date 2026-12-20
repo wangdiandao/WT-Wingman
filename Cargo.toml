@@ -7,6 +7,8 @@ members = [
     "crates/wingman-game",
     "crates/wingman-config",
     "crates/wingman-loc",
+    "crates/wingman-mods",
+    "crates/wingman-core",
 ]
 
 [workspace.package]
@@ -34,7 +36,13 @@ serde_json = "1"
 tempfile = "3"
 thiserror = "2"
 toml = "0.8"
+wingman-blk = { path = "crates/wingman-blk" }
 wingman-config = { path = "crates/wingman-config" }
+wingman-core = { path = "crates/wingman-core" }
+wingman-game = { path = "crates/wingman-game" }
+wingman-loc = { path = "crates/wingman-loc" }
+wingman-mods = { path = "crates/wingman-mods" }
+wingman-sys = { path = "crates/wingman-sys" }
 
 [profile.release]
 lto = "thin"
