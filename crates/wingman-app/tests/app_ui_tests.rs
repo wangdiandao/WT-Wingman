@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use gpui::{
     AppContext as _, Bounds, ElementId, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
@@ -253,6 +253,14 @@ fn import_session_handles_single_exclusive_multi_and_sight_scope() {
     );
 }
 
+/// Serializes GPUI tests that read/write the process-global `rust_i18n` locale so concurrent
+/// `apply_locale(EnUs)` / `apply_locale(ZhCn)` calls cannot flip tab label widths mid-click.
+static LOCALE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_locale() -> MutexGuard<'static, ()> {
+    LOCALE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn open_idle_store(paths: DataPaths) -> AppStore {
     AppStore::open_paths_with_process_checker(
         paths,
@@ -263,6 +271,7 @@ fn open_idle_store(paths: DataPaths) -> AppStore {
 
 #[gpui::test]
 fn app_shell_renders_real_store_and_playset_transitions(cx: &mut TestAppContext) {
+    let _locale_guard = lock_locale();
     let temp = TempDir::new().unwrap();
     let paths = DataPaths::from_root(temp.path().join("WT-Wingman-Data"));
     let initial_store = open_idle_store(paths);
@@ -347,6 +356,7 @@ fn app_shell_renders_real_store_and_playset_transitions(cx: &mut TestAppContext)
 
 #[gpui::test]
 fn interactive_playset_trigger_width_delete_a11y_and_settings_language(cx: &mut TestAppContext) {
+    let _locale_guard = lock_locale();
     let temp = TempDir::new().unwrap();
     let paths = DataPaths::from_root(temp.path().join("WT-Wingman-Data"));
     let initial_store = open_idle_store(paths);
@@ -693,6 +703,7 @@ fn write_file(path: &Path, contents: &[u8]) {
 
 #[gpui::test]
 fn home_hero_omits_path_shows_version_only_and_renders_3x2_grid(cx: &mut TestAppContext) {
+    let _locale_guard = lock_locale();
     let temp = TempDir::new().unwrap();
     let wt_with_ver = temp.path().join("SteamLibrary/common/War Thunder");
     setup_mock_wt_dir(&wt_with_ver, Some("2.63.0.21"));
@@ -806,6 +817,7 @@ fn home_hero_omits_path_shows_version_only_and_renders_3x2_grid(cx: &mut TestApp
 
 #[gpui::test]
 fn manage_six_tabs_hangar_and_mission_cards_and_toggling(cx: &mut TestAppContext) {
+    let _locale_guard = lock_locale();
     let temp = TempDir::new().unwrap();
 
     // Build two real Hangar source folders (one basic, one with custom content/pkg_local assets)
@@ -1088,6 +1100,7 @@ fn hero_card_palette_distinguishes_light_green_running_and_idle_states() {
 }
 
 fn assert_home_hero_running_state_rendering(cx: &mut TestAppContext, appearance: WindowAppearance) {
+    let _locale_guard = lock_locale();
     let temp = TempDir::new().unwrap();
     let wt_dir = temp.path().join("War Thunder");
     setup_mock_wt_dir(&wt_dir, Some("2.63.0.21"));
@@ -1253,6 +1266,7 @@ impl wingman_sys::ProcessChecker for TestToggleProcessChecker {
 fn manage_locks_active_playset_and_unlocks_other_playsets_while_game_running(
     cx: &mut TestAppContext,
 ) {
+    let _locale_guard = lock_locale();
     let temp = TempDir::new().unwrap();
     let wt_dir = temp.path().join("War Thunder");
     setup_mock_wt_dir(&wt_dir, Some("2.63.0.21"));
@@ -1612,6 +1626,7 @@ fn manage_locks_active_playset_and_unlocks_other_playsets_while_game_running(
 
 #[gpui::test]
 fn playset_menu_fixed_width_and_edge_alignment_on_home_and_manage(cx: &mut TestAppContext) {
+    let _locale_guard = lock_locale();
     let temp = TempDir::new().unwrap();
     let paths = DataPaths::from_root(temp.path().join("WT-Wingman-Data"));
     let initial_store = open_idle_store(paths);
@@ -1725,6 +1740,7 @@ fn playset_menu_fixed_width_and_edge_alignment_on_home_and_manage(cx: &mut TestA
 
 #[gpui::test]
 fn manage_playset_selection_is_decoupled_from_home_when_idle(cx: &mut TestAppContext) {
+    let _locale_guard = lock_locale();
     let temp = TempDir::new().unwrap();
     let wt_dir = temp.path().join("War Thunder");
     setup_mock_wt_dir(&wt_dir, Some("2.63.0.21"));
@@ -1895,6 +1911,7 @@ fn manage_playset_selection_is_decoupled_from_home_when_idle(cx: &mut TestAppCon
 
 #[gpui::test]
 fn sidebar_anchors_settings_at_bottom_in_expanded_and_collapsed_states(cx: &mut TestAppContext) {
+    let _locale_guard = lock_locale();
     let temp = TempDir::new().unwrap();
     let paths = DataPaths::from_root(temp.path().join("WT-Wingman-Data"));
     let initial_store = open_idle_store(paths);
@@ -1952,6 +1969,7 @@ fn sidebar_anchors_settings_at_bottom_in_expanded_and_collapsed_states(cx: &mut 
 
 #[gpui::test]
 fn settings_three_sections_and_appearance_persistence_and_live_theme(cx: &mut TestAppContext) {
+    let _locale_guard = lock_locale();
     let temp = TempDir::new().unwrap();
     let data_root = temp.path().join("WT-Wingman-Data");
     let paths = DataPaths::from_root(data_root.clone());
@@ -2055,6 +2073,7 @@ fn settings_three_sections_and_appearance_persistence_and_live_theme(cx: &mut Te
 fn manage_hides_conflict_and_missing_texture_badges_and_home_audio_shows_size(
     cx: &mut TestAppContext,
 ) {
+    let _locale_guard = lock_locale();
     let temp = TempDir::new().unwrap();
 
     // Skin referencing a missing texture file (`missing_wing.dds`)
@@ -2183,6 +2202,7 @@ fn manage_hides_conflict_and_missing_texture_badges_and_home_audio_shows_size(
 
 #[gpui::test]
 fn manage_grid_cards_have_uniform_fixed_height_and_loc_keeps_stable_order(cx: &mut TestAppContext) {
+    let _locale_guard = lock_locale();
     let temp = TempDir::new().unwrap();
 
     // Two skins with very different metadata lengths
@@ -2385,6 +2405,7 @@ fn manage_grid_cards_have_uniform_fixed_height_and_loc_keeps_stable_order(cx: &m
 fn manage_sounds_renders_compact_single_column_list_with_enabled_above_disabled(
     cx: &mut TestAppContext,
 ) {
+    let _locale_guard = lock_locale();
     let temp = TempDir::new().unwrap();
 
     let snd1_dir = temp.path().join("SoundAlpha");
@@ -2735,6 +2756,7 @@ fn sound_reorder_slide_offsets_assign_exact_pitch_to_displaced_neighbors_only() 
 
 #[gpui::test]
 fn manage_vanilla_mode_is_pure_read_only_without_guard_toast(cx: &mut TestAppContext) {
+    let _locale_guard = lock_locale();
     let temp = TempDir::new().unwrap();
 
     let skin_dir = temp.path().join("VanillaReadOnlySkin");
@@ -2876,6 +2898,7 @@ fn manage_vanilla_mode_is_pure_read_only_without_guard_toast(cx: &mut TestAppCon
 
 #[gpui::test]
 fn manage_and_home_cards_declutter_sights_loc_hangars_and_missions(cx: &mut TestAppContext) {
+    let _locale_guard = lock_locale();
     let temp = TempDir::new().unwrap();
 
     // 1. Universal Sight (all_tanks)
@@ -3120,6 +3143,7 @@ fn manage_and_home_cards_declutter_sights_loc_hangars_and_missions(cx: &mut Test
 
 #[gpui::test]
 fn snackbar_anchors_bottom_right_without_shifting_sidebar_settings(cx: &mut TestAppContext) {
+    let _locale_guard = lock_locale();
     let temp = TempDir::new().unwrap();
     let paths = DataPaths::from_root(temp.path().join("WT-Wingman-Data"));
     let initial_store = open_idle_store(paths);
