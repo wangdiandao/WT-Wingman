@@ -20,7 +20,7 @@ use crate::components::playset_menu::{PlaysetMenuActions, render_playset_menu};
 use crate::components::tonal_pill;
 use crate::icons::{symbol_icon, symbol_icon_filled};
 use crate::store::{AppStore, ManageCategory, format_bytes, format_store_notice};
-use crate::theme::role_color;
+use crate::theme::{hero_card_palette, role_color};
 
 type OpenManageFn = Rc<dyn Fn(Option<ManageCategory>, &mut Window, &mut App)>;
 type OpenSettingsFn = Rc<dyn Fn(&mut Window, &mut App)>;
@@ -197,16 +197,9 @@ impl Render for HomeView {
             total_loc_entries
         };
 
-        let hero_bg = if ov.is_vanilla {
-            role_color(ColorRole::SurfaceContainerHigh, window, cx)
-        } else {
-            role_color(ColorRole::PrimaryContainer, window, cx)
-        };
-        let hero_fg = if ov.is_vanilla {
-            role_color(ColorRole::OnSurface, window, cx)
-        } else {
-            role_color(ColorRole::OnPrimaryContainer, window, cx)
-        };
+        let hero_palette = hero_card_palette(ov.game_running, ov.game_dir.is_some(), window, cx);
+        let hero_bg = hero_palette.container;
+        let hero_fg = hero_palette.content;
 
         let weak_menu = cx.entity().downgrade();
         let playset_menu = render_playset_menu(
@@ -229,7 +222,6 @@ impl Render for HomeView {
 
         let on_detect = Rc::clone(&self.on_auto_detect);
         let on_settings = Rc::clone(&self.on_open_settings);
-        let store_refresh = self.store.clone();
         let store_dismiss_notice = self.store.clone();
 
         let (sound_flag, loc_flag, blk_exists, blk_readonly) = match &ov.config_blk {
@@ -273,28 +265,8 @@ impl Render for HomeView {
             );
         }
 
-        // Running War Thunder process guard warning Banner
-        if ov.game_running {
-            let procs = ov.running_processes.join(", ");
-            col = col.child(
-                Banner::new(
-                    "home-game-running-banner",
-                    rust_i18n::t!("home.game_running_msg", procs = procs).into_owned(),
-                )
-                .title(rust_i18n::t!("home.game_running_title").into_owned())
-                .tone(SemanticTone::Warning)
-                .icon(symbol_icon(Symbol::WARNING))
-                .action(
-                    rust_i18n::t!("home.refresh_env").into_owned(),
-                    move |_, cx| {
-                        store_refresh.update(cx, |s, cx| s.refresh_environment(cx));
-                    },
-                ),
-            );
-        }
-
         // Hero War Thunder status card with version-only pill (no install path, no source prefix)
-        // and right-aligned Playset Dropdown Menu
+        // and right-aligned Playset Dropdown Menu; container tone reflects live game running state.
         let mut hero_left = div()
             .flex()
             .flex_col()
@@ -315,7 +287,7 @@ impl Render for HomeView {
                                 .px(px(10.))
                                 .py(px(3.))
                                 .rounded_full()
-                                .bg(role_color(ColorRole::Surface, window, cx).opacity(0.78))
+                                .bg(role_color(ColorRole::Surface, window, cx).opacity(0.84))
                                 .child(
                                     Text::label_medium(badge)
                                         .id("home-hero-version-text")

@@ -3,12 +3,16 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use gpui::{
     AppContext as _, ElementId, Role, SharedString, TestAppContext, WindowAppearance,
     WindowOptions, px,
 };
-use gpui_material::test::{TestAppContextExt as _, TestQueryExt as _, TestWindowExt as _};
+use gpui_material::test::{
+    TestAppContextExt as _, TestQueryExt as _, TestWindowExt as _, painted_quads,
+};
+use gpui_material::theme::ColorRole;
 use gpui_material_symbols::Symbol;
 use tempfile::TempDir;
 use wingman_app::components::import_sheet::{
@@ -17,6 +21,7 @@ use wingman_app::components::import_sheet::{
 use wingman_app::features::home::format_version_badge;
 use wingman_app::icons::{symbol_icon, symbol_icon_filled};
 use wingman_app::store::{commit_import_on_core, format_bytes, sniff_on_core};
+use wingman_app::theme::{hero_card_color_roles, hero_card_palette};
 use wingman_app::{
     AppLocale, AppShell, AppStore, ManageCategory, ManageTab, apply_locale, build_theme,
     parse_cli_data_dir,
@@ -963,4 +968,170 @@ fn manage_six_tabs_hangar_and_mission_cards_and_toggling(cx: &mut TestAppContext
         assert_eq!(snap.overview.missions_total, 2);
     })
     .unwrap();
+}
+
+#[test]
+fn hero_card_color_roles_and_theme_tokens_distinguish_running_and_idle_states() {
+    assert_eq!(
+        hero_card_color_roles(true, true),
+        (ColorRole::SuccessContainer, ColorRole::OnSuccessContainer)
+    );
+    assert_eq!(
+        hero_card_color_roles(true, false),
+        (ColorRole::SuccessContainer, ColorRole::OnSuccessContainer)
+    );
+    assert_eq!(
+        hero_card_color_roles(false, true),
+        (ColorRole::PrimaryContainer, ColorRole::OnPrimaryContainer)
+    );
+    assert_eq!(
+        hero_card_color_roles(false, false),
+        (ColorRole::SurfaceContainerHigh, ColorRole::OnSurface)
+    );
+
+    for appearance in [WindowAppearance::Light, WindowAppearance::Dark] {
+        let theme = build_theme(appearance);
+        let running_bg = theme.colors.color(ColorRole::SuccessContainer);
+        let idle_bg = theme.colors.color(ColorRole::PrimaryContainer);
+        let unconfigured_bg = theme.colors.color(ColorRole::SurfaceContainerHigh);
+        let warning_bg = theme.colors.color(ColorRole::WarningContainer);
+        let error_bg = theme.colors.color(ColorRole::ErrorContainer);
+
+        assert_ne!(running_bg, idle_bg, "running hero must differ from idle");
+        assert_ne!(
+            running_bg, unconfigured_bg,
+            "running hero must differ from unconfigured"
+        );
+        assert_ne!(
+            running_bg, warning_bg,
+            "running hero must use tonal green, not warning orange"
+        );
+        assert_ne!(
+            running_bg, error_bg,
+            "running hero must use tonal green, not error red"
+        );
+        assert!(
+            running_bg.green() > running_bg.red(),
+            "SuccessContainer in {appearance:?} should be green-tinted, got {}",
+            running_bg.format_hex()
+        );
+    }
+}
+
+fn assert_home_hero_running_state_rendering(cx: &mut TestAppContext, appearance: WindowAppearance) {
+    let temp = TempDir::new().unwrap();
+    let wt_dir = temp.path().join("War Thunder");
+    setup_mock_wt_dir(&wt_dir, Some("2.63.0.21"));
+
+    let paths = DataPaths::from_root(temp.path().join("WT-Wingman-Data"));
+    let initial_store = AppStore::open_paths(paths).unwrap();
+
+    let store = cx.update(|cx| {
+        gpui_material::init(build_theme(appearance), cx);
+        apply_locale(AppLocale::ZhCn, cx);
+        let entity = cx.new(|_| initial_store);
+        entity
+            .update(cx, |s, cx| s.set_game_dir(wt_dir.clone(), cx))
+            .unwrap();
+        entity
+    });
+
+    let store_for_window = store.clone();
+    let (handle, _) = cx.open_material_window(WindowOptions::default(), move |window, cx| {
+        cx.new(|cx| AppShell::new(store_for_window, window, cx))
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        // 1. Force idle state (`game_running == false`) and inspect painted Hero Card background
+        store.update(cx, |s, cx| {
+            let mut snap = s.snapshot().clone();
+            let mut ov = (*snap.overview).clone();
+            ov.game_running = false;
+            ov.running_processes.clear();
+            snap.overview = Arc::new(ov);
+            snap.revision += 1;
+            s.apply_snapshot(snap, cx);
+        });
+        window.render_frame(cx);
+
+        assert!(
+            window.try_find("home-game-running-banner").is_none(),
+            "idle Home must not render a running-game warning banner"
+        );
+        let idle_expected = hero_card_palette(false, true, window, cx).container;
+        let running_expected = hero_card_palette(true, true, window, cx).container;
+        assert_ne!(idle_expected, running_expected);
+
+        let hero_idle_bounds = window.find("home-hero-card").bounds();
+        let idle_quads = painted_quads(window);
+        assert!(
+            idle_quads
+                .iter()
+                .any(|q| q.background == idle_expected.into()),
+            "expected idle Hero Card ({hero_idle_bounds:?}) to paint PrimaryContainer in {appearance:?}"
+        );
+        assert!(
+            !idle_quads
+                .iter()
+                .any(|q| q.background == running_expected.into()),
+            "idle Home must not paint SuccessContainer hero background in {appearance:?}"
+        );
+
+        // 2. Flip to running state (`game_running == true`) and verify:
+        //    - NO warning banner is rendered
+        //    - Hero Card switches to tonal green (`SuccessContainer`)
+        //    - Version pill & playset trigger remain visible inside the Hero Card
+        store.update(cx, |s, cx| {
+            let mut snap = s.snapshot().clone();
+            let mut ov = (*snap.overview).clone();
+            ov.game_running = true;
+            ov.running_processes = vec!["aces.exe".into()];
+            snap.overview = Arc::new(ov);
+            snap.revision += 1;
+            s.apply_snapshot(snap, cx);
+        });
+        window.render_frame(cx);
+
+        assert!(
+            window.try_find("home-game-running-banner").is_none(),
+            "running Home must NOT render any running-game warning banner"
+        );
+        for el in window.elements() {
+            for txt in [el.label(), el.value()].into_iter().flatten() {
+                assert!(
+                    !txt.contains("War Thunder 正在运行") && !txt.contains("War Thunder is running"),
+                    "Home must not render running warning banner copy; found `{txt}`"
+                );
+            }
+        }
+
+        let running_quads = painted_quads(window);
+        assert!(
+            running_quads
+                .iter()
+                .any(|q| q.background == running_expected.into()),
+            "expected running Hero Card to paint tonal green SuccessContainer in {appearance:?}"
+        );
+
+        assert_eq!(window.find("home-hero-version-text").value(), Some("v2.63.0.21"));
+        assert!(
+            window
+                .find("home-playset-menu-trigger-label")
+                .bounds()
+                .size
+                .width
+                > px(30.)
+        );
+    })
+    .unwrap();
+}
+
+#[gpui::test]
+fn home_hero_reflects_game_running_color_without_warning_banner_light(cx: &mut TestAppContext) {
+    assert_home_hero_running_state_rendering(cx, WindowAppearance::Light);
+}
+
+#[gpui::test]
+fn home_hero_reflects_game_running_color_without_warning_banner_dark(cx: &mut TestAppContext) {
+    assert_home_hero_running_state_rendering(cx, WindowAppearance::Dark);
 }

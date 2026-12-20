@@ -9,9 +9,9 @@ use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, AppContext, Bounds, Context, Entity, ExternalPaths, InteractiveElement, IntoElement,
-    ParentElement, PathPromptOptions, Render, ScrollHandle, SharedString, Styled, Subscription,
-    Window, WindowBounds, WindowOptions, div, px, size,
+    App, AppContext, AsyncWindowContext, Bounds, Context, Entity, ExternalPaths,
+    InteractiveElement, IntoElement, ParentElement, PathPromptOptions, Render, ScrollHandle,
+    SharedString, Styled, Subscription, Task, Window, WindowBounds, WindowOptions, div, px, size,
 };
 use gpui_material::foundation::{animate, current_material_theme, set_material_theme};
 use gpui_material::theme::{ColorRole, LogicalEdges, MotionKind, MotionSpeed};
@@ -52,6 +52,7 @@ const MIN_HEIGHT_PX: f32 = 520.0;
 const SIDEBAR_EXPANDED_PX: f32 = 196.0;
 const SIDEBAR_COLLAPSED_PX: f32 = 79.0;
 const SIDEBAR_PAD_X_PX: f32 = 10.0;
+const GAME_STATUS_POLL_INTERVAL: Duration = Duration::from_secs(3);
 
 /// Returns default desktop [`WindowOptions`] configured for WT-Wingman's custom title bar.
 pub fn main_window_options(cx: &App) -> WindowOptions {
@@ -110,6 +111,7 @@ pub struct AppShell {
     import_error_message: SharedString,
 
     _subscriptions: Vec<Subscription>,
+    _game_status_poll_task: Task<()>,
 }
 
 impl AppShell {
@@ -299,6 +301,11 @@ impl AppShell {
         subscriptions.push(cx.observe_window_appearance(window, |_, window, cx| {
             set_material_theme(build_theme(window.appearance()), cx);
         }));
+        subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.check_game_running_async(window, cx);
+            }
+        }));
         subscriptions.push(cx.subscribe_in(
             &create_playset_input,
             window,
@@ -314,6 +321,18 @@ impl AppShell {
                 _ => {}
             },
         ));
+
+        let poll_store = store.clone();
+        let game_status_poll_task = cx.spawn_in(window, async move |_, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(GAME_STATUS_POLL_INTERVAL)
+                    .await;
+                if !Self::poll_game_running_once(&poll_store, cx).await {
+                    break;
+                }
+            }
+        });
 
         Self {
             store,
@@ -340,7 +359,49 @@ impl AppShell {
             import_error_dialog,
             import_error_message: SharedString::default(),
             _subscriptions: subscriptions,
+            _game_status_poll_task: game_status_poll_task,
         }
+    }
+
+    /// Performs a lightweight background check for running War Thunder processes and refreshes
+    /// the store environment snapshot **only** when the running state actually changes, keeping
+    /// idle redraws at 0 fps.
+    async fn poll_game_running_once(store: &Entity<AppStore>, cx: &mut AsyncWindowContext) -> bool {
+        let Ok((prev_running, core)) = cx.update(|_, cx| {
+            let s = store.read(cx);
+            (s.snapshot().overview.game_running, s.core_handle())
+        }) else {
+            return false;
+        };
+
+        let refreshed_snapshot = cx
+            .background_executor()
+            .spawn(async move {
+                let running_now = wingman_sys::is_war_thunder_running();
+                if running_now == prev_running {
+                    return None;
+                }
+                let mut guard = core.lock().expect("WingmanCore mutex poisoned");
+                Some(guard.refresh_environment())
+            })
+            .await;
+
+        if let Some(snap) = refreshed_snapshot {
+            return cx
+                .update(|_, cx| {
+                    store.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+                })
+                .is_ok();
+        }
+        true
+    }
+
+    fn check_game_running_async(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let store = self.store.clone();
+        cx.spawn_in(window, async move |_, cx| {
+            let _ = Self::poll_game_running_once(&store, cx).await;
+        })
+        .detach();
     }
 
     fn show_toast(&self, message: impl Into<SharedString>, window: &mut Window, cx: &mut App) {

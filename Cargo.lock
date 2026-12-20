@@ -7598,6 +7598,7 @@ dependencies = [
  "rust-i18n",
  "tempfile",
  "wingman-core",
+ "wingman-sys",
 ]
 
 [[package]]

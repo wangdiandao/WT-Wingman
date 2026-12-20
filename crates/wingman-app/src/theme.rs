@@ -47,3 +47,45 @@ pub fn role_color(role: ColorRole, window: &Window, cx: &App) -> Hsla {
 pub fn argb_hsla(argb: u32) -> Hsla {
     color(Argb::from_u32(argb))
 }
+
+/// Resolved `(container, content)` Material 3 colors for the Home Hero status card.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HeroCardPalette {
+    /// Card container background color.
+    pub container: Hsla,
+    /// Primary foreground color for the hero title and icons.
+    pub content: Hsla,
+}
+
+/// Returns the Material 3 `(container, on_container)` [`ColorRole`] pair for the Home Hero Card.
+///
+/// - **Game running**: harmonized tonal emerald green (`SuccessContainer` / `OnSuccessContainer`).
+/// - **Idle with configured game directory**: steel-blue (`PrimaryContainer` / `OnPrimaryContainer`).
+/// - **Idle without configured game directory**: neutral surface (`SurfaceContainerHigh` / `OnSurface`).
+pub const fn hero_card_color_roles(
+    game_running: bool,
+    has_game_dir: bool,
+) -> (ColorRole, ColorRole) {
+    if game_running {
+        (ColorRole::SuccessContainer, ColorRole::OnSuccessContainer)
+    } else if has_game_dir {
+        (ColorRole::PrimaryContainer, ColorRole::OnPrimaryContainer)
+    } else {
+        (ColorRole::SurfaceContainerHigh, ColorRole::OnSurface)
+    }
+}
+
+/// Resolves light/dark-aware Material 3 colors for the Home Hero Card based on War Thunder's
+/// running state and whether a game directory is configured.
+pub fn hero_card_palette(
+    game_running: bool,
+    has_game_dir: bool,
+    window: &Window,
+    cx: &App,
+) -> HeroCardPalette {
+    let (bg_role, fg_role) = hero_card_color_roles(game_running, has_game_dir);
+    HeroCardPalette {
+        container: role_color(bg_role, window, cx),
+        content: role_color(fg_role, window, cx),
+    }
+}

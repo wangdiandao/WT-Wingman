@@ -127,7 +127,7 @@ Priority levels:
   - Never place paragraphs of small pale-gray tutorial or helper text beneath headers, switches, dropdowns, or cards. Guide users through clear UI/UX affordances: direct verb-first labels (`Import Files`, `Import Folder`, `New Playset`, `Rescan`), tonal containers, icon weight, inline badges, drag-and-drop overlays, and structured variant-selection sheets.
   - **Clear feedback hierarchy (no modal-on-modal)**:
     - Paths, deployment strategy, and language options → inline segmented rows (`ListSection`, `SwitchTile`, `ChoiceTile`).
-    - Game-running locks, `.bank` conflicts, missing textures, or stale `lang/` base → native `Banner`.
+    - `.bank` conflicts, missing textures, startup recovery, or stale `lang/` base → native `Banner` (game-running status is reflected cleanly by the Home Hero Card's tonal color rather than a warning banner, while blocked write attempts surface a bottom `Snackbar`).
     - Instant confirmations and peripheral errors → bottom `Snackbar`.
     - Mod details, `.blk`/reticle previews, kill-message/CSV editors, conflict resolvers, and multi-variant import review → floating rounded modal `SideSheet` (`SheetPlacement::Floating`).
     - Destructive confirmations (remove from library, delete Playset, restore `config.blk`) → `ConfirmDialog`.
@@ -155,7 +155,7 @@ flowchart LR
 ### 3. Per-page specifications
 
 1. **Home**:
-   - **Simplified Hero War Thunder card**: Displays **`War Thunder`** + a **version-only badge** (e.g. `v2.63.0.21` — **NO `Steam · ` or client source prefix**) on the left, and the **Playset dropdown menu** on the right (switching directly between `Vanilla` and any user-created Playset). **Does NOT display the game installation path on Home** (the installation path and client source are viewed and managed in Settings).
+   - **Simplified Hero War Thunder card**: Displays **`War Thunder`** + a **version-only badge** (e.g. `v2.63.0.21` — **NO `Steam · ` or client source prefix**) on the left, and the **Playset dropdown menu** on the right (switching directly between `Vanilla` and any user-created Playset). **War Thunder's live running state is reflected purely via the Hero Card's Material 3 tonal color** (harmonized tonal emerald green `SuccessContainer` while running vs. steel-blue `PrimaryContainer` when idle and configured, with automatic refresh on window activation and lightweight background polling — no warning banner). **Does NOT display the game installation path on Home** (the installation path and client source are viewed and managed in Settings).
    - **6 clickable category summary cards (3×2 grid)**: Covers all 6 managed types — **Skins**, **Audio**, **Sights**, **Text**, **Hangars**, and **Missions** — showing real active/total counts and jumping directly to the corresponding Manage tab.
    - Compact `config.blk` flags summary (`enable_mod`, `testLocalization`, and active `hangarBlk` when set) and real deployment status.
 2. **Manage**:
