@@ -4,8 +4,26 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 ## Unreleased
 
+### Core & Game Integration
+
+- Added 7 headless backend crates (`wingman-blk`, `wingman-sys`, `wingman-game`, `wingman-config`, `wingman-loc`, `wingman-mods`, and `wingman-core`) implementing compliant file-level War Thunder mod management with path-traversal protection and atomic config/ledger persistence.
+- Added multi-source War Thunder installation discovery (Windows Registry, Steam `libraryfolders.vdf`, Gaijin Launcher, and manual paths), game version detection, live `aces.exe` process monitoring, per-UID `UserSights` discovery, and comment-preserving `config.blk` patching with backup.
+- Added Playsets (`播放集`) with Vanilla Mode (`纯净模式`) and diff-based fast reconciliation for switching mod loadouts without re-deploying unchanged files.
+
+### Skins, Sounds & Sights
+
+- Added 6-type content-based resource sniffing and archive ingestion (`.zip`, `.rar`, `.7z`, folders, and single files) for Skins, Sounds, Sights, Localization, Hangars, and User Missions / Test Drives, including multi-variant selection and diagnostics.
+- Added deterministic sound `.bank` conflict detection and priority layering, plus first-class Hangar and User Mission / Test Drive deployment.
+
+### Localization & Overlays
+
+- Added localization overlay extraction and compilation for Modular BLK overlays (Paradigm A) and CSV/pack-JSON overlays with encoding detection, stable ordering, and clean restoration.
+
 ### UI & UX
 
+- Wired `wingman-app` to `wingman-core` and removed all mock data, adding the sniffing Import Sheet, 6-category Manage workspace (`Skins`, `Sounds`, `Sights`, `Localization`, `Hangars`, `Missions`), and Playset management menu.
+- Decoupled Manage's edited playset from Home's active playset (with read-only Vanilla Mode viewing), added whole-card floating drag-and-drop sound reordering with smooth slide animations, unified fixed-height mod cards, and moved notifications to a floating bottom-right snackbar.
+- Added Appearance theme settings (`System` / `Light` / `Dark`), bottom-pinned Settings navigation, and a live running-state Home Hero card with a soft muted sage-green accent when War Thunder is running.
 - Initialized the Rust / GPUI / `gpui-material` desktop UI prototype (`wingman-app`) with a collapsible 3-item sidebar (`Home`, `Manage`, `Settings`), a connected Material 3 pill `ButtonGroup` category switcher on `Manage` (`Skins`, `Sounds`, `Sights`, `Localization`), minimalist file-metadata Cards, dynamic sound `.bank` conflict detection & priority reordering, Vanilla Mode / loadout toggles, and live `zh-CN` / `en-US` language switching backed by mock data.
 - Fixed collapsible sidebar icon alignment with the title bar toggle button across expanded and collapsed states, restored Material 3 Expressive button ripple/press morph animations on sidebar navigation items, and removed the hover tooltip overlay on the title bar sidebar toggle button.
 - Fixed sound `.bank` conflict badges alternating order and flickering on re-render by computing pack conflicts in deterministic sorted order (`BTreeMap`).
