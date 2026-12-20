@@ -166,26 +166,14 @@ impl Render for HomeView {
         let skins_bytes: u64 = snap.skins.items.iter().map(|i| i.record.byte_size).sum();
         let sounds_bytes: u64 = snap.sounds.items.iter().map(|i| i.record.byte_size).sum();
         let sights_bytes: u64 = snap.sights.items.iter().map(|i| i.record.byte_size).sum();
+        let loc_bytes: u64 = snap
+            .localization
+            .items
+            .iter()
+            .map(|i| i.record.byte_size)
+            .sum();
         let hangars_bytes: u64 = snap.hangars.items.iter().map(|i| i.record.byte_size).sum();
         let missions_bytes: u64 = snap.missions.items.iter().map(|i| i.record.byte_size).sum();
-        let enabled_loc_entries: usize = snap
-            .localization
-            .items
-            .iter()
-            .filter(|i| i.enabled)
-            .map(|i| i.record.entry_count)
-            .sum();
-        let total_loc_entries: usize = snap
-            .localization
-            .items
-            .iter()
-            .map(|i| i.record.entry_count)
-            .sum();
-        let loc_entries_display = if enabled_loc_entries > 0 {
-            enabled_loc_entries
-        } else {
-            total_loc_entries
-        };
 
         let hero_palette = hero_card_palette(ov.game_running, ov.game_dir.is_some(), window, cx);
         let hero_bg = hero_palette.container;
@@ -415,13 +403,7 @@ impl Render for HomeView {
                                 title: rust_i18n::t!("home.stats.loc_title").into_owned(),
                                 dir_label: "lang/",
                                 ratio_text: format!("{} / {}", ov.enabled_locs, ov.total_locs),
-                                meta_text: (loc_entries_display > 0).then(|| {
-                                    rust_i18n::t!(
-                                        "home.stats.entries_count",
-                                        count = loc_entries_display
-                                    )
-                                    .into_owned()
-                                }),
+                                meta_text: (loc_bytes > 0).then(|| format_bytes(loc_bytes)),
                             },
                             window,
                             cx,

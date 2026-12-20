@@ -676,7 +676,7 @@ fn format_variant_metadata(meta: &VariantMetadata) -> String {
             let blks =
                 rust_i18n::t!("manage.sights.blk_count", count = blk_files.len()).into_owned();
             let scope = match suggested_scope {
-                SightScope::AllTanks => "all_tanks".to_owned(),
+                SightScope::AllTanks => rust_i18n::t!("manage.sights.all_tanks").into_owned(),
                 SightScope::Vehicles(vs) => {
                     if vs.len() <= 2 {
                         vs.join(", ")
@@ -687,56 +687,23 @@ fn format_variant_metadata(meta: &VariantMetadata) -> String {
             };
             format!("{blks} · {scope}")
         }
-        VariantMetadata::Localization {
-            paradigm,
-            target_csv_files,
-            modular_blk_files,
-            entry_count,
-            ..
-        } => {
-            let csv_count = if !target_csv_files.is_empty() {
-                target_csv_files.len()
-            } else {
-                modular_blk_files.len()
-            };
-            format!(
-                "{} · {} · {}",
-                loc_paradigm_label(*paradigm),
-                rust_i18n::t!("manage.loc.csv_count", count = csv_count),
-                rust_i18n::t!("manage.loc.entries_badge", count = entry_count)
-            )
-        }
+        VariantMetadata::Localization { paradigm, .. } => loc_paradigm_label(*paradigm),
         VariantMetadata::Hangar {
             entry_blk,
             has_custom_content,
-            file_count,
             ..
         } => {
             let mut parts = vec![entry_blk.clone()];
             if *has_custom_content {
                 parts.push(rust_i18n::t!("manage.hangars.custom_assets").into_owned());
             }
-            if *file_count > 1 {
-                parts.push(
-                    rust_i18n::t!("manage.hangars.files_count", count = file_count).into_owned(),
-                );
-            }
             parts.join(" · ")
         }
-        VariantMetadata::Mission {
-            mission_blks,
-            has_loc_csv,
-            ..
-        } => {
-            let blks = if mission_blks.len() == 1 {
+        VariantMetadata::Mission { mission_blks, .. } => {
+            if mission_blks.len() == 1 {
                 mission_blks[0].clone()
             } else {
                 rust_i18n::t!("manage.missions.blk_count", count = mission_blks.len()).into_owned()
-            };
-            if *has_loc_csv {
-                format!("{blks} · {}", rust_i18n::t!("manage.missions.has_loc"))
-            } else {
-                blks
             }
         }
     }

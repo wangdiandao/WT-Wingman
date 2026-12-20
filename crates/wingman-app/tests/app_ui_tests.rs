@@ -6,8 +6,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use gpui::{
-    AppContext as _, ElementId, Role, SharedString, TestAppContext, WindowAppearance,
-    WindowOptions, px,
+    AppContext as _, Bounds, ElementId, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, PlatformInput, Role, SharedString, TestAppContext, WindowAppearance,
+    WindowOptions, point, px, size,
 };
 use gpui_material::foundation::{
     ReduceMotionPreference, current_material_theme, set_reduce_motion_preference,
@@ -23,6 +24,7 @@ use wingman_app::components::import_sheet::{
 };
 use wingman_app::components::playset_menu::PLAYSET_MENU_WIDTH_PX;
 use wingman_app::features::home::format_version_badge;
+use wingman_app::features::manage::{apply_live_sound_reorder, resolve_sound_drag_slot};
 use wingman_app::icons::{symbol_icon, symbol_icon_filled};
 use wingman_app::store::{commit_import_on_core, format_bytes, sniff_on_core};
 use wingman_app::theme::{
@@ -2451,7 +2453,7 @@ fn manage_sounds_renders_compact_single_column_list_with_enabled_above_disabled(
             r3.origin.y
         );
 
-        // 2. Compact uniform row height (60px card + 4px drop border = 64px total)
+        // 2. Compact uniform row height (`64px`) with NO 6-dot drag handle and NO `#1`/`#2` rank pills
         assert_eq!(r1.size.height, r2.size.height);
         assert_eq!(r2.size.height, r3.size.height);
         assert!(
@@ -2459,11 +2461,111 @@ fn manage_sounds_renders_compact_single_column_list_with_enabled_above_disabled(
             "sound row must be compact (<= 64px), got {:?}",
             r1.size.height
         );
+        for id in [&snd1_id, &snd2_id, &snd3_id] {
+            assert!(
+                window
+                    .try_find(SharedString::from(format!("sound-drag-handle-{id}")))
+                    .is_none(),
+                "sound row must NOT render a 6-dot drag handle"
+            );
+            assert!(
+                window
+                    .try_find(SharedString::from(format!("sound-rank-{id}")))
+                    .is_none(),
+                "sound row must NOT render a #1/#2 priority number badge"
+            );
+        }
+        for el in window.elements() {
+            for txt in [el.label(), el.value()].into_iter().flatten() {
+                assert!(
+                    txt != "#1" && txt != "#2" && txt != "#3",
+                    "Sounds list must communicate priority via order alone, not `{txt}`"
+                );
+            }
+        }
 
-        // 3. Dragging snd2 onto snd1 via GPUI DnD reorders snd2 to #1!
+        // 3. Dragging snd2 up over snd1 via GPUI pointer events:
+        //    - While dragging (BEFORE mouse release): snd2 lifts into a 64px placeholder AND
+        //      immediately moves into slot 0 above snd1 in real time, WITHOUT writing to store yet
+        //      and WITHOUT triggering the external-file drop overlay!
+        //    - On mouse release: commits the reorder ONCE!
         let from = r2.center();
         let to = r1.center();
-        window.drag(from, to, cx);
+        window.dispatch_event(
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position: from,
+                pressed_button: None,
+                modifiers: Modifiers::default(),
+            }),
+            cx,
+        );
+        window.dispatch_event(
+            PlatformInput::MouseDown(MouseDownEvent {
+                button: MouseButton::Left,
+                position: from,
+                modifiers: Modifiers::default(),
+                click_count: 1,
+                first_mouse: false,
+            }),
+            cx,
+        );
+        window.render_frame(cx);
+
+        for step in 1..=6 {
+            let fraction = step as f32 / 6.0;
+            window.dispatch_event(
+                PlatformInput::MouseMove(MouseMoveEvent {
+                    position: point(
+                        from.x + (to.x - from.x) * fraction,
+                        from.y + (to.y - from.y) * fraction,
+                    ),
+                    pressed_button: Some(MouseButton::Left),
+                    modifiers: Modifiers::default(),
+                }),
+                cx,
+            );
+            window.render_frame(cx);
+        }
+
+        // Mid-drag assertions (BEFORE releasing mouse!):
+        // - Dragged card snd2 is lifted out of the list (replaced by its 64px dashed slot)
+        // - Neighboring card snd1 IMMEDIATELY shifted down from slot 0 (r1.origin.y) into slot 1 (r2.origin.y)!
+        // - Store/disk is NOT mutated yet during hover
+        // - External-file drop overlay is NOT shown
+        assert!(
+            window
+                .try_find(SharedString::from(format!("sound-row-{snd2_id}")))
+                .is_none(),
+            "dragged sound card must be lifted out of its row into a placeholder while dragging"
+        );
+        let snd1_shifted_bounds = window
+            .find(SharedString::from(format!("sound-row-{snd1_id}")))
+            .bounds();
+        assert_eq!(
+            snd1_shifted_bounds.origin.y, r2.origin.y,
+            "live reorder must shift snd1 down from slot 0 ({:?}) to slot 1 ({:?}) BEFORE mouse release!",
+            r1.origin.y, r2.origin.y
+        );
+        assert_eq!(
+            store.read(cx).manage_snapshot().sounds.items[0].record.id,
+            snd1_id,
+            "store/disk must NOT be mutated while still hovering mid-drag"
+        );
+        assert!(
+            window.try_find("wingman-external-drop-overlay").is_none(),
+            "dragging an internal sound card must NEVER trigger the external-file drop overlay"
+        );
+
+        // Release mouse over slot 0 -> commits reorder once!
+        window.dispatch_event(
+            PlatformInput::MouseUp(MouseUpEvent {
+                button: MouseButton::Left,
+                position: to,
+                modifiers: Modifiers::default(),
+                click_count: 1,
+            }),
+            cx,
+        );
         window.render_frame(cx);
     })
     .unwrap();
@@ -2474,13 +2576,21 @@ fn manage_sounds_renders_compact_single_column_list_with_enabled_above_disabled(
         let snap = store.read(cx).manage_snapshot().clone();
         assert_eq!(
             snap.sounds.items[0].record.id, snd2_id,
-            "dragging enabled snd2 onto enabled snd1 must reorder snd2 to priority #1"
+            "dragging enabled snd2 onto enabled snd1 must reorder snd2 to top priority"
         );
         assert_eq!(snap.sounds.items[0].priority_index, Some(0));
         assert_eq!(snap.sounds.items[1].record.id, snd1_id);
         assert_eq!(snap.sounds.items[1].priority_index, Some(1));
         assert_eq!(snap.sounds.items[2].record.id, snd3_id);
         assert_eq!(snap.sounds.items[2].priority_index, None);
+
+        // No stuck placeholder after drag finishes
+        assert!(
+            window
+                .try_find(SharedString::from(format!("sound-placeholder-{snd2_id}")))
+                .is_none(),
+            "lifted placeholder must clear cleanly after drop"
+        );
 
         // 4. Attempting to drag disabled snd3 onto enabled snd2 must do NOTHING!
         let r_top = window
@@ -2506,6 +2616,301 @@ fn manage_sounds_renders_compact_single_column_list_with_enabled_above_disabled(
         assert_eq!(snap.sounds.items[1].record.id, snd1_id);
         assert_eq!(snap.sounds.items[2].record.id, snd3_id);
         assert!(!snap.sounds.items[2].enabled);
+
+        // 6. Right-side Switch control still toggles normally without starting a drag
+        window.click(SharedString::from(format!("mod-switch-{snd2_id}")), cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let snap = store.read(cx).manage_snapshot().clone();
+        assert_eq!(
+            snap.sounds.enabled_count, 1,
+            "clicking Switch on a draggable sound row must still toggle normally"
+        );
+    })
+    .unwrap();
+}
+
+#[test]
+fn live_sound_reorder_helper_moves_enabled_only_and_rejects_disabled_zone() {
+    let mut order = vec!["a".to_owned(), "b".to_owned(), "c".to_owned()];
+
+    // Moving enabled item immediately shifts preview order
+    assert!(apply_live_sound_reorder(&mut order, "c", 0));
+    assert_eq!(order, vec!["c", "a", "b"]);
+
+    // No-op when already in target slot
+    assert!(!apply_live_sound_reorder(&mut order, "c", 0));
+    assert_eq!(order, vec!["c", "a", "b"]);
+
+    // Clamps target index to last enabled slot
+    assert!(apply_live_sound_reorder(&mut order, "c", 99));
+    assert_eq!(order, vec!["a", "b", "c"]);
+
+    // Disabled ID (not in enabled preview order) is never moved
+    assert!(!apply_live_sound_reorder(&mut order, "disabled_d", 0));
+    assert_eq!(order, vec!["a", "b", "c"]);
+
+    // Slot resolution maps Y coordinates accurately across enabled rows and rejects disabled zone
+    let bounds = vec![
+        Bounds::new(point(px(0.), px(100.)), size(px(600.), px(64.))),
+        Bounds::new(point(px(0.), px(172.)), size(px(600.), px(64.))),
+        Bounds::new(point(px(0.), px(244.)), size(px(600.), px(64.))),
+    ];
+    assert_eq!(resolve_sound_drag_slot(&bounds, px(80.), true), Some(0));
+    assert_eq!(resolve_sound_drag_slot(&bounds, px(130.), true), Some(0));
+    assert_eq!(resolve_sound_drag_slot(&bounds, px(200.), true), Some(1));
+    assert_eq!(resolve_sound_drag_slot(&bounds, px(280.), true), Some(2));
+    // Below last enabled row (bottom = 308) with disabled section present -> rejected (None)
+    assert_eq!(resolve_sound_drag_slot(&bounds, px(340.), true), None);
+    // Without disabled section -> clamps gently to last enabled slot
+    assert_eq!(resolve_sound_drag_slot(&bounds, px(340.), false), Some(2));
+}
+
+#[gpui::test]
+fn manage_and_home_cards_declutter_sights_loc_hangars_and_missions(cx: &mut TestAppContext) {
+    let temp = TempDir::new().unwrap();
+
+    // 1. Universal Sight (all_tanks)
+    let sight_dir = temp.path().join("UniversalSight");
+    write_file(
+        &sight_dir.join("all_tanks/clean_reticle.blk"),
+        b"crosshairHorVertSize:p2=3,2\nrangefinderProgressBarColor1:c=0,255,0,64\nmatchExpClass{\n  exp_tank:b=yes\n}\n",
+    );
+
+    // 2. Localization pack with CSVs and entries
+    let loc_dir = temp.path().join("CleanLocPack");
+    write_file(
+        &loc_dir.join("localization.blk"),
+        b"locTable{\r\n file:t=\"%lang/menu.csv\"\r\n file:t=\"%lang/CL/CL_menu.csv\"\r\n}\r\n",
+    );
+    write_file(
+        &loc_dir.join("CL/CL_menu.csv"),
+        "<ID|readonly|noverify>;<Chinese>\r\nmainmenu/one;一\r\nmainmenu/two;二\r\n".as_bytes(),
+    );
+
+    // 3. Hangar with multiple files & custom content
+    let hangar_dir = temp.path().join("CleanHangar");
+    write_file(
+        &hangar_dir.join("clean_island.blk"),
+        b"objectSphereDefaultScreenAspectRatio:r=1.77\nadditionalHangarCameraBias:r=0.13\n",
+    );
+    write_file(
+        &hangar_dir.join("content/pkg_local/levels/island.blk"),
+        b"customLevelMap:t=\"levels\\island.jpg\"\n",
+    );
+    write_file(
+        &hangar_dir.join("content/pkg_local/levels/island.bin"),
+        b"BIN_PAYLOAD",
+    );
+
+    // 4. Mission with bundled usr_*.csv localization
+    let mission_dir = temp.path().join("CleanMission");
+    write_file(
+        &mission_dir.join("UserMissions/clean_test.blk"),
+        b"selected_tag:t=\"\"\nmission_settings{\n  mission{\n    type:t=\"singleMission\"\n  }\n}\n",
+    );
+    write_file(
+        &mission_dir.join("UserMissions/usr_clean.csv"),
+        b"\"<ID|readonly|noverify>\";\"<English>\"\r\n\"missions/clean\";\"Clean Mission\"\r\n",
+    );
+
+    let paths = DataPaths::from_root(temp.path().join("WT-Wingman-Data"));
+    let initial_store = open_idle_store(paths);
+
+    let store = cx.update(|cx| {
+        gpui_material::init(build_theme(WindowAppearance::Light), cx);
+        set_reduce_motion_preference(ReduceMotionPreference::Reduce, cx);
+        apply_locale(AppLocale::ZhCn, cx);
+        let entity = cx.new(|_| initial_store);
+
+        let ps = entity
+            .update(cx, |s, cx| s.create_playset("界面精简测试", cx))
+            .unwrap();
+        entity
+            .update(cx, |s, cx| s.switch_playset_sync(Some(ps.id.clone()), cx))
+            .unwrap();
+        entity.update(cx, |s, cx| s.set_manage_playset_id(Some(ps.id.clone()), cx));
+
+        let core = entity.read(cx).core_handle();
+        let opts = CommitImportOptions {
+            enable_in_active_playset: true,
+            ..Default::default()
+        };
+
+        for dir in [&sight_dir, &loc_dir, &hangar_dir, &mission_dir] {
+            let plan = sniff_on_core(&core, dir).unwrap();
+            let (_, snap) = commit_import_on_core(&core, &plan, vec![], opts.clone());
+            entity.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+        }
+        entity
+    });
+
+    let store_for_window = store.clone();
+    let (handle, _) = cx.open_material_window(WindowOptions::default(), move |window, cx| {
+        cx.new(|cx| AppShell::new(store_for_window, window, cx))
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+
+        // 1. Home Localization summary card shows formatted byte size (NOT entry count)
+        let loc_bytes: u64 = store
+            .read(cx)
+            .snapshot()
+            .localization
+            .items
+            .iter()
+            .map(|i| i.record.byte_size)
+            .sum();
+        let expected_loc_size = format_bytes(loc_bytes);
+        let loc_meta = window.find("home-cat-loc-meta");
+        assert_eq!(
+            loc_meta.value(),
+            Some(expected_loc_size.as_str()),
+            "Home Localization summary card must display byte size `{expected_loc_size}`"
+        );
+
+        // 2. Manage -> Sights: shows `全载具` / `All vehicles`, NEVER `(all_tanks)` / `all_tanks`
+        window.click("sidebar-item-manage", cx);
+        window.render_frame(cx);
+        window.click((ElementId::from("manage-category-group"), "sights"), cx);
+        window.render_frame(cx);
+        let sight_id = store.read(cx).manage_snapshot().sights.items[0]
+            .record
+            .id
+            .clone();
+        assert!(
+            window
+                .try_find(SharedString::from(format!("sight-card-{sight_id}")))
+                .is_some(),
+            "expected sight card to render"
+        );
+        let sight_scope = window.find(SharedString::from(format!("sight-scope-{sight_id}")));
+        assert!(
+            matches!(sight_scope.value(), Some("全载具" | "All vehicles")),
+            "expected Sights card to render clean `全载具` / `All vehicles` pill, got {:?}",
+            sight_scope.value()
+        );
+        for el in window.elements() {
+            for txt in [el.label(), el.value()].into_iter().flatten() {
+                assert!(
+                    !txt.contains("(all_tanks)"),
+                    "Sights card must not display `(all_tanks)`; found `{txt}`"
+                );
+            }
+        }
+
+        // Verify both locale files define clean labels without `(all_tanks)` or removed keys
+        let zh_raw = include_str!("../locales/zh-CN.yml");
+        let en_raw = include_str!("../locales/en-US.yml");
+        assert!(zh_raw.contains("all_tanks: \"全载具\""));
+        assert!(zh_raw.contains("sight_scope_all: \"全载具\""));
+        assert!(en_raw.contains("all_tanks: \"All vehicles\""));
+        assert!(en_raw.contains("sight_scope_all: \"All vehicles\""));
+        for removed in [
+            "entries_count:",
+            "entries_badge:",
+            "csv_count:",
+            "has_loc:",
+            "(all_tanks)",
+        ] {
+            assert!(
+                !zh_raw.contains(removed) && !en_raw.contains(removed),
+                "removed/clutter token `{removed}` must not appear in locale files"
+            );
+        }
+
+        // 3. Manage -> Localization: NO CSV count (`N CSV`) and NO entry count (`N 条`)
+        window.click(
+            (ElementId::from("manage-category-group"), "localization"),
+            cx,
+        );
+        window.render_frame(cx);
+        let loc_id = store.read(cx).manage_snapshot().localization.items[0]
+            .record
+            .id
+            .clone();
+        assert!(
+            window
+                .try_find(SharedString::from(format!("loc-card-{loc_id}")))
+                .is_some(),
+            "expected localization card to render"
+        );
+        assert!(
+            window
+                .try_find(SharedString::from(format!("loc-card-{loc_id}-subtitle")))
+                .is_none(),
+            "Localization card must omit CSV/entry count subtitle"
+        );
+        assert!(
+            window
+                .try_find(SharedString::from(format!("loc-paradigm-{loc_id}")))
+                .is_some(),
+            "Localization card must keep paradigm pill"
+        );
+        assert!(
+            window
+                .try_find(SharedString::from(format!("loc-size-{loc_id}")))
+                .is_some(),
+            "Localization card must keep byte size pill"
+        );
+        for el in window.elements() {
+            for txt in [el.label(), el.value()].into_iter().flatten() {
+                assert!(
+                    !txt.contains(" CSV") && !txt.contains(" 条") && !txt.contains(" entries"),
+                    "Localization card must not display CSV count or entry count; found `{txt}`"
+                );
+            }
+        }
+
+        // 4. Manage -> Hangars: NO file count (`N 文件` / `N files`)
+        window.click((ElementId::from("manage-category-group"), "hangars"), cx);
+        window.render_frame(cx);
+        let hangar_id = store.read(cx).manage_snapshot().hangars.items[0]
+            .record
+            .id
+            .clone();
+        assert!(
+            window
+                .try_find(SharedString::from(format!("hangar-card-{hangar_id}")))
+                .is_some(),
+            "expected hangar card to render"
+        );
+        for el in window.elements() {
+            for txt in [el.label(), el.value()].into_iter().flatten() {
+                assert!(
+                    !txt.contains(" 文件") && !txt.contains(" files"),
+                    "Hangars card must not display file count; found `{txt}`"
+                );
+            }
+        }
+
+        // 5. Manage -> Missions: NO `含本地化` / `Localized` badge
+        window.click((ElementId::from("manage-category-group"), "missions"), cx);
+        window.render_frame(cx);
+        let mission_id = store.read(cx).manage_snapshot().missions.items[0]
+            .record
+            .id
+            .clone();
+        assert!(
+            window
+                .try_find(SharedString::from(format!("mission-card-{mission_id}")))
+                .is_some(),
+            "expected mission card to render"
+        );
+        for el in window.elements() {
+            for txt in [el.label(), el.value()].into_iter().flatten() {
+                assert!(
+                    !txt.contains("含本地化") && !txt.contains("Localized"),
+                    "Missions card must not display localization badge; found `{txt}`"
+                );
+            }
+        }
     })
     .unwrap();
 }

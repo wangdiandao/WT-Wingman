@@ -5,14 +5,15 @@
 //! - Strictly real-data-only uniform fixed-height 2-column Material 3 `Card` grids (Skins, Sights, Localization, Hangars, Missions)
 //!   and a compact single-column draggable priority list for Sounds.
 
-use std::collections::BTreeSet;
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Anchor, AnyElement, App, AppContext as _, Context, Entity, InteractiveElement, IntoElement,
-    ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window,
-    div, px,
+    Anchor, AnyElement, App, AppContext as _, Bounds, Context, CursorStyle, Entity,
+    InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, Render, ScrollHandle,
+    SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
 use gpui_material::theme::{ColorRole, CornerRole, LogicalEdges};
 use gpui_material::{
@@ -30,15 +31,22 @@ use crate::components::import_sheet::{loc_paradigm_label, sound_domain_label};
 use crate::components::playset_menu::{
     PlaysetMenuActions, PlaysetMenuOptions, render_playset_menu,
 };
-use crate::components::tonal_pill;
+use crate::components::{tonal_pill, tonal_pill_with_id};
 use crate::icons::symbol_icon;
 use crate::store::{AppStore, ManageCategory, StatusFilter, format_bytes};
 use crate::theme::role_color;
 
 /// Inner height of every 2-column grid card (`102px` inner + `32px` padding + `2px` border = `136px` total).
 const GRID_CARD_INNER_HEIGHT_PX: f32 = 102.0;
-/// Inner height of every compact 1-per-row sound list item (`58px` inner + `2px` card border + `4px` drop border = `64px` total).
-const SOUND_ROW_INNER_HEIGHT_PX: f32 = 58.0;
+/// Total height of every compact 1-per-row sound list item and lifted drag placeholder (`64px`).
+const SOUND_ROW_HEIGHT_PX: f32 = 64.0;
+/// Inner height of every sound `Card::elevated` (`62px` inner + `2px` card border = `64px` total).
+const SOUND_ROW_INNER_HEIGHT_PX: f32 = 62.0;
+/// Fallback floating drag card width when row bounds have not yet been measured.
+const SOUND_DRAG_PREVIEW_FALLBACK_WIDTH_PX: f32 = 640.0;
+/// Small forgiving vertical margin below the last enabled sound row before the disabled section
+/// begins rejecting drags (`4px`, well above the divider and first disabled row).
+const SOUND_ENABLED_DROP_MARGIN_PX: f32 = 4.0;
 
 /// Action callback taking no payload.
 pub type ManageActionFn = Rc<dyn Fn(&mut Window, &mut App)>;
@@ -51,44 +59,191 @@ pub type RevealModFn = Rc<dyn Fn(ModKind, String, &mut Window, &mut App)>;
 /// Callback to request confirmation for deleting a mod (`kind`, `id`, `display_name`).
 pub type DeleteModFn = Rc<dyn Fn(ModKind, String, String, &mut Window, &mut App)>;
 
-/// Drag payload for reordering enabled sound mods via GPUI drag-and-drop.
+/// Pure helper updating the live drag-reorder preview order of enabled sound IDs.
+///
+/// Moves `dragged_id` within `preview_order` to `target_index` (clamped to `0..preview_order.len()`).
+/// Returns `true` if the order actually changed, or `false` if `dragged_id` is not in
+/// `preview_order` (for example, a disabled sound mod) or is already at `target_index`.
+pub fn apply_live_sound_reorder(
+    preview_order: &mut Vec<String>,
+    dragged_id: &str,
+    target_index: usize,
+) -> bool {
+    let Some(current_index) = preview_order.iter().position(|id| id == dragged_id) else {
+        return false;
+    };
+    if preview_order.len() <= 1 {
+        return false;
+    }
+    let clamped_target = target_index.min(preview_order.len() - 1);
+    if current_index == clamped_target {
+        return false;
+    }
+    let moved = preview_order.remove(current_index);
+    preview_order.insert(clamped_target, moved);
+    true
+}
+
+/// Resolves which enabled sound slot index `cursor_y` targets from prepainted enabled row bounds.
+///
+/// Returns `None` when `has_disabled_section` is `true` and `cursor_y` enters the divider /
+/// disabled-sounds zone below the last enabled row, ensuring enabled rows can never be dragged
+/// into or below disabled rows.
+pub fn resolve_sound_drag_slot(
+    row_bounds: &[Bounds<Pixels>],
+    cursor_y: Pixels,
+    has_disabled_section: bool,
+) -> Option<usize> {
+    let last = row_bounds.last()?;
+    if has_disabled_section && cursor_y > last.bottom() + px(SOUND_ENABLED_DROP_MARGIN_PX) {
+        return None;
+    }
+    if cursor_y < row_bounds[0].top() {
+        return Some(0);
+    }
+    for idx in 0..row_bounds.len().saturating_sub(1) {
+        let midpoint = (row_bounds[idx].bottom() + row_bounds[idx + 1].top()) / 2.0;
+        if cursor_y <= midpoint {
+            return Some(idx);
+        }
+    }
+    Some(row_bounds.len() - 1)
+}
+
+fn same_id_set(a: &[String], b: &[String]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let set_a: BTreeSet<&str> = a.iter().map(String::as_str).collect();
+    let set_b: BTreeSet<&str> = b.iter().map(String::as_str).collect();
+    set_a == set_b
+}
+
+/// Drag payload for live whole-card reordering of enabled sound mods via GPUI drag-and-drop.
 #[derive(Clone)]
 struct DraggedSound {
     mod_id: String,
     name: String,
+    meta_line: String,
+    domain_tags: Vec<String>,
 }
 
-/// Floating ghost preview displayed beneath the cursor while dragging an enabled sound row.
+/// Elevated whole-card floating preview displayed directly beneath the cursor while dragging
+/// an enabled sound row.
 struct SoundDragPreview {
     name: String,
+    meta_line: String,
+    domain_tags: Vec<String>,
+    width: Pixels,
 }
 
 impl Render for SoundDragPreview {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .px(px(14.))
-            .py(px(8.))
-            .max_w(px(320.))
-            .rounded(px(12.))
-            .bg(role_color(ColorRole::SurfaceContainerHigh, window, cx))
-            .border_1()
-            .border_color(role_color(ColorRole::Primary, window, cx))
-            .shadow_md()
+        let mut meta_row = div()
+            .flex()
+            .items_center()
+            .flex_nowrap()
+            .gap(px(6.))
+            .min_w_0()
+            .overflow_hidden()
+            .child(
+                div().flex_shrink_0().child(
+                    Text::label_medium(self.meta_line.clone())
+                        .monospace(true)
+                        .color(ColorRole::OnSurfaceVariant),
+                ),
+            );
+
+        for tag in &self.domain_tags {
+            meta_row = meta_row.child(tonal_pill(
+                tag,
+                ColorRole::SecondaryContainer,
+                ColorRole::OnSecondaryContainer,
+                false,
+                window,
+                cx,
+            ));
+        }
+
+        // Non-interactive visual replica of the right-side controls (reveal, delete, active Switch)
+        // so the entire card floats cleanly without registering duplicate element IDs.
+        let icon_color = role_color(ColorRole::OnSurfaceVariant, window, cx).opacity(0.85);
+        let visual_controls = div()
             .flex()
             .items_center()
             .gap(px(8.))
+            .flex_shrink_0()
             .child(
-                symbol_icon(Symbol::DRAG_INDICATOR)
-                    .size(px(16.))
-                    .color_override(role_color(ColorRole::Primary, window, cx)),
+                div()
+                    .size(px(28.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        symbol_icon(Symbol::FOLDER_OPEN)
+                            .size(px(18.))
+                            .color_override(icon_color),
+                    ),
             )
             .child(
-                div().flex_1().min_w_0().child(
-                    Text::title_small(self.name.clone())
-                        .color(ColorRole::OnSurface)
-                        .truncate_to_container(),
-                ),
+                div()
+                    .size(px(28.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        symbol_icon(Symbol::DELETE)
+                            .size(px(18.))
+                            .color_override(icon_color),
+                    ),
             )
+            .child(
+                div()
+                    .w(px(46.))
+                    .h(px(26.))
+                    .px(px(3.))
+                    .rounded_full()
+                    .bg(role_color(ColorRole::Primary, window, cx))
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .child(div().size(px(20.)).rounded_full().bg(role_color(
+                        ColorRole::OnPrimary,
+                        window,
+                        cx,
+                    ))),
+            );
+
+        div()
+            .w(self.width)
+            .h(px(SOUND_ROW_HEIGHT_PX))
+            .px(px(16.))
+            .rounded(px(12.))
+            .bg(role_color(ColorRole::SurfaceContainerHighest, window, cx))
+            .border_1()
+            .border_color(role_color(ColorRole::Primary, window, cx).opacity(0.75))
+            .shadow_lg()
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .gap(px(3.))
+                    .overflow_hidden()
+                    .child(
+                        Text::title_small(self.name.clone())
+                            .color(ColorRole::OnSurface)
+                            .truncate_to_container(),
+                    )
+                    .child(meta_row),
+            )
+            .child(visual_controls)
     }
 }
 
@@ -129,6 +284,18 @@ pub struct ManageView {
     scroll: ScrollHandle,
     playset_actions: PlaysetMenuActions,
     callbacks: ManageCallbacks,
+
+    // Transient in-memory state for live whole-card sound drag-reordering
+    drag_sound_id: Option<String>,
+    drag_sound_name: Option<String>,
+    drag_original_order: Option<Vec<String>>,
+    drag_preview_order: Option<Vec<String>>,
+    drag_source_width: Option<Pixels>,
+    /// Optimistic order retained for the brief window after drop until `apply_snapshot` lands
+    /// with a new `revision`, avoiding any 1-frame snap-back flash.
+    pending_reorder: Option<(u64, Option<String>, Vec<String>)>,
+    /// Prepainted bounds of enabled sound rows in current vertical slot order.
+    enabled_row_bounds: Rc<RefCell<Vec<Bounds<Pixels>>>>,
 }
 
 impl ManageView {
@@ -147,6 +314,110 @@ impl ManageView {
             scroll: ScrollHandle::new(),
             playset_actions,
             callbacks,
+            drag_sound_id: None,
+            drag_sound_name: None,
+            drag_original_order: None,
+            drag_preview_order: None,
+            drag_source_width: None,
+            pending_reorder: None,
+            enabled_row_bounds: Rc::new(RefCell::new(Vec::new())),
+        }
+    }
+
+    fn clear_sound_drag(&mut self) {
+        self.drag_sound_id = None;
+        self.drag_sound_name = None;
+        self.drag_original_order = None;
+        self.drag_preview_order = None;
+        self.drag_source_width = None;
+    }
+
+    fn begin_sound_drag(
+        &mut self,
+        mod_id: String,
+        name: String,
+        enabled_ids: Vec<String>,
+        row_width: Option<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.drag_sound_id = Some(mod_id);
+        self.drag_sound_name = Some(name);
+        self.drag_original_order = Some(enabled_ids.clone());
+        self.drag_preview_order = Some(enabled_ids);
+        self.drag_source_width = row_width;
+        self.pending_reorder = None;
+        cx.notify();
+    }
+
+    fn handle_sound_drag_move(
+        &mut self,
+        dragged_id: &str,
+        target_slot: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.drag_sound_id.as_deref() != Some(dragged_id) {
+            return;
+        }
+        match target_slot {
+            Some(slot) => {
+                if let Some(preview) = self.drag_preview_order.as_mut()
+                    && apply_live_sound_reorder(preview, dragged_id, slot)
+                {
+                    cx.notify();
+                }
+            }
+            None => {
+                // Cursor moved into the disabled-sounds section: revert preview back to original
+                // order so dragging onto disabled rows visually rejects and never commits.
+                if let (Some(orig), Some(preview)) = (
+                    self.drag_original_order.as_ref(),
+                    self.drag_preview_order.as_mut(),
+                ) && preview != orig
+                {
+                    *preview = orig.clone();
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    fn finish_sound_drag(
+        &mut self,
+        snap_revision: u64,
+        manage_playset_id: Option<String>,
+        defer_commit: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mod_id) = self.drag_sound_id.take() else {
+            self.clear_sound_drag();
+            return;
+        };
+        let name = self.drag_sound_name.take().unwrap_or_default();
+        let orig_order = self.drag_original_order.take();
+        let preview_order = self.drag_preview_order.take();
+        self.drag_source_width = None;
+
+        if let (Some(orig), Some(preview)) = (orig_order, preview_order)
+            && let (Some(orig_idx), Some(final_idx)) = (
+                orig.iter().position(|id| id == &mod_id),
+                preview.iter().position(|id| id == &mod_id),
+            )
+            && orig_idx != final_idx
+        {
+            self.pending_reorder = Some((snap_revision, manage_playset_id, preview));
+            let on_reorder = Rc::clone(&self.callbacks.on_reorder_sound);
+            if defer_commit {
+                window.defer(cx, move |window, cx| {
+                    on_reorder(mod_id, name, final_idx, window, cx);
+                });
+            } else {
+                on_reorder(mod_id, name, final_idx, window, cx);
+            }
+        }
+
+        if !defer_commit {
+            cx.notify();
         }
     }
 
@@ -155,6 +426,8 @@ impl ManageView {
         if self.category != category {
             self.category = category;
             self.filter = StatusFilter::All;
+            self.clear_sound_drag();
+            self.pending_reorder = None;
             cx.notify();
         }
     }
@@ -213,6 +486,8 @@ impl ManageView {
                     if view.category != next {
                         view.category = next;
                         view.filter = StatusFilter::All;
+                        view.clear_sound_drag();
+                        view.pending_reorder = None;
                         cx.notify();
                     }
                 });
@@ -287,6 +562,7 @@ impl ManageView {
                             let _ = weak_all.update(cx, |view, cx| {
                                 if view.filter != StatusFilter::All {
                                     view.filter = StatusFilter::All;
+                                    view.clear_sound_drag();
                                     cx.notify();
                                 }
                             });
@@ -303,6 +579,7 @@ impl ManageView {
                             let _ = weak_on.update(cx, |view, cx| {
                                 if view.filter != StatusFilter::Enabled {
                                     view.filter = StatusFilter::Enabled;
+                                    view.clear_sound_drag();
                                     cx.notify();
                                 }
                             });
@@ -319,6 +596,7 @@ impl ManageView {
                             let _ = weak_off.update(cx, |view, cx| {
                                 if view.filter != StatusFilter::Disabled {
                                     view.filter = StatusFilter::Disabled;
+                                    view.clear_sound_drag();
                                     cx.notify();
                                 }
                             });
@@ -365,6 +643,7 @@ impl ManageView {
             .overflow_hidden()
             .children(badges);
 
+        let subtitle_id = SharedString::from(format!("{card_id}-subtitle"));
         Card::elevated(card_id)
             .shape(CornerRole::Large.shape())
             .content_padding(LogicalEdges::all(16.))
@@ -396,6 +675,7 @@ impl ManageView {
                             .when_some(subtitle, |col, sub| {
                                 col.child(
                                     Text::label_medium(sub)
+                                        .id(subtitle_id)
                                         .monospace(true)
                                         .color(ColorRole::OnSurfaceVariant)
                                         .truncate_to_container(),
@@ -434,7 +714,8 @@ impl ManageView {
         };
 
         let badges = vec![
-            tonal_pill(
+            tonal_pill_with_id(
+                SharedString::from(format!("mission-size-{}", rec.id)),
                 &format_bytes(rec.byte_size),
                 ColorRole::SurfaceContainerHigh,
                 ColorRole::OnSurfaceVariant,
@@ -466,20 +747,46 @@ impl ManageView {
     }
 
     /// Compact single-column Sounds row (`h(px(64.))`):
-    /// - Enabled rows render at the top in priority order (`#1`, `#2`, ...) with a left drag
-    ///   handle (`Symbol::DRAG_INDICATOR`, muted when locked) and drag-and-drop reordering.
-    /// - Disabled rows render below with NO drag handle, NO priority badge, and NO drag/drop
-    ///   handlers so disabled rows can neither be dragged nor receive drops.
+    /// - Enabled rows render at the top in vertical priority order (no 6-dot handle, no `#1`
+    ///   number badge) and support whole-card floating drag with real-time live reordering
+    ///   among enabled rows when the viewed playset is unlocked.
+    /// - While an enabled row is being dragged, its current slot renders as a sleek dashed tonal
+    ///   placeholder of identical `64px` height so the lifted card visibly floats out of its slot.
+    /// - Disabled rows render below a divider with NO drag or drop handlers so disabled rows can
+    ///   neither be dragged nor receive drops.
     fn render_sound_row(
         &self,
         item: &SoundViewItem,
         state: CardInteractionState,
+        enabled_ids_snapshot: &[String],
         window: &Window,
-        cx: &App,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
         let rec = &item.record;
+        let is_dragged_placeholder =
+            item.enabled && self.drag_sound_id.as_deref() == Some(rec.id.as_str());
+
+        if is_dragged_placeholder {
+            return div()
+                .id(SharedString::from(format!("sound-placeholder-{}", rec.id)))
+                .w_full()
+                .h(px(SOUND_ROW_HEIGHT_PX))
+                .rounded(px(12.))
+                .bg(role_color(ColorRole::PrimaryContainer, window, cx).opacity(0.20))
+                .border_2()
+                .border_dashed()
+                .border_color(role_color(ColorRole::Primary, window, cx).opacity(0.55))
+                .into_any_element();
+        }
+
         let card_bg = card_container_color(item.enabled, window, cx);
-        let can_drag = item.priority_index.is_some() && !state.is_locked;
+        let can_drag = item.enabled && item.priority_index.is_some() && !state.is_locked;
+        let meta_line = format!(
+            "{} · {}",
+            rust_i18n::t!("manage.sounds.banks_count", count = rec.bank_files.len()),
+            format_bytes(rec.byte_size)
+        );
+        let domain_labels: Vec<String> = rec.domain_tags.iter().map(sound_domain_label).collect();
 
         let mut meta_row = div()
             .flex()
@@ -490,19 +797,15 @@ impl ManageView {
             .overflow_hidden()
             .child(
                 div().flex_shrink_0().child(
-                    Text::label_medium(format!(
-                        "{} · {}",
-                        rust_i18n::t!("manage.sounds.banks_count", count = rec.bank_files.len()),
-                        format_bytes(rec.byte_size)
-                    ))
-                    .monospace(true)
-                    .color(ColorRole::OnSurfaceVariant),
+                    Text::label_medium(meta_line.clone())
+                        .monospace(true)
+                        .color(ColorRole::OnSurfaceVariant),
                 ),
             );
 
-        for tag in &rec.domain_tags {
+        for label in &domain_labels {
             meta_row = meta_row.child(tonal_pill(
-                &sound_domain_label(tag),
+                label,
                 ColorRole::SecondaryContainer,
                 ColorRole::OnSecondaryContainer,
                 false,
@@ -511,57 +814,27 @@ impl ManageView {
             ));
         }
 
-        let controls = self.render_card_controls(
-            ModKind::Sound,
-            &rec.id,
-            &rec.display_name,
-            item.enabled,
-            state,
-        );
+        // Stop MouseDown propagation on the right-side controls so clicking Reveal / Delete /
+        // Switch never initiates a card drag.
+        let controls = div()
+            .flex_shrink_0()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(self.render_card_controls(
+                ModKind::Sound,
+                &rec.id,
+                &rec.display_name,
+                item.enabled,
+                state,
+            ));
 
-        let mut row_content = div()
+        let row_content = div()
             .w_full()
             .h(px(SOUND_ROW_INNER_HEIGHT_PX))
             .flex()
             .items_center()
-            .gap(px(10.))
+            .gap(px(12.))
             .min_w_0()
-            .overflow_hidden();
-
-        if let Some(rank) = item.priority_index {
-            let handle_opacity = if state.is_locked { 0.32 } else { 0.78 };
-            let handle_color =
-                role_color(ColorRole::OnSurfaceVariant, window, cx).opacity(handle_opacity);
-            row_content = row_content
-                .child(
-                    div()
-                        .id(SharedString::from(format!("sound-drag-handle-{}", rec.id)))
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            symbol_icon(Symbol::DRAG_INDICATOR)
-                                .size(px(18.))
-                                .color_override(handle_color),
-                        ),
-                )
-                .child(
-                    div()
-                        .id(SharedString::from(format!("sound-rank-{}", rec.id)))
-                        .flex_shrink_0()
-                        .child(tonal_pill(
-                            &format!("#{}", rank + 1),
-                            ColorRole::PrimaryContainer,
-                            ColorRole::OnPrimaryContainer,
-                            true,
-                            window,
-                            cx,
-                        )),
-                );
-        }
-
-        row_content = row_content
+            .overflow_hidden()
             .child(
                 div()
                     .flex_1()
@@ -582,7 +855,7 @@ impl ManageView {
 
         let card = Card::elevated(SharedString::from(format!("sound-row-{}", rec.id)))
             .shape(CornerRole::Medium.shape())
-            .content_padding(LogicalEdges::new(0., 14., 0., 14.))
+            .content_padding(LogicalEdges::new(0., 16., 0., 16.))
             .gap(px(0.))
             .colors(CardColors {
                 container: Some(card_bg),
@@ -593,43 +866,49 @@ impl ManageView {
         let mut wrapper = div()
             .id(SharedString::from(format!("sound-drop-{}", rec.id)))
             .w_full()
-            .rounded(px(14.))
-            .border_2()
-            .border_color(gpui::transparent_black());
+            .h(px(SOUND_ROW_HEIGHT_PX));
 
-        if let Some(rank) = item.priority_index
-            && can_drag
-        {
+        if can_drag {
             let drag_payload = DraggedSound {
                 mod_id: rec.id.clone(),
                 name: rec.display_name.clone(),
+                meta_line,
+                domain_tags: domain_labels,
             };
-            let drop_border = role_color(ColorRole::Primary, window, cx);
-            let drop_tint = role_color(ColorRole::PrimaryContainer, window, cx).opacity(0.28);
-            let target_id = rec.id.clone();
-            let on_reorder = Rc::clone(&self.callbacks.on_reorder_sound);
+            let weak_view = cx.entity().downgrade();
+            let row_bounds_ref = Rc::clone(&self.enabled_row_bounds);
+            let initial_enabled_ids = enabled_ids_snapshot.to_vec();
 
-            wrapper = wrapper
-                .cursor_grab()
-                .on_drag(drag_payload, |dragged, _, _, cx| {
-                    let name = dragged.name.clone();
-                    cx.new(|_| SoundDragPreview { name })
-                })
-                .can_drop(|any, _, _| any.is::<DraggedSound>())
-                .drag_over::<DraggedSound>(move |style, _, _, _| {
-                    style.border_color(drop_border).bg(drop_tint)
-                })
-                .on_drop::<DraggedSound>(move |dragged, window, cx| {
-                    if dragged.mod_id != target_id {
-                        on_reorder(
+            wrapper = wrapper.cursor_grab().on_drag(
+                drag_payload,
+                move |dragged, _offset, _window, cx| {
+                    let captured_width = row_bounds_ref
+                        .borrow()
+                        .first()
+                        .map(|b| b.size.width)
+                        .filter(|w| *w > px(120.));
+                    let preview_width =
+                        captured_width.unwrap_or(px(SOUND_DRAG_PREVIEW_FALLBACK_WIDTH_PX));
+                    let _ = weak_view.update(cx, |view, cx| {
+                        view.begin_sound_drag(
                             dragged.mod_id.clone(),
                             dragged.name.clone(),
-                            rank,
-                            window,
+                            initial_enabled_ids.clone(),
+                            captured_width,
                             cx,
                         );
-                    }
-                });
+                    });
+                    let name = dragged.name.clone();
+                    let meta_line = dragged.meta_line.clone();
+                    let domain_tags = dragged.domain_tags.clone();
+                    cx.new(|_| SoundDragPreview {
+                        name,
+                        meta_line,
+                        domain_tags,
+                        width: preview_width,
+                    })
+                },
+            );
         }
 
         wrapper.child(card).into_any_element()
@@ -668,7 +947,8 @@ impl ManageView {
         };
 
         let badges = vec![
-            tonal_pill(
+            tonal_pill_with_id(
+                SharedString::from(format!("sight-scope-{}", rec.id)),
                 &scope_label,
                 if is_universal {
                     ColorRole::PrimaryContainer
@@ -685,7 +965,8 @@ impl ManageView {
                 cx,
             )
             .into_any_element(),
-            tonal_pill(
+            tonal_pill_with_id(
+                SharedString::from(format!("sight-size-{}", rec.id)),
                 &format_bytes(rec.byte_size),
                 ColorRole::SurfaceContainerHigh,
                 ColorRole::OnSurfaceVariant,
@@ -716,8 +997,8 @@ impl ManageView {
         )
     }
 
-    /// Localization Card: ONLY real fields (display name, CSV count · entry count subtitle,
-    /// real paradigm badge, byte size, reveal, delete, switch).
+    /// Localization Card: ONLY clean real fields (display name, real paradigm badge, byte size,
+    /// reveal, delete, switch — no redundant CSV count or entry count clutter).
     fn render_loc_card(
         &self,
         item: &LocViewItem,
@@ -726,21 +1007,6 @@ impl ManageView {
         cx: &App,
     ) -> AnyElement {
         let rec = &item.record;
-
-        let csv_count = if !rec.target_csv_files.is_empty() {
-            rec.target_csv_files.len()
-        } else {
-            rec.modular_blk_files.len()
-        };
-        let csv_label = rust_i18n::t!("manage.loc.csv_count", count = csv_count).into_owned();
-        let subtitle = if rec.entry_count > 0 {
-            format!(
-                "{csv_label} · {}",
-                rust_i18n::t!("manage.loc.entries_badge", count = rec.entry_count)
-            )
-        } else {
-            csv_label
-        };
 
         let controls = self.render_card_controls(
             ModKind::Localization,
@@ -751,7 +1017,8 @@ impl ManageView {
         );
 
         let badges = vec![
-            tonal_pill(
+            tonal_pill_with_id(
+                SharedString::from(format!("loc-paradigm-{}", rec.id)),
                 &loc_paradigm_label(rec.paradigm),
                 ColorRole::SecondaryContainer,
                 ColorRole::OnSecondaryContainer,
@@ -760,7 +1027,8 @@ impl ManageView {
                 cx,
             )
             .into_any_element(),
-            tonal_pill(
+            tonal_pill_with_id(
+                SharedString::from(format!("loc-size-{}", rec.id)),
                 &format_bytes(rec.byte_size),
                 ColorRole::SurfaceContainerHigh,
                 ColorRole::OnSurfaceVariant,
@@ -774,7 +1042,7 @@ impl ManageView {
         self.render_grid_card(
             SharedString::from(format!("loc-card-{}", rec.id)),
             rec.display_name.clone(),
-            Some(subtitle),
+            None,
             badges,
             controls,
             item.enabled,
@@ -783,9 +1051,9 @@ impl ManageView {
         )
     }
 
-    /// Hangars Card: ONLY real fields (display name, entry `.blk` filename, byte size,
-    /// optional custom-assets pill when `has_custom_content`, optional file count if >1,
-    /// reveal, delete, switch — backend enforces single-active hangar per playset).
+    /// Hangars Card: ONLY clean real fields (display name, entry `.blk` filename, byte size,
+    /// optional custom-assets pill when `has_custom_content`, reveal, delete, switch — backend
+    /// enforces single-active hangar per playset).
     fn render_hangar_card(
         &self,
         item: &HangarViewItem,
@@ -796,7 +1064,8 @@ impl ManageView {
         let rec = &item.record;
 
         let mut badges = vec![
-            tonal_pill(
+            tonal_pill_with_id(
+                SharedString::from(format!("hangar-size-{}", rec.id)),
                 &format_bytes(rec.byte_size),
                 ColorRole::SurfaceContainerHigh,
                 ColorRole::OnSurfaceVariant,
@@ -809,25 +1078,12 @@ impl ManageView {
 
         if rec.has_custom_content {
             badges.push(
-                tonal_pill(
+                tonal_pill_with_id(
+                    SharedString::from(format!("hangar-custom-{}", rec.id)),
                     &rust_i18n::t!("manage.hangars.custom_assets"),
                     ColorRole::SecondaryContainer,
                     ColorRole::OnSecondaryContainer,
                     false,
-                    window,
-                    cx,
-                )
-                .into_any_element(),
-            );
-        }
-
-        if rec.file_count > 1 {
-            badges.push(
-                tonal_pill(
-                    &rust_i18n::t!("manage.hangars.files_count", count = rec.file_count),
-                    ColorRole::SurfaceContainerHigh,
-                    ColorRole::OnSurfaceVariant,
-                    true,
                     window,
                     cx,
                 )
@@ -855,8 +1111,8 @@ impl ManageView {
         )
     }
 
-    /// Missions Card: ONLY real fields (display name, `.blk` count or single `.blk` filename,
-    /// byte size, optional localization badge when `has_loc_csv`, reveal, delete, switch).
+    /// Missions Card: ONLY clean real fields (display name, `.blk` count or single `.blk`
+    /// filename, byte size, reveal, delete, switch — no redundant localization badge).
     fn render_mission_card(
         &self,
         item: &MissionViewItem,
@@ -872,8 +1128,9 @@ impl ManageView {
             rust_i18n::t!("manage.missions.blk_count", count = rec.mission_blks.len()).into_owned()
         };
 
-        let mut badges = vec![
-            tonal_pill(
+        let badges = vec![
+            tonal_pill_with_id(
+                SharedString::from(format!("mission-size-{}", rec.id)),
                 &format_bytes(rec.byte_size),
                 ColorRole::SurfaceContainerHigh,
                 ColorRole::OnSurfaceVariant,
@@ -883,20 +1140,6 @@ impl ManageView {
             )
             .into_any_element(),
         ];
-
-        if rec.has_loc_csv {
-            badges.push(
-                tonal_pill(
-                    &rust_i18n::t!("manage.missions.has_loc"),
-                    ColorRole::SecondaryContainer,
-                    ColorRole::OnSecondaryContainer,
-                    false,
-                    window,
-                    cx,
-                )
-                .into_any_element(),
-            );
-        }
 
         let controls = self.render_card_controls(
             ModKind::Mission,
@@ -1015,6 +1258,23 @@ impl Render for ManageView {
         let game_running = ov.game_running;
         let filter = self.filter;
 
+        // Clear optimistic post-drop order once a newer snapshot or different playset arrives.
+        if let Some((rev, ref ps_id, _)) = self.pending_reorder
+            && (snap.revision != rev || *ps_id != manage_playset_id)
+        {
+            self.pending_reorder = None;
+        }
+
+        // Guard against stuck placeholder state if an active drag ended outside the drop container
+        // or the view switched away / became locked while dragging.
+        if self.drag_sound_id.is_some() {
+            if self.category != ManageCategory::Sounds || is_locked {
+                self.clear_sound_drag();
+            } else if !cx.has_active_drag() {
+                self.finish_sound_drag(snap.revision, manage_playset_id.clone(), true, window, cx);
+            }
+        }
+
         enum ManageItems {
             Grid(Vec<AnyElement>),
             Sounds {
@@ -1069,27 +1329,88 @@ impl Render for ManageView {
                 } else {
                     BTreeSet::new()
                 };
-                let mut enabled_rows = Vec::new();
-                let mut disabled_rows = Vec::new();
-                for item in snap
+
+                let enabled_items: Vec<&SoundViewItem> = snap
                     .sounds
                     .items
                     .iter()
-                    .filter(|item| filter.matches(item.enabled))
+                    .filter(|item| item.enabled && filter.matches(true))
+                    .collect();
+                let disabled_items: Vec<&SoundViewItem> = snap
+                    .sounds
+                    .items
+                    .iter()
+                    .filter(|item| !item.enabled && filter.matches(false))
+                    .collect();
+
+                let canonical_enabled_ids: Vec<String> = enabled_items
+                    .iter()
+                    .map(|item| item.record.id.clone())
+                    .collect();
+
+                // If enabled IDs diverged externally during an active drag, cancel drag cleanly.
+                if let Some(ref preview) = self.drag_preview_order
+                    && !same_id_set(preview, &canonical_enabled_ids)
                 {
+                    self.clear_sound_drag();
+                }
+
+                let display_enabled_ids: Vec<String> =
+                    if let Some(ref preview) = self.drag_preview_order {
+                        preview.clone()
+                    } else if let Some((_, _, ref pending)) = self.pending_reorder
+                        && same_id_set(pending, &canonical_enabled_ids)
+                    {
+                        pending.clone()
+                    } else {
+                        canonical_enabled_ids.clone()
+                    };
+
+                let enabled_by_id: HashMap<&str, &SoundViewItem> = enabled_items
+                    .iter()
+                    .map(|item| (item.record.id.as_str(), *item))
+                    .collect();
+
+                let mut enabled_rows = Vec::with_capacity(display_enabled_ids.len());
+                for id in &display_enabled_ids {
+                    if let Some(item) = enabled_by_id.get(id.as_str()) {
+                        let state = CardInteractionState {
+                            is_vanilla: is_viewing_vanilla,
+                            is_locked,
+                            delete_disabled: is_locked
+                                || (game_running && active_ids.contains(item.record.id.as_str())),
+                        };
+                        enabled_rows.push(self.render_sound_row(
+                            item,
+                            state,
+                            &canonical_enabled_ids,
+                            window,
+                            cx,
+                        ));
+                    }
+                }
+
+                let mut disabled_rows = Vec::with_capacity(disabled_items.len());
+                for item in disabled_items {
                     let state = CardInteractionState {
                         is_vanilla: is_viewing_vanilla,
                         is_locked,
                         delete_disabled: is_locked
                             || (game_running && active_ids.contains(item.record.id.as_str())),
                     };
-                    let row = self.render_sound_row(item, state, window, cx);
-                    if item.enabled {
-                        enabled_rows.push(row);
-                    } else {
-                        disabled_rows.push(row);
-                    }
+                    disabled_rows.push(self.render_sound_row(
+                        item,
+                        state,
+                        &canonical_enabled_ids,
+                        window,
+                        cx,
+                    ));
                 }
+
+                if enabled_rows.is_empty() {
+                    self.enabled_row_bounds.borrow_mut().clear();
+                }
+
                 (
                     snap.sounds.total_count,
                     ManageItems::Sounds {
@@ -1292,14 +1613,68 @@ impl Render for ManageView {
                     col.into_any_element()
                 }
                 ManageItems::Sounds { enabled, disabled } => {
-                    let has_both = !enabled.is_empty() && !disabled.is_empty();
+                    let has_enabled = !enabled.is_empty();
+                    let has_disabled = !disabled.is_empty();
+                    let has_both = has_enabled && has_disabled;
+
+                    let row_bounds_for_prepaint = Rc::clone(&self.enabled_row_bounds);
+                    let row_bounds_for_move = Rc::clone(&self.enabled_row_bounds);
+                    let weak_move = cx.entity().downgrade();
+                    let weak_drop = cx.entity().downgrade();
+                    let snap_rev = snap.revision;
+                    let drop_playset_id = manage_playset_id.clone();
+
                     div()
                         .id("manage-sounds-list")
                         .w_full()
                         .flex()
                         .flex_col()
                         .gap(px(8.))
-                        .children(enabled)
+                        .when(has_enabled, |col| {
+                            let enabled_list = div()
+                                .w_full()
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.))
+                                .on_children_prepainted(move |bounds, _, _| {
+                                    *row_bounds_for_prepaint.borrow_mut() = bounds;
+                                })
+                                .id("sounds-enabled-list")
+                                .when(!is_locked, |list| {
+                                    list.can_drop(|any, _, _| any.is::<DraggedSound>())
+                                        .on_drag_move::<DraggedSound>(move |event, window, cx| {
+                                            cx.set_active_drag_cursor_style(
+                                                CursorStyle::ClosedHand,
+                                                window,
+                                            );
+                                            let bounds = row_bounds_for_move.borrow();
+                                            let cursor_y = event.event.position.y;
+                                            let dragged_id = event.drag(cx).mod_id.clone();
+                                            let slot = resolve_sound_drag_slot(
+                                                &bounds,
+                                                cursor_y,
+                                                has_disabled,
+                                            );
+                                            drop(bounds);
+                                            let _ = weak_move.update(cx, |view, cx| {
+                                                view.handle_sound_drag_move(&dragged_id, slot, cx);
+                                            });
+                                        })
+                                        .on_drop::<DraggedSound>(move |_, window, cx| {
+                                            let _ = weak_drop.update(cx, |view, cx| {
+                                                view.finish_sound_drag(
+                                                    snap_rev,
+                                                    drop_playset_id.clone(),
+                                                    false,
+                                                    window,
+                                                    cx,
+                                                );
+                                            });
+                                        })
+                                })
+                                .children(enabled);
+                            col.child(enabled_list)
+                        })
                         .when(has_both, |col| {
                             col.child(
                                 div()

@@ -1566,6 +1566,7 @@ impl AppShell {
         let on_container = role_color(ColorRole::OnPrimaryContainer, window, cx);
 
         div()
+            .id("wingman-external-drop-overlay")
             .absolute()
             .inset(px(12.))
             .rounded(px(20.))

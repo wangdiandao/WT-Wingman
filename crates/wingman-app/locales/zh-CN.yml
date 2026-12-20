@@ -62,7 +62,6 @@ home:
     loc_title: "自定义文本"
     hangars_title: "机库"
     missions_title: "任务"
-    entries_count: "%{count} 条"
 
 manage:
   tabs:
@@ -109,12 +108,10 @@ manage:
       music: "音乐"
       ambient: "环境音"
   sights:
-    all_tanks: "全载具 (all_tanks)"
+    all_tanks: "全载具"
     vehicles_count: "%{count} 载具"
     blk_count: "%{count} .blk"
   loc:
-    entries_badge: "%{count} 条"
-    csv_count: "%{count} CSV"
     paradigm:
       modular_blk: "localization.blk"
       full_csv: "CSV"
@@ -123,10 +120,8 @@ manage:
       custom: "覆盖层"
   hangars:
     custom_assets: "自定义地图"
-    files_count: "%{count} 文件"
   missions:
     blk_count: "%{count} .blk"
-    has_loc: "含本地化"
 
 import:
   drop_title: "松开以导入 Mod"
@@ -143,7 +138,7 @@ import:
   enable_in_playset: "导入后在「%{name}」中启用"
   include_unreferenced_csvs: "包含未引用的额外 CSV 文件"
   sight_scope_label: "炮镜生效范围"
-  sight_scope_all: "全部载具 (all_tanks)"
+  sight_scope_all: "全载具"
   sight_scope_custom: "指定载具 ID"
   sight_scope_placeholder: "多个载具以逗号分隔，如 germ_pzkpfw_VI_ausf_h1_tiger"
   imported_single: "已导入：%{name}"

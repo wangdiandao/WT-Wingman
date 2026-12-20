@@ -62,7 +62,6 @@ home:
     loc_title: "Localization"
     hangars_title: "Hangars"
     missions_title: "Missions"
-    entries_count: "%{count} entries"
 
 manage:
   tabs:
@@ -109,12 +108,10 @@ manage:
       music: "Music"
       ambient: "Ambient"
   sights:
-    all_tanks: "All Tanks (all_tanks)"
+    all_tanks: "All vehicles"
     vehicles_count: "%{count} vehicles"
     blk_count: "%{count} .blk"
   loc:
-    entries_badge: "%{count} entries"
-    csv_count: "%{count} CSV"
     paradigm:
       modular_blk: "localization.blk"
       full_csv: "CSV"
@@ -123,10 +120,8 @@ manage:
       custom: "Overlay"
   hangars:
     custom_assets: "Custom assets"
-    files_count: "%{count} files"
   missions:
     blk_count: "%{count} .blk"
-    has_loc: "Localized"
 
 import:
   drop_title: "Drop to import mods"
@@ -143,7 +138,7 @@ import:
   enable_in_playset: "Enable in \"%{name}\" after import"
   include_unreferenced_csvs: "Include unreferenced extra CSV files"
   sight_scope_label: "Sight target scope"
-  sight_scope_all: "All Tanks (all_tanks)"
+  sight_scope_all: "All vehicles"
   sight_scope_custom: "Specific Vehicle IDs"
   sight_scope_placeholder: "Comma-separated vehicle IDs, e.g. germ_pzkpfw_VI_ausf_h1_tiger"
   imported_single: "Imported: %{name}"
