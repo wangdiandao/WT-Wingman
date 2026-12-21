@@ -31,7 +31,8 @@ use wingman_app::features::manage::{
 use wingman_app::icons::{symbol_icon, symbol_icon_filled};
 use wingman_app::store::{commit_import_on_core, format_bytes, sniff_on_core};
 use wingman_app::theme::{
-    ACCENT_COLOR_PRESETS, RUNNING_HERO_CONTAINER_DARK_ARGB, RUNNING_HERO_CONTAINER_LIGHT_ARGB,
+    ACCENT_COLOR_PRESETS, RUNNING_HERO_ACCENT_DARK_ARGB, RUNNING_HERO_ACCENT_LIGHT_ARGB,
+    RUNNING_HERO_CONTAINER_DARK_ARGB, RUNNING_HERO_CONTAINER_LIGHT_ARGB,
     RUNNING_HERO_CONTENT_DARK_ARGB, RUNNING_HERO_CONTENT_LIGHT_ARGB, argb_hsla,
     hero_card_idle_color_roles, hero_card_palette, hero_card_palette_for_theme,
 };
@@ -1104,18 +1105,20 @@ fn hero_card_palette_distinguishes_light_green_running_and_idle_states() {
         (ColorRole::SurfaceContainerHigh, ColorRole::OnSurface)
     );
 
-    for (appearance, expected_bg_argb, expected_fg_argb, min_lightness) in [
+    for (appearance, expected_bg_argb, expected_fg_argb, expected_accent_argb, is_dark) in [
         (
             WindowAppearance::Light,
             RUNNING_HERO_CONTAINER_LIGHT_ARGB,
             RUNNING_HERO_CONTENT_LIGHT_ARGB,
-            0.75,
+            RUNNING_HERO_ACCENT_LIGHT_ARGB,
+            false,
         ),
         (
             WindowAppearance::Dark,
             RUNNING_HERO_CONTAINER_DARK_ARGB,
             RUNNING_HERO_CONTENT_DARK_ARGB,
-            0.55,
+            RUNNING_HERO_ACCENT_DARK_ARGB,
+            true,
         ),
     ] {
         let theme = build_theme(appearance);
@@ -1125,21 +1128,37 @@ fn hero_card_palette_distinguishes_light_green_running_and_idle_states() {
 
         let expected_bg = argb_hsla(expected_bg_argb);
         let expected_content = argb_hsla(expected_fg_argb);
+        let expected_accent = argb_hsla(expected_accent_argb);
         assert_eq!(
             running.container, expected_bg,
-            "running hero in {appearance:?} must use the soft sage light-green container"
+            "running hero in {appearance:?} must use the calm sage container"
         );
         assert_eq!(
             running.content, expected_content,
-            "running hero in {appearance:?} must use deep forest charcoal foreground"
+            "running hero in {appearance:?} must use high-contrast foreground"
         );
         assert_eq!(running.version_pill_bg, expected_content.opacity(0.14));
         assert_eq!(running.version_pill_fg, expected_content);
-        assert!(
-            running.container.l > min_lightness,
-            "running hero in {appearance:?} must stay clearly light green (l > {min_lightness}), got l={}",
-            running.container.l
-        );
+        assert_eq!(running.status_accent, Some(expected_accent));
+        assert_eq!(idle_configured.status_accent, None);
+        if is_dark {
+            assert!(
+                running.container.l < 0.25,
+                "dark-mode running hero must remain glare-free deep sage (l < 0.25), got l={}",
+                running.container.l
+            );
+            assert!(
+                running.content.l > 0.78,
+                "dark-mode running hero text must stay crisp high-contrast (l > 0.78), got l={}",
+                running.content.l
+            );
+        } else {
+            assert!(
+                running.container.l > 0.75,
+                "light-mode running hero must stay clearly light green (l > 0.75), got l={}",
+                running.container.l
+            );
+        }
         assert!(
             running.container.s < 0.35,
             "running hero in {appearance:?} must be soft and low-saturation (s < 0.35), got s={}",
@@ -4603,11 +4622,7 @@ fn manage_localization_top_bar_and_container_align_with_other_tabs(cx: &mut Test
             .find((ElementId::from("manage-category-group"), "skins"))
             .bounds();
         let playset_on_skins = window.find("manage-playset-menu-trigger").bounds();
-        let skins_filter_left = window
-            .find((ElementId::from("filter-all"), "activate"))
-            .bounds()
-            .origin
-            .x;
+        let skins_filter_left = window.find("filter-all").bounds().origin.x;
         let skins_import_bounds = window.find("manage-import-split").bounds();
 
         // Switch to Localization tab
@@ -4825,6 +4840,286 @@ fn home_settings_and_manage_pages_scroll_vertically_on_wheel(cx: &mut TestAppCon
         assert_eq!(
             card_reset.origin.y, card_before.origin.y,
             "Switching Manage category must reset scroll offset back to top"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui::test]
+fn plan_a_expressive_ui_refresh_toolbar_alignment_audio_buttons_and_volume_pill(
+    cx: &mut TestAppContext,
+) {
+    let _locale_guard = lock_locale();
+    let temp = TempDir::new().unwrap();
+    let wt_dir = temp.path().join("War Thunder");
+    setup_mock_wt_dir(&wt_dir, Some("2.63.0.21"));
+
+    // Prepare 2 conflicting sound packs and 1 real UserSight `.blk` with drawLines & drawCircles.
+    let snd1_dir = temp.path().join("snd_pack_a");
+    fs::create_dir_all(&snd1_dir).unwrap();
+    fs::write(snd1_dir.join("tanks_effects.bank"), b"RIFF_A_1234").unwrap();
+    let snd2_dir = temp.path().join("snd_pack_b");
+    fs::create_dir_all(&snd2_dir).unwrap();
+    fs::write(snd2_dir.join("tanks_effects.bank"), b"RIFF_B_5678").unwrap();
+
+    let sight_dir = temp.path().join("sight_sosna");
+    fs::create_dir_all(&sight_dir).unwrap();
+    fs::write(
+        sight_dir.join("sosna_1g46.blk"),
+        r#"
+crosshairHorVertSize:p2=3, 2
+thousandth:t="ussr"
+crosshairColor:c=0, 0, 0, 255
+crosshairLightColor:c=80, 230, 130, 255
+drawCentralLineVert:b=yes
+drawCentralLineHorz:b=yes
+matchExpClass {
+  exp_tank:b=yes
+}
+crosshair_distances {
+  distance:p3=400, 4, 0.02
+  distance:p3=800, 8, 0.02
+}
+crosshair_hor_ranges {
+  range:p2=-16, 16
+  range:p2=16, 16
+}
+drawLines {
+  line { line:p4=-8, 0, 0, 6; thousandth:b=yes }
+  line { line:p4=0, 6, 8, 0; thousandth:b=yes }
+}
+drawCircles {
+  circle { pos:p2=0, 0; diameter:r=10; size:r=1.5; thousandth:b=yes }
+}
+"#,
+    )
+    .unwrap();
+
+    fs::create_dir_all(wt_dir.join("lang")).unwrap();
+    fs::write(
+        wt_dir.join("lang").join("menu.csv"),
+        "\"<ID|readonly|noverify>\";\"<English>\";\"<Chinese>\"\n\"ui/play\";\"Play\";\"开始游戏\"\n",
+    )
+    .unwrap();
+
+    let paths = DataPaths::from_root(temp.path().join("WT-Wingman-Data"));
+    let initial_store = open_idle_store(paths);
+
+    let (store, snd1_id, snd2_id, sight_id) = cx.update(|cx| {
+        gpui_material::init(build_theme(WindowAppearance::Dark), cx);
+        set_reduce_motion_preference(ReduceMotionPreference::Reduce, cx);
+        apply_locale(AppLocale::ZhCn, cx);
+        let entity = cx.new(|_| initial_store);
+        entity
+            .update(cx, |s, cx| s.set_game_dir(wt_dir.clone(), cx))
+            .unwrap();
+        let ps = entity
+            .update(cx, |s, cx| s.create_playset("Plan A", cx))
+            .unwrap();
+        entity
+            .update(cx, |s, cx| s.switch_playset_sync(Some(ps.id.clone()), cx))
+            .unwrap();
+        let core = entity.read(cx).core_handle();
+
+        for (src, name) in [
+            (&snd1_dir, "Sound Pack A"),
+            (&snd2_dir, "Sound Pack B"),
+            (&sight_dir, "Sosna-U 1G46"),
+        ] {
+            let plan = sniff_on_core(&core, src).unwrap();
+            let (res, snap) = commit_import_on_core(
+                &core,
+                &plan,
+                vec![],
+                CommitImportOptions {
+                    display_name_override: Some(name.into()),
+                    enable_in_active_playset: true,
+                    target_playset_id: Some(ps.id.clone()),
+                    ..Default::default()
+                },
+            );
+            res.unwrap();
+            entity.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+        }
+
+        let snap = entity.read(cx).snapshot().clone();
+        let snd1_id = snap
+            .sounds
+            .items
+            .iter()
+            .find(|i| i.record.display_name == "Sound Pack A")
+            .unwrap()
+            .record
+            .id
+            .clone();
+        let snd2_id = snap
+            .sounds
+            .items
+            .iter()
+            .find(|i| i.record.display_name == "Sound Pack B")
+            .unwrap()
+            .record
+            .id
+            .clone();
+        let sight_id = snap.sights.items[0].record.id.clone();
+        entity.update(cx, |s, cx| s.set_manage_playset_id(Some(ps.id), cx));
+        (entity, snd1_id, snd2_id, sight_id)
+    });
+
+    let store_for_window = store.clone();
+    let (handle, _) = cx.open_material_window(WindowOptions::default(), move |window, cx| {
+        cx.new(|cx| AppShell::new(store_for_window, window, cx))
+    });
+
+    // 1. Home: Audio conflict warning dot + running status bar/dot when game runs
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("home-cat-sounds-warn-dot").is_some(),
+            "Home Audio card must display conflict dot when conflicting .bank files are active"
+        );
+        assert!(
+            window.try_find("home-hero-running-bar").is_none(),
+            "Idle Home Hero must not render running status accent bar"
+        );
+
+        // Settings: real same-volume hardlink pill
+        window.click("sidebar-item-settings", cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("settings-backup-volume-pill").is_some(),
+            "Settings Library row must display real same-volume status pill when game_dir is set"
+        );
+
+        // Manage -> Audio: conflict dot + WCAG 2.2 AA Move Up button reorders snd2 above snd1
+        window.click("sidebar-item-manage", cx);
+        window.render_frame(cx);
+        window.click((ElementId::from("manage-category-group"), "sounds"), cx);
+        window.render_frame(cx);
+
+        assert!(
+            window
+                .try_find(SharedString::from(format!("sound-conflict-dot-{snd1_id}")))
+                .is_some(),
+            "Conflicting enabled sound row must display calm conflict indicator dot"
+        );
+        let move_up_id = SharedString::from(format!("sound-move-up-{snd2_id}"));
+        assert!(
+            window.try_find(move_up_id.clone()).is_some(),
+            "Unlocked enabled sound row must provide accessible Move Up button"
+        );
+        window.click(move_up_id, cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    // Verify snd2 moved to priority index 0, verify Manage toolbar height alignment and zero
+    // search-box height stretch on typing.
+    let manage_search_before = cx
+        .update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let snap = store.read(cx).manage_snapshot().clone();
+            let snd2 = snap
+                .sounds
+                .items
+                .iter()
+                .find(|i| i.record.id == snd2_id)
+                .unwrap();
+            assert_eq!(
+                snd2.priority_index,
+                Some(0),
+                "Clicking sound-move-up must move snd2 to priority 0"
+            );
+
+            let search_bounds = window.find("manage-search-input").bounds();
+            assert!(
+                (f32::from(search_bounds.size.height) - 36.0).abs() <= 0.5,
+                "Manage search field must stay at exact 36px height, got {:?}",
+                search_bounds.size.height
+            );
+            window.click("manage-search-input", cx);
+            window.render_frame(cx);
+            search_bounds
+        })
+        .unwrap();
+
+    cx.simulate_input(handle, "1");
+
+    let loc_search_before = cx
+        .update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("manage-search-clear").is_some(),
+                "Manage search field must show compact clear button after typing"
+            );
+            let manage_search_after = window.find("manage-search-input").bounds();
+            assert_eq!(
+                manage_search_before.size.height, manage_search_after.size.height,
+                "Typing in Manage search field must not stretch its height"
+            );
+            window.click("manage-search-clear", cx);
+            window.render_frame(cx);
+
+            // Localization toolbar: removed `loc-modified-only-chip` + locked 36px search box height
+            window.click(
+                (ElementId::from("manage-category-group"), "localization"),
+                cx,
+            );
+            window.render_frame(cx);
+            assert!(
+                window.try_find("loc-modified-only-chip").is_none(),
+                "Localization top toolbar must not render redundant Modified-only chip"
+            );
+            let loc_bounds = window.find("loc-search-input").bounds();
+            assert!(
+                (f32::from(loc_bounds.size.height) - 36.0).abs() <= 0.5,
+                "Localization search field must stay at exact 36px height, got {:?}",
+                loc_bounds.size.height
+            );
+            window.click("loc-search-input", cx);
+            window.render_frame(cx);
+            loc_bounds
+        })
+        .unwrap();
+
+    cx.simulate_input(handle, "1");
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("loc-search-clear").is_some(),
+            "Localization search field must show compact clear button after typing"
+        );
+        let loc_search_after = window.find("loc-search-input").bounds();
+        assert_eq!(
+            loc_search_before.size.height, loc_search_after.size.height,
+            "Typing in Localization search field must not stretch its height"
+        );
+        window.click("loc-search-clear", cx);
+        window.render_frame(cx);
+
+        // Open Sight Detail Sheet and verify reticle preview is removed
+        window.click((ElementId::from("manage-category-group"), "sights"), cx);
+        window.render_frame(cx);
+        window.click(
+            SharedString::from(format!("sight-detail-btn-{sight_id}")),
+            cx,
+        );
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("sight-detail-canvas-preview").is_none(),
+            "Sight Detail SideSheet must not render removed reticle canvas preview"
+        );
+        assert!(
+            window.try_find("sight-detail-rename-input").is_some(),
+            "Sight Detail SideSheet must still render rename controls"
         );
     })
     .unwrap();

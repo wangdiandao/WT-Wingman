@@ -671,19 +671,6 @@ pub fn fix_skin_extensions_on_core(
     })
 }
 
-/// Sets a custom cover preview image for a managed skin via
-/// [`WingmanCore::set_skin_preview_image`].
-pub fn set_skin_preview_on_core(
-    core: &Arc<Mutex<AppCore>>,
-    skin_id: &str,
-    image_path: &Path,
-) -> (StoreResult<PathBuf>, AppSnapshot) {
-    lock_and_run(core, |c| {
-        c.set_skin_preview_image(skin_id, image_path)
-            .map_err(Box::new)
-    })
-}
-
 /// Enables or disables a single `.bank` file for a sound mod inside `playset_id` via
 /// [`WingmanCore::set_sound_bank_disabled_in_playset`].
 pub fn set_sound_bank_disabled_on_core(

@@ -2,7 +2,6 @@
 //! `SheetPlacement::Docked`) scoped to [`crate::features::manage::ManageView`].
 //!
 //! Displays concise on-disk skin controls without file list clutter:
-//! - Optional cover preview image + custom cover image picker
 //! - Universal display name editor (automatically updates the human-readable `UserSkins/` folder)
 //! - Localized vehicle names resolved dynamically from local `lang/units.csv`
 //! - Missing texture notice & lossless one-click `.tga` ↔ `.dds` extension mismatch repair
@@ -11,8 +10,8 @@ use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, Entity, InteractiveElement, IntoElement, ObjectFit, ParentElement, ScrollHandle,
-    StatefulInteractiveElement, Styled, StyledImage as _, Window, div, img, px,
+    App, Entity, InteractiveElement, IntoElement, ParentElement, ScrollHandle,
+    StatefulInteractiveElement, Styled, Window, div, px,
 };
 use gpui_material::theme::ColorRole;
 use gpui_material::{
@@ -22,7 +21,7 @@ use gpui_material::{
 use gpui_material_symbols::Symbol;
 use wingman_core::{SkinDetails, SkinViewItem};
 
-use crate::components::tonal_pill;
+use crate::components::{DETAIL_RENAME_ROW_HEIGHT_PX, tonal_pill};
 use crate::icons::symbol_icon;
 use crate::store::format_bytes;
 use crate::theme::role_color;
@@ -38,11 +37,11 @@ pub struct SkinDetailSession {
     pub byte_size: u64,
     /// Localized vehicle names resolved dynamically from `<WT_ROOT>/lang/units.csv`.
     pub vehicle_display_names: Vec<String>,
-    /// Authoritative on-disk inspection details (DDS headers, cover, mismatches, missing textures).
+    /// Authoritative on-disk inspection details (DDS headers, mismatches, missing textures).
     pub details: SkinDetails,
     /// `true` while a display-name rename is in flight.
     pub renaming: bool,
-    /// `true` while a cover update or `.blk` extension repair is in flight.
+    /// `true` while a `.blk` extension repair is in flight.
     pub saving: bool,
 }
 
@@ -71,8 +70,6 @@ pub type SkinDetailClosedFn = Rc<dyn Fn(DialogCloseReason, &mut Window, &mut App
 pub struct SkinDetailCallbacks {
     /// Commits the edited display name (and updates the `UserSkins/` deploy folder name).
     pub on_rename: SkinDetailActionFn,
-    /// Opens an image file picker to set a custom cover preview image.
-    pub on_pick_cover: SkinDetailActionFn,
     /// Runs lossless one-click `.tga` ↔ `.dds` extension repair on the skin's `.blk` manifest(s).
     pub on_fix_extensions: SkinDetailActionFn,
     /// Reveals the managed skin directory in the OS file explorer.
@@ -174,7 +171,6 @@ fn render_body(
         && draft_name != sess.display_name;
 
     let on_rename = Rc::clone(&callbacks.on_rename);
-    let on_pick_cover = Rc::clone(&callbacks.on_pick_cover);
 
     let mut content = div()
         .w_full()
@@ -184,31 +180,45 @@ fn render_body(
         .px(px(20.))
         .py(px(12.));
 
-    // Cover preview card (when present) + Change Cover button
-    let mut cover_row = div().w_full().flex().flex_col().gap(px(8.));
-    if let Some(preview_path) = &sess.details.preview_image {
-        cover_row = cover_row.child(
-            div()
-                .w_full()
-                .h(px(164.))
-                .rounded(px(14.))
-                .overflow_hidden()
-                .bg(role_color(ColorRole::SurfaceContainerLow, window, cx))
-                .child(
-                    img(preview_path.clone())
-                        .w_full()
-                        .h_full()
-                        .object_fit(ObjectFit::Cover),
-                ),
-        );
-    }
-    cover_row = cover_row.child(
+    // Inline display-name rename row, size/format pills & read-only deployed UserSkins folder name
+    content = content.child(
         div()
             .w_full()
+            .p(px(14.))
+            .rounded(px(14.))
+            .bg(role_color(ColorRole::SurfaceContainerLow, window, cx))
             .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(8.))
+            .flex_col()
+            .gap(px(10.))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            TextField::outlined(
+                                "skin-detail-rename-input",
+                                rust_i18n::t!("manage.rename_label").into_owned(),
+                                rename_input,
+                            )
+                            .min_height(px(DETAIL_RENAME_ROW_HEIGHT_PX))
+                            .clearable(false),
+                        ),
+                    )
+                    .child(
+                        Button::tonal(
+                            "skin-detail-rename-save",
+                            rust_i18n::t!("manage.rename_save_btn").into_owned(),
+                        )
+                        .size(ControlSize::Small)
+                        .height(px(DETAIL_RENAME_ROW_HEIGHT_PX))
+                        .disabled(!can_rename)
+                        .loading(sess.renaming)
+                        .on_activate(move |window, cx| on_rename(window, cx)),
+                    ),
+            )
             .child(
                 div()
                     .flex()
@@ -236,56 +246,6 @@ fn render_body(
                             cx,
                         ))
                     }),
-            )
-            .child(
-                Button::tonal(
-                    "skin-detail-change-cover",
-                    rust_i18n::t!("manage.skin_detail.change_cover_btn").into_owned(),
-                )
-                .size(ControlSize::Small)
-                .leading_icon(symbol_icon(Symbol::IMAGE))
-                .disabled(sess.saving)
-                .on_activate(move |window, cx| on_pick_cover(window, cx)),
-            ),
-    );
-    content = content.child(cover_row);
-
-    // Inline display-name rename row + read-only deployed UserSkins folder name
-    content = content.child(
-        div()
-            .w_full()
-            .p(px(14.))
-            .rounded(px(14.))
-            .bg(role_color(ColorRole::SurfaceContainerLow, window, cx))
-            .flex()
-            .flex_col()
-            .gap(px(10.))
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_end()
-                    .gap(px(8.))
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            TextField::outlined(
-                                "skin-detail-rename-input",
-                                rust_i18n::t!("manage.rename_label").into_owned(),
-                                rename_input,
-                            )
-                            .clearable(false),
-                        ),
-                    )
-                    .child(
-                        Button::tonal(
-                            "skin-detail-rename-save",
-                            rust_i18n::t!("manage.rename_save_btn").into_owned(),
-                        )
-                        .size(ControlSize::Small)
-                        .disabled(!can_rename)
-                        .loading(sess.renaming)
-                        .on_activate(move |window, cx| on_rename(window, cx)),
-                    ),
             )
             .child(
                 div()

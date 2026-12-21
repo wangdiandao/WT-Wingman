@@ -1676,19 +1676,6 @@ fn phase2_skins_sounds_hangars_missions_and_adopt_workflows() {
     assert!(deployed_blk.contains("// preserve comment"));
     assert!(deployed_blk.contains("to:t=\"su_27_c.dds\""));
 
-    // Set custom cover preview image
-    let cover_src = tmp.path().join("custom_cover.png");
-    fs::write(&cover_src, b"\x89PNG\r\n\x1a\nFAKEPNG").unwrap();
-    let saved_cover = core.set_skin_preview_image(&skin_id, &cover_src).unwrap();
-    assert!(saved_cover.is_file());
-    assert_eq!(
-        core.inspect_skin(&skin_id)
-            .unwrap()
-            .preview_image
-            .as_deref(),
-        Some(saved_cover.as_path())
-    );
-
     // Rename skin -> moves UserSkins/Su27_Azure -> UserSkins/Su-27 Blue Flanker cleanly!
     core.rename_mod(ModKind::Skin, &skin_id, "Su-27 Blue Flanker")
         .unwrap();

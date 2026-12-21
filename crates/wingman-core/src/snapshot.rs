@@ -221,6 +221,11 @@ pub struct SettingsSlice {
     pub backups_dir: PathBuf,
     pub discovered_installations: Vec<DetectedInstallation>,
     pub notices: Vec<StoreNotice>,
+    /// Whether the managed library directory resides on the same filesystem volume as the active
+    /// War Thunder installation (`Some(true)` = hardlink/junction eligible, `Some(false)` = cross-
+    /// volume copy, `None` = game directory unset or check unavailable).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub library_same_volume: Option<bool>,
 }
 
 impl SettingsSlice {

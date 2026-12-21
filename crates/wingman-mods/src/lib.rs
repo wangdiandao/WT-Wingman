@@ -40,7 +40,7 @@ pub use sight::{
 pub use skin::{
     DdsTextureInfo, SkinDetails, SkinExtensionMismatch, SkinFixReport,
     fix_skin_extension_mismatches, inspect_skin_record, read_dds_header,
-    sanitize_deploy_folder_name, set_skin_preview_image, unique_skin_deploy_folder_name,
+    sanitize_deploy_folder_name, unique_skin_deploy_folder_name,
 };
 pub use sniff::{
     ImportPlan, ImportVariant, IncompleteReason, ModKind, RejectedReason, SniffOutcome,

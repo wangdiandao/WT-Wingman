@@ -27,12 +27,11 @@ use gpui::{
     StatefulInteractiveElement, Styled, Subscription, Task, UniformListScrollHandle, Window, div,
     px, uniform_list,
 };
-use gpui_material::theme::{ColorRole, CornerShape};
+use gpui_material::theme::ColorRole;
 use gpui_material::{
     Button, ButtonVariant, Checkbox, CheckboxState, Chip, ControlSize, Dialog, DialogState,
     Divider, EmptyView, IconButton, Menu, MenuItem, MenuItemStyle, MenuSurfaceStyle, Scrollbar,
-    SemanticTone, SplitButton, Text, TextField, TextFieldColorOverrides, TextFieldColors,
-    TextFieldEvent, TextFieldState, Tooltip,
+    SemanticTone, SplitButton, Text, TextField, TextFieldEvent, TextFieldState, Tooltip,
 };
 use gpui_material_symbols::Symbol;
 use wingman_core::{
@@ -43,7 +42,7 @@ use wingman_core::{
 use wingman_editor::{CodeEditor, EditorLanguage, EditorState, create_editor_state};
 
 use crate::components::import_sheet::loc_paradigm_label;
-use crate::components::tonal_pill;
+use crate::components::{TOOLBAR_CONTROL_HEIGHT_PX, render_toolbar_search_field, tonal_pill};
 use crate::icons::{symbol_icon, symbol_icon_filled};
 use crate::store::{AppStore, format_core_error, lock_and_run};
 use crate::theme::role_color;
@@ -84,7 +83,6 @@ struct QueryCacheKey {
     scope: LocQueryScope,
     language: String,
     query: String,
-    modified_only: bool,
     source_filter: Option<String>,
 }
 
@@ -324,7 +322,6 @@ pub struct LocalizationView {
     sidebar_scroll: ScrollHandle,
     scope: LocQueryScope,
     selected_language: String,
-    modified_only: bool,
     source_filter: Option<String>,
     search_input: Entity<TextFieldState>,
     language_menu_open: bool,
@@ -371,15 +368,9 @@ impl LocalizationView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let search_input = cx.new(|cx| {
-            TextFieldState::new(window, cx)
-                .placeholder(rust_i18n::t!("loc_editor.search_placeholder").into_owned())
-        });
+        let search_input = cx.new(|cx| TextFieldState::new(window, cx));
         let inline_input = cx.new(|cx| TextFieldState::new(window, cx));
-        let diff_search_input = cx.new(|cx| {
-            TextFieldState::new(window, cx)
-                .placeholder(rust_i18n::t!("loc_editor.diff.search_placeholder").into_owned())
-        });
+        let diff_search_input = cx.new(|cx| TextFieldState::new(window, cx));
         let reset_all_dialog = cx.new(DialogState::new);
 
         let default_lang = {
@@ -437,7 +428,6 @@ impl LocalizationView {
             sidebar_scroll: ScrollHandle::new(),
             scope: LocQueryScope::AllFiles,
             selected_language: default_lang,
-            modified_only: false,
             source_filter: None,
             search_input,
             language_menu_open: false,
@@ -551,7 +541,6 @@ impl LocalizationView {
             scope: self.scope.clone(),
             language: self.selected_language.clone(),
             query: query.clone(),
-            modified_only: self.modified_only,
             source_filter: self.source_filter.clone(),
         };
 
@@ -574,7 +563,7 @@ impl LocalizationView {
             scope: self.scope.clone(),
             language: self.selected_language.clone(),
             query,
-            modified_only: self.modified_only,
+            modified_only: false,
             source_filter: self.source_filter.clone(),
             limit: None,
         };
@@ -582,8 +571,7 @@ impl LocalizationView {
         let is_fast_scope = matches!(
             self.scope,
             LocQueryScope::ModifiedOnly | LocQueryScope::Favorites
-        ) || self.modified_only
-            || self.source_filter.is_some();
+        ) || self.source_filter.is_some();
         let sync_fast_path =
             is_fast_scope || catalog.total_valid_rows() <= SYNC_QUERY_ROW_THRESHOLD;
 
@@ -1230,7 +1218,6 @@ impl LocalizationView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let weak = cx.entity().downgrade();
-        let weak_mod = weak.clone();
         let weak_lang_open = weak.clone();
         let weak_src_open = weak.clone();
         let weak_reset = weak.clone();
@@ -1287,6 +1274,7 @@ impl LocalizationView {
             "loc-language-menu",
             Button::tonal("loc-language-trigger", self.selected_language.clone())
                 .size(ControlSize::Small)
+                .height(px(TOOLBAR_CONTROL_HEIGHT_PX))
                 .trailing_icon(symbol_icon(Symbol::ARROW_DROP_DOWN))
                 .disabled(available_langs.is_empty()),
             lang_items,
@@ -1406,6 +1394,7 @@ impl LocalizationView {
             "loc-sources-menu",
             Button::tonal("loc-sources-trigger", sources_label)
                 .size(ControlSize::Small)
+                .height(px(TOOLBAR_CONTROL_HEIGHT_PX))
                 .trailing_icon(symbol_icon(Symbol::ARROW_DROP_DOWN))
                 .disabled(sources.is_empty()),
             source_items,
@@ -1421,62 +1410,25 @@ impl LocalizationView {
             });
         });
 
-        let search_colors = TextFieldColors {
-            unfocused: TextFieldColorOverrides {
-                container: Some(role_color(ColorRole::SurfaceContainerHigh, window, cx)),
-                indicator: Some(gpui::transparent_black()),
-                ..Default::default()
-            },
-            focused: TextFieldColorOverrides {
-                container: Some(role_color(ColorRole::SurfaceContainerHighest, window, cx)),
-                indicator: Some(gpui::transparent_black()),
-                ..Default::default()
-            },
-            invalid: TextFieldColorOverrides::default(),
-            disabled: TextFieldColorOverrides::default(),
-            hovered_indicator: Some(gpui::transparent_black()),
-        };
-
-        let search_has_text = !self.search_input.read(cx).value().is_empty();
-        let search_input_for_clear = self.search_input.clone();
         let weak_clear = weak.clone();
-        let mut search_field = TextField::filled(
+        let on_search_cleared: LocActionFn = Rc::new(move |_, cx| {
+            let _ = weak_clear.update(cx, |view, cx| {
+                view.invalidate_cache();
+                cx.notify();
+            });
+        });
+        let search_placeholder = rust_i18n::t!("loc_editor.search_placeholder").into_owned();
+        let search_field = render_toolbar_search_field(
             "loc-search-input",
-            rust_i18n::t!("loc_editor.search_placeholder").into_owned(),
+            "loc-search-clear",
+            search_placeholder.clone(),
+            search_placeholder,
             &self.search_input,
-        )
-        .show_label(false)
-        .shape(CornerShape::Full)
-        .indicator_width(px(0.), px(0.))
-        .colors(search_colors)
-        .min_height(px(36.))
-        .leading(symbol_icon(Symbol::SEARCH).size(px(18.)));
-        if search_has_text {
-            search_field = search_field.trailing(
-                IconButton::standard(
-                    "loc-search-clear",
-                    rust_i18n::t!("material.clear").into_owned(),
-                    symbol_icon(Symbol::CLOSE),
-                )
-                .size(ControlSize::ExtraSmall)
-                .on_activate(move |window, cx| {
-                    search_input_for_clear.update(cx, |i, cx| i.set_value("", window, cx));
-                    let _ = weak_clear.update(cx, |view, cx| {
-                        view.invalidate_cache();
-                        cx.notify();
-                    });
-                }),
-            );
-        }
-
-        let mod_chip_label = if modified_entry_count > 0 {
-            format!(
-                "{} ({modified_entry_count})",
-                rust_i18n::t!("loc_editor.modified_only")
-            )
-        } else {
-            rust_i18n::t!("loc_editor.modified_only").into_owned()
-        };
+            TOOLBAR_CONTROL_HEIGHT_PX,
+            Some(on_search_cleared),
+            window,
+            cx,
+        );
 
         let weak_toggle = weak.clone();
         div()
@@ -1489,7 +1441,7 @@ impl LocalizationView {
             .child(
                 div()
                     .flex_1()
-                    .min_w(px(240.))
+                    .min_w(px(220.))
                     .flex()
                     .items_center()
                     .gap(px(8.))
@@ -1500,7 +1452,7 @@ impl LocalizationView {
                             rust_i18n::t!("loc_editor.toggle_sidebar").into_owned(),
                             symbol_icon(Symbol::MENU),
                         )
-                        .size(ControlSize::Small)
+                        .size(ControlSize::ExtraSmall)
                         .on_activate(move |_, cx| {
                             let _ = weak_toggle.update(cx, |view, cx| {
                                 view.sidebar_user_toggled = true;
@@ -1514,22 +1466,8 @@ impl LocalizationView {
                         div()
                             .flex_1()
                             .min_w(px(140.))
-                            .max_w(px(340.))
+                            .max_w(px(300.))
                             .child(search_field),
-                    )
-                    .child(
-                        div().flex_shrink_0().child(
-                            Chip::filter("loc-modified-only-chip", mod_chip_label)
-                                .tonal(true)
-                                .selected(self.modified_only)
-                                .on_change(move |selected, _, cx| {
-                                    let _ = weak_mod.update(cx, |view, cx| {
-                                        view.modified_only = selected;
-                                        view.invalidate_cache();
-                                        cx.notify();
-                                    });
-                                }),
-                        ),
                     ),
             )
             .child(
@@ -1547,6 +1485,7 @@ impl LocalizationView {
                             rust_i18n::t!("loc_editor.reset_all_btn").into_owned(),
                         )
                         .size(ControlSize::Small)
+                        .height(px(TOOLBAR_CONTROL_HEIGHT_PX))
                         .leading_icon(symbol_icon(Symbol::RESTART_ALT))
                         .disabled(is_read_only || modified_entry_count == 0)
                         .on_activate(move |window, cx| {
@@ -1565,6 +1504,7 @@ impl LocalizationView {
                         )
                         .variant(ButtonVariant::FilledTonal)
                         .size(ControlSize::Small)
+                        .height(px(TOOLBAR_CONTROL_HEIGHT_PX))
                         .menu_anchor(Anchor::TopRight)
                         .leading_icon(symbol_icon(Symbol::UPLOAD))
                         .on_activate(move |window, cx| on_files_primary(window, cx)),
@@ -2669,19 +2609,20 @@ impl LocalizationView {
                             }),
                         )
                     })
-                    .child(
-                        div().w(px(190.)).child(
-                            TextField::filled(
-                                "loc-diff-search",
-                                rust_i18n::t!("loc_editor.diff.search_placeholder").into_owned(),
-                                &self.diff_search_input,
-                            )
-                            .show_label(false)
-                            .shape(CornerShape::Full)
-                            .indicator_width(px(0.), px(0.))
-                            .min_height(px(32.)),
-                        ),
-                    ),
+                    .child(div().w(px(190.)).child({
+                        let ph = rust_i18n::t!("loc_editor.diff.search_placeholder").into_owned();
+                        render_toolbar_search_field(
+                            "loc-diff-search",
+                            "loc-diff-search-clear",
+                            ph.clone(),
+                            ph,
+                            &self.diff_search_input,
+                            32.0,
+                            None,
+                            window,
+                            cx,
+                        )
+                    })),
             );
 
         let total_entries = sess.preview.plan.entries.len();

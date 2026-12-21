@@ -24,7 +24,7 @@ use crate::components::playset_menu::{
 use crate::components::tonal_pill;
 use crate::icons::{symbol_icon, symbol_icon_filled};
 use crate::store::{AppStore, ManageCategory, format_bytes, format_store_notice};
-use crate::theme::{hero_card_palette, role_color};
+use crate::theme::{hero_card_palette, role_color, warning_dot_color};
 
 type OpenManageFn = Rc<dyn Fn(Option<ManageCategory>, &mut Window, &mut App)>;
 type OpenSettingsFn = Rc<dyn Fn(&mut Window, &mut App)>;
@@ -49,6 +49,11 @@ struct CategoryCardSpec {
     dir_label: &'static str,
     ratio_text: String,
     meta_text: Option<String>,
+    badge_bg: ColorRole,
+    badge_fg: ColorRole,
+    bar_fill: ColorRole,
+    active_ratio: f32,
+    show_warning_dot: bool,
 }
 
 impl HomeView {
@@ -78,9 +83,14 @@ impl HomeView {
         cx: &App,
     ) -> impl IntoElement {
         let on_open = Rc::clone(&self.on_open_manage);
-        let accent_bg = role_color(ColorRole::PrimaryContainer, window, cx);
-        let accent_fg = role_color(ColorRole::OnPrimaryContainer, window, cx);
+        let accent_bg = role_color(spec.badge_bg, window, cx);
+        let accent_fg = role_color(spec.badge_fg, window, cx);
+        let bar_track = role_color(ColorRole::SurfaceContainerHighest, window, cx);
+        let bar_fill = role_color(spec.bar_fill, window, cx);
+        let warn_dot = warning_dot_color(window, cx);
+        let card_surface = role_color(ColorRole::SurfaceContainerLow, window, cx);
         let category = spec.category;
+        let clamped_ratio = spec.active_ratio.clamp(0.0, 1.0);
 
         let mut footer = div()
             .flex()
@@ -121,6 +131,7 @@ impl HomeView {
                     .min_w_0()
                     .child(
                         div()
+                            .relative()
                             .size(px(36.))
                             .rounded(px(10.))
                             .bg(accent_bg)
@@ -132,7 +143,25 @@ impl HomeView {
                                 symbol_icon_filled(spec.symbol)
                                     .size(px(18.))
                                     .color_override(accent_fg),
-                            ),
+                            )
+                            .when(spec.show_warning_dot, |badge| {
+                                badge.child(
+                                    div()
+                                        .id(gpui::SharedString::from(format!(
+                                            "{}-warn-dot",
+                                            spec.id
+                                        )))
+                                        .absolute()
+                                        .top(px(-2.))
+                                        .right(px(-2.))
+                                        .size(px(9.))
+                                        .rounded_full()
+                                        .bg(warn_dot)
+                                        .border_2()
+                                        .border_color(card_surface)
+                                        .test_support(),
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -154,6 +183,23 @@ impl HomeView {
                     ),
             )
             .child(footer)
+            .child(
+                div()
+                    .w_full()
+                    .h(px(3.))
+                    .rounded_full()
+                    .overflow_hidden()
+                    .bg(bar_track)
+                    .when(clamped_ratio > 0.0, |track| {
+                        track.child(
+                            div()
+                                .h_full()
+                                .w(gpui::relative(clamped_ratio))
+                                .rounded_full()
+                                .bg(bar_fill.opacity(0.85)),
+                        )
+                    }),
+            )
     }
 }
 
@@ -176,6 +222,7 @@ impl Render for HomeView {
         let hero_fg = hero_palette.content;
         let version_pill_bg = hero_palette.version_pill_bg;
         let version_pill_fg = hero_palette.version_pill_fg;
+        let hero_status_accent = hero_palette.status_accent;
 
         if ov.game_running && self.playset_menu_open {
             self.playset_menu_open = false;
@@ -228,7 +275,7 @@ impl Render for HomeView {
 
         let mut col = div()
             .w_full()
-            .max_w(px(1080.))
+            .max_w(px(1120.))
             .mx_auto()
             .px(px(28.))
             .py(px(20.))
@@ -254,7 +301,8 @@ impl Render for HomeView {
         }
 
         // Hero War Thunder status card with version-only pill (no install path, no source prefix)
-        // and right-aligned Playset Dropdown Menu; container tone reflects live game running state.
+        // and right-aligned Playset Dropdown Menu; container tone & left status bar reflect live
+        // game running state.
         let mut hero_left = div()
             .flex()
             .flex_col()
@@ -267,6 +315,17 @@ impl Render for HomeView {
                     .items_center()
                     .flex_wrap()
                     .gap(px(10.))
+                    .when_some(hero_status_accent, |row, accent| {
+                        row.child(
+                            div()
+                                .id("home-hero-running-dot")
+                                .size(px(9.))
+                                .rounded_full()
+                                .bg(accent)
+                                .flex_shrink_0()
+                                .test_support(),
+                        )
+                    })
                     .child(Text::headline_small("War Thunder").color_override(hero_fg))
                     .when_some(version_badge, |row, badge| {
                         row.child(
@@ -326,16 +385,50 @@ impl Render for HomeView {
                 })
                 .child(
                     div()
+                        .w_full()
                         .flex()
                         .items_center()
                         .justify_between()
                         .gap(px(16.))
-                        .child(hero_left)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(12.))
+                                .when_some(hero_status_accent, |row, accent| {
+                                    row.child(
+                                        div()
+                                            .id("home-hero-running-bar")
+                                            .w(px(4.))
+                                            .h(px(32.))
+                                            .rounded_full()
+                                            .bg(accent)
+                                            .flex_shrink_0()
+                                            .test_support(),
+                                    )
+                                })
+                                .child(hero_left),
+                        )
                         .child(div().flex_shrink_0().child(playset_menu)),
                 ),
         );
 
-        // 6 Category Summary Cards (3x2 balanced grid)
+        let ratio = |enabled: usize, total: usize| -> f32 {
+            if total == 0 {
+                0.0
+            } else {
+                enabled as f32 / total as f32
+            }
+        };
+        let loc_ratio = if ov.loc_modified_entries > 0 {
+            1.0
+        } else {
+            0.0
+        };
+
+        // 6 Category Summary Cards (3x2 balanced Bento grid with differentiated M3 tonal badges)
         col = col.child(
             div()
                 .flex()
@@ -355,6 +448,11 @@ impl Render for HomeView {
                                 dir_label: "UserSkins/",
                                 ratio_text: format!("{} / {}", ov.enabled_skins, ov.total_skins),
                                 meta_text: (skins_bytes > 0).then(|| format_bytes(skins_bytes)),
+                                badge_bg: ColorRole::PrimaryContainer,
+                                badge_fg: ColorRole::OnPrimaryContainer,
+                                bar_fill: ColorRole::Primary,
+                                active_ratio: ratio(ov.enabled_skins, ov.total_skins),
+                                show_warning_dot: false,
                             },
                             window,
                             cx,
@@ -368,6 +466,11 @@ impl Render for HomeView {
                                 dir_label: "sound/mod/",
                                 ratio_text: format!("{} / {}", ov.enabled_sounds, ov.total_sounds),
                                 meta_text: (sounds_bytes > 0).then(|| format_bytes(sounds_bytes)),
+                                badge_bg: ColorRole::SecondaryContainer,
+                                badge_fg: ColorRole::OnSecondaryContainer,
+                                bar_fill: ColorRole::Primary,
+                                active_ratio: ratio(ov.enabled_sounds, ov.total_sounds),
+                                show_warning_dot: !ov.is_vanilla && ov.sound_conflict_count > 0,
                             },
                             window,
                             cx,
@@ -381,6 +484,11 @@ impl Render for HomeView {
                                 dir_label: "UserSights/",
                                 ratio_text: format!("{} / {}", ov.enabled_sights, ov.total_sights),
                                 meta_text: (sights_bytes > 0).then(|| format_bytes(sights_bytes)),
+                                badge_bg: ColorRole::PrimaryContainer,
+                                badge_fg: ColorRole::OnPrimaryContainer,
+                                bar_fill: ColorRole::Primary,
+                                active_ratio: ratio(ov.enabled_sights, ov.total_sights),
+                                show_warning_dot: false,
                             },
                             window,
                             cx,
@@ -412,6 +520,11 @@ impl Render for HomeView {
                                             )
                                             .into_owned()
                                         }),
+                                        badge_bg: ColorRole::SecondaryContainer,
+                                        badge_fg: ColorRole::OnSecondaryContainer,
+                                        bar_fill: ColorRole::Primary,
+                                        active_ratio: loc_ratio,
+                                        show_warning_dot: false,
                                     },
                                     window,
                                     cx,
@@ -430,6 +543,11 @@ impl Render for HomeView {
                                     ov.hangars_enabled, ov.hangars_total
                                 ),
                                 meta_text: (hangars_bytes > 0).then(|| format_bytes(hangars_bytes)),
+                                badge_bg: ColorRole::TertiaryContainer,
+                                badge_fg: ColorRole::OnTertiaryContainer,
+                                bar_fill: ColorRole::Tertiary,
+                                active_ratio: if ov.hangars_enabled > 0 { 1.0 } else { 0.0 },
+                                show_warning_dot: false,
                             },
                             window,
                             cx,
@@ -447,6 +565,11 @@ impl Render for HomeView {
                                 ),
                                 meta_text:
                                     (missions_bytes > 0).then(|| format_bytes(missions_bytes)),
+                                badge_bg: ColorRole::TertiaryContainer,
+                                badge_fg: ColorRole::OnTertiaryContainer,
+                                bar_fill: ColorRole::Tertiary,
+                                active_ratio: ratio(ov.missions_enabled, ov.missions_total),
+                                show_warning_dot: false,
                             },
                             window,
                             cx,

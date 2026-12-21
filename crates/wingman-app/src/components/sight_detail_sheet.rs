@@ -24,7 +24,9 @@ use gpui_material::{
 use gpui_material_symbols::Symbol;
 use wingman_core::{SightDetails, SightRecord, SightScope};
 
-use crate::components::tonal_pill;
+use crate::components::{
+    DETAIL_RENAME_ROW_HEIGHT_PX, TOOLBAR_CONTROL_HEIGHT_PX, render_toolbar_search_field, tonal_pill,
+};
 use crate::icons::symbol_icon;
 use crate::store::{format_bytes, localized_vehicle_name};
 use crate::theme::role_color;
@@ -221,60 +223,63 @@ fn render_body(
         .flex_col()
         .gap(px(14.))
         .px(px(20.))
-        .py(px(12.))
-        // Header summary + inline rename card
-        .child(
-            div()
-                .w_full()
-                .p(px(14.))
-                .rounded(px(14.))
-                .bg(role_color(ColorRole::SurfaceContainerLow, window, cx))
-                .flex()
-                .flex_col()
-                .gap(px(10.))
-                .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .items_end()
-                        .gap(px(8.))
-                        .child(
-                            div().flex_1().min_w_0().child(
-                                TextField::outlined(
-                                    "sight-detail-rename-input",
-                                    rust_i18n::t!("manage.rename_label").into_owned(),
-                                    rename_input,
-                                )
-                                .clearable(false),
-                            ),
-                        )
-                        .child(
-                            Button::tonal(
-                                "sight-detail-rename-save",
-                                rust_i18n::t!("manage.rename_save_btn").into_owned(),
+        .py(px(12.));
+
+    // Header summary + inline rename card
+    content = content.child(
+        div()
+            .w_full()
+            .p(px(14.))
+            .rounded(px(14.))
+            .bg(role_color(ColorRole::SurfaceContainerLow, window, cx))
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            TextField::outlined(
+                                "sight-detail-rename-input",
+                                rust_i18n::t!("manage.rename_label").into_owned(),
+                                rename_input,
                             )
-                            .size(ControlSize::Small)
-                            .disabled(!can_rename)
-                            .loading(sess.renaming)
-                            .on_activate(move |window, cx| on_rename(window, cx)),
+                            .min_height(px(DETAIL_RENAME_ROW_HEIGHT_PX))
+                            .clearable(false),
                         ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .flex_wrap()
-                        .gap(px(8.))
-                        .child(tonal_pill(
-                            &format_bytes(sess.byte_size),
-                            ColorRole::SurfaceContainerHigh,
-                            ColorRole::OnSurfaceVariant,
-                            true,
-                            window,
-                            cx,
-                        )),
-                ),
-        );
+                    )
+                    .child(
+                        Button::tonal(
+                            "sight-detail-rename-save",
+                            rust_i18n::t!("manage.rename_save_btn").into_owned(),
+                        )
+                        .size(ControlSize::Small)
+                        .height(px(DETAIL_RENAME_ROW_HEIGHT_PX))
+                        .disabled(!can_rename)
+                        .loading(sess.renaming)
+                        .on_activate(move |window, cx| on_rename(window, cx)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap(px(8.))
+                    .child(tonal_pill(
+                        &format_bytes(sess.byte_size),
+                        ColorRole::SurfaceContainerHigh,
+                        ColorRole::OnSurfaceVariant,
+                        true,
+                        window,
+                        cx,
+                    )),
+            ),
+    );
 
     // Optional missing `matchExpClass` warning for bare `.blk` sights targeting `all_tanks`
     if sess.bare_has_all_tanks() && sess.details.missing_match_exp_class_count > 0 {
@@ -340,18 +345,18 @@ fn render_body(
             }),
     );
 
-    // Search input (compact, magnifying glass leading icon, no floating label)
-    target_section = target_section.child(
-        TextField::outlined(
-            "sight-detail-target-search",
-            rust_i18n::t!("manage.sight_detail.targets_title").into_owned(),
-            search_input,
-        )
-        .show_label(false)
-        .leading(symbol_icon(Symbol::SEARCH).size(px(18.)))
-        .placeholder(rust_i18n::t!("manage.sight_detail.targets_search_placeholder").into_owned())
-        .clearable(true),
-    );
+    // Search input (fixed-height pill search box, zero stretching when typing)
+    target_section = target_section.child(render_toolbar_search_field(
+        "sight-detail-target-search",
+        "sight-detail-target-search-clear",
+        rust_i18n::t!("manage.sight_detail.targets_title").into_owned(),
+        rust_i18n::t!("manage.sight_detail.targets_search_placeholder").into_owned(),
+        search_input,
+        TOOLBAR_CONTROL_HEIGHT_PX,
+        None,
+        window,
+        cx,
+    ));
 
     // Search-engine-style dropdown list directly under the search box when user types a query
     if has_query {

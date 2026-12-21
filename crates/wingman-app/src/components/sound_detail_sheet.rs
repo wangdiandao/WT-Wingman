@@ -24,7 +24,7 @@ use gpui_material::{
 use gpui_material_symbols::Symbol;
 use wingman_core::{SoundViewItem, SoundsSlice};
 
-use crate::components::tonal_pill;
+use crate::components::{DETAIL_RENAME_ROW_HEIGHT_PX, tonal_pill};
 use crate::icons::symbol_icon;
 use crate::store::format_bytes;
 use crate::theme::role_color;
@@ -200,7 +200,7 @@ fn render_sound_detail_body(
                     div()
                         .w_full()
                         .flex()
-                        .items_end()
+                        .items_center()
                         .gap(px(8.))
                         .child(
                             div().flex_1().min_w_0().child(
@@ -209,6 +209,7 @@ fn render_sound_detail_body(
                                     rust_i18n::t!("manage.rename_label").into_owned(),
                                     rename_input,
                                 )
+                                .min_height(px(DETAIL_RENAME_ROW_HEIGHT_PX))
                                 .clearable(false),
                             ),
                         )
@@ -218,6 +219,7 @@ fn render_sound_detail_body(
                                 rust_i18n::t!("manage.rename_save_btn").into_owned(),
                             )
                             .size(ControlSize::Small)
+                            .height(px(DETAIL_RENAME_ROW_HEIGHT_PX))
                             .disabled(!can_rename)
                             .loading(sess.renaming)
                             .on_activate(move |window, cx| on_rename(window, cx)),

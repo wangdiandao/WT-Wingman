@@ -9,9 +9,10 @@ use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, AppContext, AsyncWindowContext, Bounds, Context, Entity, ExternalPaths,
-    InteractiveElement, IntoElement, ParentElement, PathPromptOptions, Render, ScrollHandle,
-    SharedString, Styled, Subscription, Task, Window, WindowBounds, WindowOptions, div, px, size,
+    App, AppContext, AsyncWindowContext, Bounds, Context, Entity, ExternalPaths, FocusHandle,
+    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, PathPromptOptions, Render,
+    ScrollHandle, SharedString, Styled, Subscription, Task, Window, WindowBounds, WindowOptions,
+    div, px, size,
 };
 use gpui_material::foundation::{animate, current_material_theme, set_material_theme};
 use gpui_material::theme::{ColorRole, LogicalEdges, MotionKind, MotionSpeed};
@@ -88,6 +89,7 @@ enum CreatePlaysetOrigin {
 /// global playset & deletion dialogs, import confirmation side sheet, and [`SnackbarHost`].
 pub struct AppShell {
     store: Entity<AppStore>,
+    focus_handle: FocusHandle,
     route: SidebarRoute,
     sidebar_expanded: bool,
     home: Entity<HomeView>,
@@ -464,6 +466,7 @@ impl AppShell {
 
         Self {
             store,
+            focus_handle: cx.focus_handle(),
             route: SidebarRoute::Home,
             sidebar_expanded: true,
             home,
@@ -2075,11 +2078,29 @@ impl Render for AppShell {
 
         div()
             .id("wingman-root-drop-zone")
+            .track_focus(&self.focus_handle)
             .size_full()
             .relative()
             .flex()
             .flex_col()
             .bg(role_color(ColorRole::Surface, window, cx))
+            .on_key_down(cx.listener(|shell, event: &KeyDownEvent, _, cx| {
+                let mods = &event.keystroke.modifiers;
+                if mods.control && !mods.alt && !mods.shift && !mods.platform {
+                    let target = match event.keystroke.key.as_str() {
+                        "1" => Some(SidebarRoute::Home),
+                        "2" => Some(SidebarRoute::Manage),
+                        "3" => Some(SidebarRoute::Settings),
+                        _ => None,
+                    };
+                    if let Some(route) = target
+                        && shell.route != route
+                    {
+                        shell.route = route;
+                        cx.notify();
+                    }
+                }
+            }))
             .can_drop(|any, _, _| any.is::<ExternalPaths>())
             .on_drag_move::<ExternalPaths>(cx.listener(|shell, _, _, cx| {
                 if !shell.dragging_external_paths {

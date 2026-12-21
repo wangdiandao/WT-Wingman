@@ -29,7 +29,7 @@ use wingman_mods::{
     inspect_sight_record, inspect_skin_record, is_sound_version_stale, normalize_sight_scope,
     patch_sight_dir_match_exp_class, reconcile_playset, scan_and_adopt_sound_mods,
     scan_and_adopt_user_missions, scan_and_adopt_user_sights, scan_and_adopt_user_skins,
-    set_skin_preview_image, sniff_path, unique_skin_deploy_folder_name,
+    sniff_path, unique_skin_deploy_folder_name,
 };
 use wingman_sys::{ProcessChecker, SystemProcessChecker, open_path, reveal_in_file_explorer};
 
@@ -773,23 +773,6 @@ impl<P: ProcessChecker> WingmanCore<P> {
             None
         };
         Ok((report, reconcile))
-    }
-
-    /// Copies a custom cover image into a managed skin's folder as `preview.<ext>`.
-    pub fn set_skin_preview_image(
-        &mut self,
-        skin_id: &str,
-        image_path: &Path,
-    ) -> Result<PathBuf, CoreError> {
-        let skin = self
-            .store
-            .library
-            .get_skin(skin_id)
-            .cloned()
-            .ok_or_else(|| CoreError::ModNotFound(skin_id.to_string()))?;
-        let dest = set_skin_preview_image(&skin, image_path)?;
-        self.rebuild_snapshot();
-        Ok(dest)
     }
 
     /// Marks a sound mod as verified compatible with the currently detected War Thunder client
@@ -2640,6 +2623,12 @@ fn build_snapshot(
         items: mission_items,
     });
 
+    let library_same_volume = store
+        .local
+        .game_dir
+        .as_deref()
+        .and_then(|game| wingman_sys::is_same_volume(&store.local.backup_dir, game).ok());
+
     let settings = Arc::new(SettingsSlice {
         settings: store.app_settings(),
         data_root: store.paths().root().to_path_buf(),
@@ -2647,6 +2636,7 @@ fn build_snapshot(
         backups_dir: backups_dir_for(&store.local.backup_dir),
         discovered_installations: discovered_installations.to_vec(),
         notices: store.notices().to_vec(),
+        library_same_volume,
     });
 
     AppSnapshot {
