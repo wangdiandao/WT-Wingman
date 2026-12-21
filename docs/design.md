@@ -67,7 +67,7 @@ Priority levels:
 | Modern per-account UID & legacy `UserSights` dual-path deployment | **P0** | Discover and deploy cleanly to modern `<Documents>\My Games\WarThunder\Saves\<UID>\production\UserSights` alongside legacy `<WT_ROOT>/UserSights/` without orphaned files |
 | Native 2D GPUI Canvas reticle preview | **P1** | Lightweight Canvas renderer parsing `drawLines`, `drawCircles`, `drawTexts`, and rangefinder ticks from `.blk` |
 | Structured `.blk` sight parameter inspector & raw `.blk` quick edit | **P1** | Adjust common parameters (font size, line thickness, crosshair colors) or inspect raw `.blk` in a `SideSheet` |
-| Sight detail drawer (target directory browser, `.blk` list, bare-sight scope & `matchExpClass` patch) | **P1** | Clicking a sight card opens a scoped floating `SideSheet`: structured packs show read-only real target directories (searchable when covering many vehicles) and `.blk` files; bare `.blk` sights allow switching `all_tanks` vs. specific vehicle IDs and one-click `matchExpClass` patching without maintaining a static vehicle database or touching `global.blk` (per-vehicle / nation-rank preset assignment stays in War Thunder's built-in Sight Settings) |
+| Sight detail drawer (fuzzy search dropdown + clickable translated vehicle pills, bare-sight `matchExpClass` patch) | **P1** | Clicking a sight card opens a docked `SideSheet` (`SheetPlacement::Docked`): fuzzy search by localized name or vehicle ID shows a dropdown restricted to supported targets (the pack's own subdirectories for structured packs, or `all_tanks` + local `lang/units.csv` for bare `.blk` sights); clicking a suggestion applies immediately and renders a removable translated capsule below; bare `.blk` sights also auto-patch/offer one-click `matchExpClass` repair without maintaining a static vehicle DB, touching `global.blk`, or rendering file lists |
 | Full visual CAD reticle designer | **Drop** | Specialized niche authoring tool; focus on previewing, parameter tweaking, and deployment |
 
 ### 5. Custom Localization (`lang/`)
@@ -89,7 +89,7 @@ Priority levels:
 | Import custom hangar archives (`.zip` / `.rar` incl. RAR5 / `.7z`), raw folders, or standalone hangar `.blk` files | **P0** | First-class `BlkKind::Hangar` detection capturing entry `<hangar>.blk`, optional sibling hangar mission `.blk`, and optional `content/pkg_local/` custom map/assets; unwraps redundant wrapper folders into `library/hangars/` |
 | **Single-active (mutually exclusive) hangar per Playset + lossless `config.blk` root `hangarBlk`** | **P0** | At most **1 hangar active** per Playset (enabling another switches cleanly); sets `config.blk` root `hangarBlk:t="<hangar>.blk"`, and cleanly removes all ledger-tracked hangar files + `hangarBlk` on disable or Vanilla rollback |
 | Ledger-tracked root `.blk` and `content/pkg_local/` asset deployment | **P0** | Every deployed hangar `.blk` and custom asset under `<WT_ROOT>/` is recorded in the deployment ledger so untracked game or user files are never overwritten |
-| Hangar detail drawer (entry `.blk`, bundled mission `.blk`, custom `content/` flag, file count, disk size, reveal in Explorer) | **P1** | Floating `SideSheet` surfacing strictly real file metadata |
+| Hangar detail drawer (entry `.blk`, bundled mission `.blk`, custom `content/` flag & overlap warning, reveal in Explorer) | **P1** | Docked `SideSheet` surfacing core metadata and path-overlap warnings without file list clutter |
 | Built-in 3D CDK hangar map editor | **Drop** | Specialized War Thunder CDK authoring tool; WT-Wingman focuses on safe ingestion, single-active switching, and clean rollback |
 
 ### 7. User Missions & Test Drives (`UserMissions/`)
@@ -98,7 +98,7 @@ Priority levels:
 | :--- | :---: | :--- |
 | Import user mission & test-drive archives (`.zip` / `.rar` / `.7z`), raw folders, or standalone mission `.blk` files | **P0** | First-class `BlkKind::Mission` detection capturing mission `*.blk`s (including multi-BLK test drives such as TankPolygon), bundled `usr_*.csv` mission localization, and optional `content/` assets; unwraps outer `UserMissions/` folders cleanly into `library/missions/` |
 | **Multi-enable per Playset + ledger-tracked deployment to `UserMissions/`** | **P0** | Enable multiple missions/test drives simultaneously per Playset into `<WT_ROOT>/UserMissions/` (plus any bundled `<WT_ROOT>/content/`); disabling or entering Vanilla removes only ledger-tracked files without touching player private missions |
-| Mission detail drawer (mission `.blk` list, `usr_*.csv` & custom `content/` badges, file count, disk size, reveal in Explorer) | **P1** | Floating `SideSheet` surfacing strictly real file metadata |
+| Mission detail drawer (`usr_*.csv` & custom `content/` badges, path-overlap warning, reveal in Explorer) | **P1** | Docked `SideSheet` surfacing core metadata and path-overlap warnings without file list clutter |
 | Built-in CDK Mission Editor | **Drop** | Specialized CDK authoring workflow outside a mod manager's scope |
 
 ### 8. Settings & Maintenance
@@ -129,7 +129,7 @@ Priority levels:
     - Paths, deployment strategy, and language options → inline segmented rows (`ListSection`, `SwitchTile`, `ChoiceTile`).
     - Startup recovery or stale `lang/` base → native `Banner` (game-running status is reflected cleanly by the Home Hero Card's tonal color rather than a warning banner, while blocked write attempts surface a bottom-right floating `Snackbar`).
     - Instant confirmations and peripheral errors → bottom-right absolute-positioned floating `Snackbar` (outside normal flex flow so showing/hiding causes zero layout shift to the sidebar or page content).
-    - Mod details, `.blk`/reticle previews, kill-message/CSV editors, conflict resolvers, and multi-variant import review → floating rounded modal `SideSheet` (`SheetPlacement::Floating`).
+    - Mod details, sight vehicle target picker, kill-message/CSV editors, conflict resolvers, and multi-variant import review → edge-docked modal `SideSheet` (`SheetPlacement::Docked`).
     - Destructive confirmations (remove from library, delete Playset, restore `config.blk`) → `ConfirmDialog`.
     - Empty states → borderless `EmptyView` with `SoftBurst` icon container, primary CTA, and drag-and-drop target.
 - **Strict real-data-only principle (Zero Fake Data)**: Every control binds directly to `wingman-core` domain snapshot slices and `AppCommand` dispatches. **Cards display only fields actually extractable from real game/archive files** — never fabricate author, game version, or description fields when absent.

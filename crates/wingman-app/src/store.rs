@@ -4,6 +4,7 @@
 //! thread via GPUI's background executor while every view renders strictly from immutable
 //! domain-sliced [`AppSnapshot`] projections.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -751,6 +752,39 @@ pub fn update_sight_scope_on_core(
         c.update_sight_scope(sight_id, scope, auto_add_match_exp_class)
             .map_err(Box::new)
     })
+}
+
+/// Updates the applied target vehicles/directories for a managed sight via
+/// [`WingmanCore::update_sight_targets`].
+pub fn update_sight_targets_on_core(
+    core: &Arc<Mutex<AppCore>>,
+    sight_id: &str,
+    targets: Option<Vec<String>>,
+    auto_add_match_exp_class: bool,
+) -> (StoreResult<Option<ReconcileReport>>, AppSnapshot) {
+    lock_and_run(core, |c| {
+        c.update_sight_targets(sight_id, targets, auto_add_match_exp_class)
+            .map_err(Box::new)
+    })
+}
+
+/// Resolves a War Thunder vehicle/target ID into its localized display name using the live
+/// `units.csv` map (`all_tanks` -> localized "All vehicles", falling back to raw ID only when
+/// no translation is available).
+pub fn localized_vehicle_name(
+    vehicle_names: &BTreeMap<String, String>,
+    vehicle_id: &str,
+) -> String {
+    if vehicle_id.eq_ignore_ascii_case("all_tanks") {
+        return rust_i18n::t!("import.sight_scope_all").into_owned();
+    }
+    let lower = vehicle_id.to_ascii_lowercase();
+    vehicle_names
+        .get(&lower)
+        .or_else(|| vehicle_names.get(&lower.replace('-', "_")))
+        .or_else(|| vehicle_names.get(&lower.replace('_', "-")))
+        .cloned()
+        .unwrap_or_else(|| vehicle_id.to_owned())
 }
 
 /// Patches missing `matchExpClass` entries on a bare sight via

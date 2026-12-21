@@ -141,7 +141,7 @@ pub fn render_sound_detail_sheet(
     )
     .edge(SheetEdge::End)
     .mode(SheetMode::Modal)
-    .placement(SheetPlacement::Detached)
+    .placement(SheetPlacement::Docked)
     .extent(px(450.))
     .max_width(px(480.))
     .show_close(true)
@@ -296,6 +296,14 @@ fn render_sound_detail_body(
         let (status_label, status_bg, status_fg) = if is_disabled {
             (
                 rust_i18n::t!("manage.sound_detail.bank_disabled").into_owned(),
+                ColorRole::SurfaceContainerHigh,
+                ColorRole::OnSurfaceVariant,
+            )
+        } else if !item.enabled {
+            // Disabled sound packs do not participate in the active conflict graph and must never
+            // claim to be overridden by an enabled pack.
+            (
+                rust_i18n::t!("manage.filter.disabled").into_owned(),
                 ColorRole::SurfaceContainerHigh,
                 ColorRole::OnSurfaceVariant,
             )
@@ -538,7 +546,7 @@ pub fn render_effective_banks_sheet(
     )
     .edge(SheetEdge::End)
     .mode(SheetMode::Modal)
-    .placement(SheetPlacement::Detached)
+    .placement(SheetPlacement::Docked)
     .extent(px(450.))
     .max_width(px(480.))
     .show_close(true)

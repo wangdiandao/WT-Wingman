@@ -1364,6 +1364,124 @@ impl<P: ProcessChecker> WingmanCore<P> {
         }
     }
 
+    /// Updates the applied target vehicles/directories for a managed custom sight — supporting
+    /// BOTH structured `UserSights/<target>/` packs (restricting deployment to a subset of the
+    /// pack's own supported subdirectories, or `None` for all supported subdirectories) AND bare
+    /// `.blk` sights (applying `all_tanks` and/or specific vehicle IDs, including an empty list).
+    ///
+    /// When a bare `.blk` sight includes `"all_tanks"` and `auto_add_match_exp_class` is `true`,
+    /// missing `matchExpClass` entries are losslessly patched automatically.
+    pub fn update_sight_targets(
+        &mut self,
+        sight_id: &str,
+        targets: Option<Vec<String>>,
+        auto_add_match_exp_class: bool,
+    ) -> Result<Option<ReconcileReport>, CoreError> {
+        let (stored_path, details) = {
+            let sight = self
+                .store
+                .library
+                .get_sight(sight_id)
+                .ok_or_else(|| CoreError::ModNotFound(sight_id.to_string()))?;
+            let details = inspect_sight_record(sight)?;
+            (sight.stored_path.clone(), details)
+        };
+
+        let enabled_in_active = self
+            .store
+            .syncable
+            .active_playset()
+            .is_some_and(|ps| ps.is_mod_enabled(ModKind::Sight, sight_id));
+        if enabled_in_active {
+            self.ensure_game_not_running()?;
+        }
+
+        let mut updated_bytes = None;
+        if details.has_subdir_layout {
+            let supported: BTreeMap<String, String> = details
+                .target_dirs
+                .iter()
+                .map(|dir| (dir.to_ascii_lowercase(), dir.clone()))
+                .collect();
+            let filtered = targets.map(|list| {
+                let mut seen = BTreeSet::new();
+                let mut out = Vec::new();
+                for item in list {
+                    let key = item.trim().to_ascii_lowercase();
+                    if let Some(canonical) = supported.get(&key)
+                        && seen.insert(key)
+                    {
+                        out.push(canonical.clone());
+                    }
+                }
+                out
+            });
+            let sight = self
+                .store
+                .library
+                .get_sight_mut(sight_id)
+                .ok_or_else(|| CoreError::ModNotFound(sight_id.to_string()))?;
+            sight.selected_targets = filtered;
+        } else {
+            let mut seen = BTreeSet::new();
+            let mut cleaned = Vec::new();
+            if let Some(list) = targets {
+                for item in list {
+                    let trimmed = item.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let key = trimmed.to_ascii_lowercase();
+                    if seen.insert(key.clone()) {
+                        if key == "all_tanks" {
+                            cleaned.push("all_tanks".to_owned());
+                        } else {
+                            cleaned.push(trimmed.to_owned());
+                        }
+                    }
+                }
+            } else {
+                cleaned.push("all_tanks".to_owned());
+            }
+
+            let includes_all_tanks = cleaned.iter().any(|t| t.eq_ignore_ascii_case("all_tanks"));
+            if includes_all_tanks && auto_add_match_exp_class {
+                updated_bytes = Some(patch_sight_dir_match_exp_class(&stored_path)?.total_bytes);
+            }
+
+            let next_scope = if cleaned.len() == 1 && includes_all_tanks {
+                SightScope::AllTanks
+            } else {
+                SightScope::Vehicles(cleaned)
+            };
+            let sight = self
+                .store
+                .library
+                .get_sight_mut(sight_id)
+                .ok_or_else(|| CoreError::ModNotFound(sight_id.to_string()))?;
+            sight.scope = next_scope;
+            sight.selected_targets = None;
+            if let Some(bytes) = updated_bytes {
+                sight.byte_size = bytes;
+            }
+        }
+
+        self.store.save_library()?;
+        if enabled_in_active {
+            if updated_bytes.is_some() {
+                for entry in &mut self.store.ledger.entries {
+                    if entry.mod_id == sight_id {
+                        entry.source_mtime_secs = None;
+                    }
+                }
+            }
+            self.reconcile_if_game_configured()
+        } else {
+            self.rebuild_snapshot();
+            Ok(None)
+        }
+    }
+
     /// Losslessly patches missing `matchExpClass` declarations on flat `.blk` files belonging to a
     /// bare custom sight, updates its library metadata, and reconciles `UserSights` if active.
     pub fn patch_sight_match_exp_class(
@@ -1557,15 +1675,37 @@ fn build_snapshot(
 
     // Skins slice (projected for viewed_ps)
     let lang = store.syncable.language;
+    let active_vehicle_names: Arc<BTreeMap<String, String>> = Arc::new(
+        vehicle_names
+            .iter()
+            .filter_map(|(id, (zh, en))| {
+                let label = match lang {
+                    Language::ZhCn => zh.as_ref().or(en.as_ref()),
+                    Language::EnUs => en.as_ref().or(zh.as_ref()),
+                }?;
+                Some((id.clone(), label.clone()))
+            })
+            .collect(),
+    );
+
     let skin_items: Vec<SkinViewItem> = store
         .library
         .skins
         .iter()
         .map(|rec| {
+            let mut seen = BTreeSet::new();
             let vehicle_display_names: Vec<String> = rec
                 .vehicle_ids
                 .iter()
-                .filter_map(|vid| resolve_vehicle_display_name(vehicle_names, vid, lang))
+                .filter_map(|vid| {
+                    let display = resolve_vehicle_display_name(vehicle_names, vid, lang)
+                        .unwrap_or_else(|| vid.clone());
+                    if seen.insert(display.to_ascii_lowercase()) {
+                        Some(display)
+                    } else {
+                        None
+                    }
+                })
                 .collect();
             SkinViewItem {
                 enabled: enabled_skins_set.contains(rec.id.as_str()),
@@ -1778,6 +1918,7 @@ fn build_snapshot(
         deployed_entry_count: store.ledger.entries.len(),
         discovered_user_sights: discovered_user_sights.to_vec(),
         active_user_sights_dir,
+        vehicle_names: active_vehicle_names,
     });
 
     let skins = Arc::new(SkinsSlice {
@@ -1862,13 +2003,26 @@ fn load_vehicle_names_from_lang(game_dir: &Path) -> VehicleNameCache {
         return VehicleNameCache::new();
     }
 
-    let mut out = VehicleNameCache::new();
+    // Track per-stem priority (`_shop` = 4 > `_0` = 3 > `_1` = 2 > `_2` = 1) so the cleanest
+    // hangar/shop localized name always wins while still covering units that omit `_shop`.
+    #[derive(Default)]
+    struct BestVehicleName {
+        zh_prio: u8,
+        zh: Option<String>,
+        en_prio: u8,
+        en: Option<String>,
+    }
+    let mut best: BTreeMap<String, BestVehicleName> = BTreeMap::new();
     for row in &table.rows {
         let key = row.key();
-        let (vehicle_id, is_shop) = if let Some(stem) = key.strip_suffix("_shop") {
-            (stem, true)
+        let (vehicle_id, prio) = if let Some(stem) = key.strip_suffix("_shop") {
+            (stem, 4u8)
         } else if let Some(stem) = key.strip_suffix("_0") {
-            (stem, false)
+            (stem, 3u8)
+        } else if let Some(stem) = key.strip_suffix("_1") {
+            (stem, 2u8)
+        } else if let Some(stem) = key.strip_suffix("_2") {
+            (stem, 1u8)
         } else {
             continue;
         };
@@ -1887,15 +2041,21 @@ fn load_vehicle_names_from_lang(game_dir: &Path) -> VehicleNameCache {
             continue;
         }
         let lower_id = vehicle_id.to_ascii_lowercase();
-        let entry = out.entry(lower_id).or_insert((None, None));
-        if (is_shop || entry.0.is_none()) && zh.is_some() {
-            entry.0 = zh;
+        let entry = best.entry(lower_id).or_default();
+        if let Some(zh_val) = zh
+            && prio > entry.zh_prio
+        {
+            entry.zh_prio = prio;
+            entry.zh = Some(zh_val);
         }
-        if (is_shop || entry.1.is_none()) && en.is_some() {
-            entry.1 = en;
+        if let Some(en_val) = en
+            && prio > entry.en_prio
+        {
+            entry.en_prio = prio;
+            entry.en = Some(en_val);
         }
     }
-    out
+    best.into_iter().map(|(k, v)| (k, (v.zh, v.en))).collect()
 }
 
 fn clean_csv_display_name(raw: &str) -> String {
@@ -1907,10 +2067,14 @@ fn resolve_vehicle_display_name(
     vehicle_id: &str,
     lang: Language,
 ) -> Option<String> {
-    let (zh, en) = cache.get(&vehicle_id.to_ascii_lowercase())?;
+    let lower = vehicle_id.to_ascii_lowercase();
+    let entry = cache
+        .get(&lower)
+        .or_else(|| cache.get(&lower.replace('-', "_")))
+        .or_else(|| cache.get(&lower.replace('_', "-")))?;
     match lang {
-        Language::ZhCn => zh.clone().or_else(|| en.clone()),
-        Language::EnUs => en.clone().or_else(|| zh.clone()),
+        Language::ZhCn => entry.0.clone().or_else(|| entry.1.clone()),
+        Language::EnUs => entry.1.clone().or_else(|| entry.0.clone()),
     }
 }
 

@@ -55,7 +55,7 @@ use crate::store::{
     format_core_error, inspect_hangar_on_core, inspect_mission_on_core, inspect_sight_on_core,
     inspect_skin_on_core, mark_sound_verified_on_core, patch_sight_match_exp_class_on_core,
     rename_mod_on_core, set_skin_preview_on_core, set_sound_bank_disabled_on_core,
-    update_sight_scope_on_core,
+    update_sight_targets_on_core,
 };
 use crate::theme::role_color;
 
@@ -362,11 +362,10 @@ pub struct ManageView {
     search_input: Entity<TextFieldState>,
     detail_rename_input: Entity<TextFieldState>,
 
-    // Scoped floating Sight Detail SideSheet state (strictly owned by ManageView)
+    // Scoped docked Sight Detail SideSheet state (strictly owned by ManageView)
     sight_detail_sheet: Entity<DialogState>,
     sight_detail_scroll: ScrollHandle,
     sight_detail_search_input: Entity<TextFieldState>,
-    sight_detail_vehicles_input: Entity<TextFieldState>,
     sight_detail_session: Option<SightDetailSession>,
 
     // Scoped floating Skin Detail SideSheet state
@@ -402,7 +401,6 @@ impl ManageView {
         let detail_rename_input = cx.new(|cx| TextFieldState::new(window, cx));
         let sight_detail_sheet = cx.new(DialogState::new);
         let sight_detail_search_input = cx.new(|cx| TextFieldState::new(window, cx));
-        let sight_detail_vehicles_input = cx.new(|cx| TextFieldState::new(window, cx));
         let skin_detail_sheet = cx.new(DialogState::new);
         let sound_detail_sheet = cx.new(DialogState::new);
         let sound_effective_sheet = cx.new(DialogState::new);
@@ -436,15 +434,6 @@ impl ManageView {
                     }
                 },
             ),
-            cx.subscribe_in(
-                &sight_detail_vehicles_input,
-                window,
-                |_this, _, event: &TextFieldEvent, _, cx| {
-                    if matches!(event, TextFieldEvent::Change) {
-                        cx.notify();
-                    }
-                },
-            ),
         ];
 
         Self {
@@ -469,7 +458,6 @@ impl ManageView {
             sight_detail_sheet,
             sight_detail_scroll: ScrollHandle::new(),
             sight_detail_search_input,
-            sight_detail_vehicles_input,
             sight_detail_session: None,
             skin_detail_sheet,
             skin_detail_scroll: ScrollHandle::new(),
@@ -539,15 +527,11 @@ impl ManageView {
                     view.close_all_detail_sheets(window, cx);
                     let session = SightDetailSession::from_record(&record, details);
                     let init_name = session.display_name.clone();
-                    let init_vehicles = session.initial_vehicles.clone();
                     view.detail_rename_input.update(cx, |input, cx| {
                         input.set_value(init_name, window, cx);
                     });
                     view.sight_detail_search_input.update(cx, |input, cx| {
                         input.set_value("", window, cx);
-                    });
-                    view.sight_detail_vehicles_input.update(cx, |input, cx| {
-                        input.set_value(init_vehicles, window, cx);
                     });
                     view.sight_detail_session = Some(session);
                     view.sight_detail_sheet
@@ -562,53 +546,61 @@ impl ManageView {
         .detach();
     }
 
-    fn save_sight_detail_scope(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let vehicles_raw = self
-            .sight_detail_vehicles_input
-            .read(cx)
-            .value()
-            .to_string();
+    fn apply_sight_targets_change(
+        &mut self,
+        next_targets: Option<Vec<String>>,
+        clear_search: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(sess) = self.sight_detail_session.as_mut() else {
             return;
         };
-        if sess.saving || sess.details.has_subdir_layout {
+        if sess.saving {
             return;
         }
-        let Some(next_scope) = sess.resolve_scope(&vehicles_raw) else {
-            return;
-        };
         let sight_id = sess.sight_id.clone();
-        let display_name = sess.display_name.clone();
-        let auto_add = sess.edit_all_tanks && sess.auto_add_match_exp_class;
+        let auto_patch_all_tanks = !sess.details.has_subdir_layout
+            && next_targets
+                .as_ref()
+                .is_some_and(|list| list.iter().any(|t| t.eq_ignore_ascii_case("all_tanks")));
         sess.saving = true;
+        if clear_search {
+            self.sight_detail_search_input.update(cx, |input, cx| {
+                input.set_value("", window, cx);
+            });
+        }
         cx.notify();
 
         let core = self.store.read(cx).core_handle();
         let store = self.store.clone();
         let on_toast = Rc::clone(&self.callbacks.on_toast);
+        let targets_for_bg = next_targets.clone();
 
         cx.spawn_in(window, async move |weak, cx| {
-            let (res, snap) =
-                cx.background_executor()
-                    .spawn(async move {
-                        update_sight_scope_on_core(&core, &sight_id, next_scope, auto_add)
-                    })
-                    .await;
+            let (res, snap) = cx
+                .background_executor()
+                .spawn(async move {
+                    update_sight_targets_on_core(
+                        &core,
+                        &sight_id,
+                        targets_for_bg,
+                        auto_patch_all_tanks,
+                    )
+                })
+                .await;
 
             let _ = weak.update_in(cx, |view, window, cx| {
                 store.update(cx, |s, cx| s.apply_snapshot(snap, cx));
                 match res {
                     Ok(_) => {
-                        view.sight_detail_session = None;
-                        view.sight_detail_sheet
-                            .update(cx, |d, cx| d.close(window, cx));
-                        on_toast(
-                            rust_i18n::t!("manage.sight_detail.saved_toast", name = display_name)
-                                .into_owned()
-                                .into(),
-                            window,
-                            cx,
-                        );
+                        if let Some(s) = view.sight_detail_session.as_mut() {
+                            s.saving = false;
+                            s.applied_targets = next_targets;
+                            if auto_patch_all_tanks {
+                                s.details.missing_match_exp_class_count = 0;
+                            }
+                        }
                     }
                     Err(err) => {
                         if let Some(s) = view.sight_detail_session.as_mut() {
@@ -621,6 +613,49 @@ impl ManageView {
             });
         })
         .detach();
+    }
+
+    fn add_sight_target(&mut self, target_id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(sess) = self.sight_detail_session.as_ref() else {
+            return;
+        };
+        if sess.saving {
+            return;
+        }
+        let next = match &sess.applied_targets {
+            None => vec![target_id],
+            Some(existing) => {
+                let mut list = existing.clone();
+                if !list.iter().any(|t| t.eq_ignore_ascii_case(&target_id)) {
+                    list.push(target_id);
+                }
+                list
+            }
+        };
+        self.apply_sight_targets_change(Some(next), true, window, cx);
+    }
+
+    fn remove_sight_target(
+        &mut self,
+        target_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(sess) = self.sight_detail_session.as_ref() else {
+            return;
+        };
+        if sess.saving {
+            return;
+        }
+        let Some(existing) = &sess.applied_targets else {
+            return;
+        };
+        let next: Vec<String> = existing
+            .iter()
+            .filter(|t| !t.eq_ignore_ascii_case(&target_id))
+            .cloned()
+            .collect();
+        self.apply_sight_targets_change(Some(next), false, window, cx);
     }
 
     fn patch_sight_detail_match(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -652,7 +687,6 @@ impl ManageView {
                             s.saving = false;
                             s.byte_size = patch_report.total_bytes;
                             s.details.missing_match_exp_class_count = 0;
-                            s.auto_add_match_exp_class = false;
                         }
                         let msg = if patch_report.patched_files > 0 {
                             rust_i18n::t!(
@@ -1699,6 +1733,7 @@ impl ManageView {
         card_id: SharedString,
         title: String,
         subtitle: Option<String>,
+        subtitle_monospace: bool,
         badges: Vec<AnyElement>,
         controls: impl IntoElement,
         on_header_click: Option<ManageActionFn>,
@@ -1738,7 +1773,7 @@ impl ManageView {
                 col.child(
                     Text::label_medium(sub)
                         .id(subtitle_id)
-                        .monospace(true)
+                        .monospace(subtitle_monospace)
                         .color(ColorRole::OnSurfaceVariant)
                         .truncate_to_container(),
                 )
@@ -1777,9 +1812,9 @@ impl ManageView {
             .into_any_element()
     }
 
-    /// Skins Card: ONLY real fields (display name, vehicle IDs, byte size, details, reveal,
-    /// delete, switch — no `.blk` file count or extra status clutter). Clicking the header or
-    /// details button opens the scoped Skin Detail `SideSheet`.
+    /// Skins Card: ONLY real fields (display name, localized vehicle names, byte size, details,
+    /// reveal, delete, switch — no `.blk` file count or extra status clutter). Clicking the
+    /// header or details button opens the docked Skin Detail `SideSheet`.
     fn render_skin_card(
         &self,
         item: &SkinViewItem,
@@ -1788,7 +1823,11 @@ impl ManageView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let rec = &item.record;
-        let subtitle = (!rec.vehicle_ids.is_empty()).then(|| rec.vehicle_ids.join(" · "));
+        let subtitle = if !item.vehicle_display_names.is_empty() {
+            Some(item.vehicle_display_names.join(" · "))
+        } else {
+            (!rec.vehicle_ids.is_empty()).then(|| rec.vehicle_ids.join(" · "))
+        };
 
         let badges = vec![
             tonal_pill_with_id(
@@ -1848,6 +1887,7 @@ impl ManageView {
             SharedString::from(format!("skin-card-{}", rec.id)),
             rec.display_name.clone(),
             subtitle,
+            false,
             badges,
             controls,
             Some(on_hdr),
@@ -2123,6 +2163,7 @@ impl ManageView {
             SharedString::from(format!("sight-card-{}", rec.id)),
             rec.display_name.clone(),
             blk_subtitle,
+            true,
             badges,
             controls,
             Some(on_hdr),
@@ -2178,6 +2219,7 @@ impl ManageView {
             SharedString::from(format!("loc-card-{}", rec.id)),
             rec.display_name.clone(),
             None,
+            true,
             badges,
             controls,
             None,
@@ -2257,6 +2299,7 @@ impl ManageView {
             SharedString::from(format!("hangar-card-{}", rec.id)),
             rec.display_name.clone(),
             Some(rec.entry_blk.clone()),
+            true,
             badges,
             controls,
             Some(on_hdr),
@@ -2338,6 +2381,7 @@ impl ManageView {
             SharedString::from(format!("mission-card-{}", rec.id)),
             rec.display_name.clone(),
             blk_subtitle,
+            true,
             badges,
             controls,
             Some(on_hdr),
@@ -3028,25 +3072,35 @@ impl Render for ManageView {
                     });
                 })
             },
-            on_set_all_tanks: {
+            on_add_target: {
                 let weak = weak_detail.clone();
-                Rc::new(move |all_tanks, _, cx| {
+                Rc::new(move |target_id, window, cx| {
                     let _ = weak.update(cx, |view, cx| {
-                        if let Some(sess) = view.sight_detail_session.as_mut() {
-                            sess.edit_all_tanks = all_tanks;
-                            cx.notify();
-                        }
+                        view.add_sight_target(target_id, window, cx);
                     });
                 })
             },
-            on_toggle_auto_match: {
+            on_remove_target: {
                 let weak = weak_detail.clone();
-                Rc::new(move |checked, _, cx| {
+                Rc::new(move |target_id, window, cx| {
                     let _ = weak.update(cx, |view, cx| {
-                        if let Some(sess) = view.sight_detail_session.as_mut() {
-                            sess.auto_add_match_exp_class = checked;
-                            cx.notify();
-                        }
+                        view.remove_sight_target(target_id, window, cx);
+                    });
+                })
+            },
+            on_clear_all_targets: {
+                let weak = weak_detail.clone();
+                Rc::new(move |window, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        view.apply_sight_targets_change(Some(Vec::new()), false, window, cx);
+                    });
+                })
+            },
+            on_apply_all_targets: {
+                let weak = weak_detail.clone();
+                Rc::new(move |window, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        view.apply_sight_targets_change(None, true, window, cx);
                     });
                 })
             },
@@ -3055,14 +3109,6 @@ impl Render for ManageView {
                 Rc::new(move |window, cx| {
                     let _ = weak.update(cx, |view, cx| {
                         view.patch_sight_detail_match(window, cx);
-                    });
-                })
-            },
-            on_save_scope: {
-                let weak = weak_detail.clone();
-                Rc::new(move |window, cx| {
-                    let _ = weak.update(cx, |view, cx| {
-                        view.save_sight_detail_scope(window, cx);
                     });
                 })
             },
@@ -3102,10 +3148,10 @@ impl Render for ManageView {
         let sight_detail_sheet = render_sight_detail_sheet(
             &self.sight_detail_sheet,
             self.sight_detail_session.as_ref(),
+            &ov.vehicle_names,
             sight_detail_locked,
             &self.detail_rename_input,
             &self.sight_detail_search_input,
-            &self.sight_detail_vehicles_input,
             &self.sight_detail_scroll,
             sight_detail_callbacks,
             window,

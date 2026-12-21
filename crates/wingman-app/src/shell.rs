@@ -1873,14 +1873,18 @@ impl Render for AppShell {
             SidebarRoute::Settings => self.settings.clone().into_any_element(),
         };
 
-        let (busy_msg, import_target_playset_name) = {
+        let (busy_msg, import_target_playset_name, vehicle_names) = {
             let store = self.store.read(cx);
             let target_name = if store.is_manage_playset_locked() {
                 None
             } else {
                 store.manage_playset_name().map(str::to_owned)
             };
-            (store.busy_message().map(str::to_owned), target_name)
+            (
+                store.busy_message().map(str::to_owned),
+                target_name,
+                std::sync::Arc::clone(&store.snapshot().overview.vehicle_names),
+            )
         };
 
         let weak_drop = cx.entity().downgrade();
@@ -1993,6 +1997,7 @@ impl Render for AppShell {
             &self.import_sheet_state,
             self.import_session.as_ref(),
             import_target_playset_name.as_deref(),
+            &vehicle_names,
             &self.sight_scope_input,
             &self.import_sheet_scroll,
             sheet_callbacks,

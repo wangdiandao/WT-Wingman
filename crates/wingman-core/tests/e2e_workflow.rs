@@ -1513,6 +1513,29 @@ fn sight_auto_patch_scope_update_and_structured_pack_inspection() {
             .is_err()
     );
     assert!(core.patch_sight_match_exp_class(&pack_id).is_err());
+
+    // Selective target filtering on structured pack: keeps ONLY supported selected subdirs
+    core.update_sight_targets(
+        &pack_id,
+        Some(vec![
+            "germ_leopard_2a7v".into(),
+            "unsupported_vehicle_id".into(),
+        ]),
+        false,
+    )
+    .unwrap();
+    assert!(sights_root.join("germ_leopard_2a7v/leo.blk").is_file());
+    assert!(!sights_root.join("ussr_t_80u/t80.blk").exists());
+
+    // Clear all targets on structured pack -> removes remaining deployed sight file
+    core.update_sight_targets(&pack_id, Some(vec![]), false)
+        .unwrap();
+    assert!(!sights_root.join("germ_leopard_2a7v/leo.blk").exists());
+
+    // Restore all supported targets (`None`) -> redeploys both
+    core.update_sight_targets(&pack_id, None, false).unwrap();
+    assert!(sights_root.join("ussr_t_80u/t80.blk").is_file());
+    assert!(sights_root.join("germ_leopard_2a7v/leo.blk").is_file());
 }
 
 fn make_synthetic_dds_dxt5(width: u32, height: u32) -> Vec<u8> {

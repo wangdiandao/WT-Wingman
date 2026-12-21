@@ -3399,6 +3399,14 @@ fn sight_detail_sheet_inspects_structured_pack_and_edits_bare_sight(cx: &mut Tes
     fs::create_dir_all(wt_root.join("UserSights")).unwrap();
     fs::write(wt_root.join("config.blk"), "sound{\n  enable_mod:b=no\n}\n").unwrap();
     fs::write(wt_root.join("aces.exe"), b"").unwrap();
+    write_file(
+        &wt_root.join("lang/units.csv"),
+        "\"<ID|readonly|noverify>\";\"<English>\";\"<Chinese>\"\r\n\
+         \"ussr_t_80u_shop\";\"T-80U\";\"T-80U\"\r\n\
+         \"germ_leopard_2a7v_shop\";\"Leopard 2A7V\";\"豹 2A7V\"\r\n\
+         \"us_m4a3_75_shop\";\"M4A3 (75) W\";\"M4A3 (75) W\"\r\n"
+            .as_bytes(),
+    );
     let sights_root = wt_root.join("UserSights");
 
     let paths = DataPaths::from_root(temp.path().join("WT-Wingman-Data"));
@@ -3475,7 +3483,8 @@ fn sight_detail_sheet_inspects_structured_pack_and_edits_bare_sight(cx: &mut Tes
         cx.new(|cx| AppShell::new(store_for_window, window, cx))
     });
 
-    // Navigate to Manage -> Sights and open structured pack details.
+    // 1. Structured pack: search dropdown shows ONLY supported vehicles (translated names),
+    //    clicking applies immediately, clicking capsule removes immediately!
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         window.click("sidebar-item-manage", cx);
@@ -3494,22 +3503,59 @@ fn sight_detail_sheet_inspects_structured_pack_and_edits_bare_sight(cx: &mut Tes
 
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
+        assert!(window.try_find("wingman-sight-detail-sheet").is_some());
+        assert!(window.try_find("sight-target-pill-all-supported").is_some());
+        window.click("sight-detail-target-search", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.simulate_input(handle, "豹");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
         assert!(
-            window.try_find("wingman-sight-detail-sheet").is_some(),
-            "expected structured sight detail sheet to open"
+            window
+                .try_find("sight-target-option-germ_leopard_2a7v")
+                .is_some(),
+            "dropdown should show supported vehicle `豹 2A7V`"
         );
         assert!(
-            window.try_find("sight-detail-save").is_none(),
-            "structured pack detail sheet must be read-only without a Save Scope button"
+            window.try_find("sight-target-option-us_m4a3_75").is_none(),
+            "dropdown must NEVER list unsupported vehicles"
         );
+        window.click("sight-target-option-germ_leopard_2a7v", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    assert!(sights_root.join("germ_leopard_2a7v/leo.blk").is_file());
+    assert!(!sights_root.join("ussr_t_80u/t80.blk").exists());
+
+    // Click applied capsule to un-apply it!
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find("sight-target-pill-germ_leopard_2a7v")
+                .is_some()
+        );
+        window.click("sight-target-pill-germ_leopard_2a7v", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(!sights_root.join("germ_leopard_2a7v/leo.blk").exists());
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
         window.click("sight-detail-close", cx);
         window.render_frame(cx);
     })
     .unwrap();
     cx.run_until_parked();
 
-    // Open bare sight details, switch scope from `us_m4a3_75` to `All vehicles` (with default
-    // auto-add `matchExpClass`), and save!
+    // 2. Bare sight: remove `us_m4a3_75` capsule, search & apply `全载具` -> deploys to `all_tanks/`
+    //    AND auto-patches `matchExpClass`!
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         window.click(
@@ -3523,36 +3569,36 @@ fn sight_detail_sheet_inspects_structured_pack_and_edits_bare_sight(cx: &mut Tes
 
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        assert!(
-            window
-                .try_find("sight-detail-missing-match-banner")
-                .is_some(),
-            "bare sight missing matchExpClass must display warning banner"
-        );
-        assert!(
-            window.try_find("sight-detail-patch-match").is_some(),
-            "bare sight missing matchExpClass must offer one-click patch button"
-        );
-        window.click((ElementId::from("sight-detail-scope-all"), "activate"), cx);
+        assert!(window.try_find("sight-target-pill-us_m4a3_75").is_some());
+        window.click("sight-target-pill-us_m4a3_75", cx);
         window.render_frame(cx);
-        assert!(
-            window.try_find("sight-detail-auto-match").is_some(),
-            "switching bare sight to All vehicles must show auto-add matchExpClass checkbox"
-        );
-        window.click("sight-detail-save", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(!sights_root.join("us_m4a3_75/bare_reticle.blk").exists());
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("sight-detail-target-search", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.simulate_input(handle, "全载具");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("sight-target-option-all_tanks").is_some());
+        window.click("sight-target-option-all_tanks", cx);
         window.render_frame(cx);
     })
     .unwrap();
     cx.run_until_parked();
 
-    // Verify reconciliation moved the sight from `us_m4a3_75/` to `all_tanks/` AND patched `matchExpClass`!
-    assert!(!sights_root.join("us_m4a3_75/bare_reticle.blk").exists());
     let deployed_all = sights_root.join("all_tanks/bare_reticle.blk");
     assert!(deployed_all.is_file());
     let content = fs::read_to_string(&deployed_all).unwrap();
     assert!(
         content.contains("matchExpClass") && content.contains("exp_tank:b=yes"),
-        "expected saved all_tanks sight to contain auto-added matchExpClass, got:\n{content}"
+        "expected applied all_tanks sight to auto-patch matchExpClass, got:\n{content}"
     );
 }
 
@@ -3706,6 +3752,21 @@ fn manage_search_and_skin_detail_sheet_fix_extensions_and_rename(cx: &mut TestAp
             window.find("skin-detail-deploy-folder").value(),
             Some("UserSkins/Su27_Azure")
         );
+        // Verify Skin card subtitle shows localized vehicle name (`苏-27`) and Skin Detail hides raw ID & file lists
+        assert_eq!(
+            window
+                .find(SharedString::from(format!("skin-card-{skin1_id}-subtitle")))
+                .value(),
+            Some("苏-27")
+        );
+        for el in window.elements() {
+            for txt in [el.label(), el.value()].into_iter().flatten() {
+                assert!(
+                    txt != "su_27" && !txt.contains("4096×4096"),
+                    "Skin Detail must show translated vehicle names only and no DDS file list; found `{txt}`"
+                );
+            }
+        }
         window.click("skin-detail-fix-ext", cx);
         window.render_frame(cx);
     })
@@ -3750,11 +3811,13 @@ fn sound_detail_sheet_per_bank_toggle_effective_map_and_staleness_verify(cx: &mu
     write_file(&snd1_dir.join("aircraft_gui.bank"), b"ALPHA_BANK");
     let snd2_dir = temp.path().join("PackBeta");
     write_file(&snd2_dir.join("aircraft_gui.bank"), b"BETA_BANK_LONGER");
+    let snd3_dir = temp.path().join("PackDisabled");
+    write_file(&snd3_dir.join("aircraft_gui.bank"), b"DISABLED_BANK");
 
     let paths = DataPaths::from_root(temp.path().join("WT-Wingman-Data"));
     let initial_store = open_idle_store(paths);
 
-    let (store, snd1_id, snd2_id) = cx.update(|cx| {
+    let (store, snd1_id, snd2_id, snd3_id) = cx.update(|cx| {
         gpui_material::init(build_theme(WindowAppearance::Light), cx);
         set_reduce_motion_preference(ReduceMotionPreference::Reduce, cx);
         apply_locale(AppLocale::ZhCn, cx);
@@ -3782,20 +3845,30 @@ fn sound_detail_sheet_per_bank_toggle_effective_map_and_staleness_verify(cx: &mu
             opts.clone(),
         );
         let id1 = r1.unwrap().import_report.imported[0].id().to_owned();
-        let (r2, snap) = commit_import_on_core(
+        let (r2, _) = commit_import_on_core(
             &core,
             &sniff_on_core(&core, &snd2_dir).unwrap(),
             vec![],
             opts,
         );
         let id2 = r2.unwrap().import_report.imported[0].id().to_owned();
+        let (r3, snap) = commit_import_on_core(
+            &core,
+            &sniff_on_core(&core, &snd3_dir).unwrap(),
+            vec![],
+            CommitImportOptions {
+                enable_in_active_playset: false,
+                ..Default::default()
+            },
+        );
+        let id3 = r3.unwrap().import_report.imported[0].id().to_owned();
         entity.update(cx, |s, cx| s.apply_snapshot(snap, cx));
 
-        // Bump WT major.minor version -> both sound packs become stale!
+        // Bump WT major.minor version -> sound packs become stale!
         write_file(&wt_dir.join("content/pkg_main.ver"), b"2.43.0.10\n");
         entity.update(cx, |s, cx| s.refresh_environment(cx));
 
-        (entity, id1, id2)
+        (entity, id1, id2, id3)
     });
 
     let store_for_window = store.clone();
@@ -3861,6 +3934,23 @@ fn sound_detail_sheet_per_bank_toggle_effective_map_and_staleness_verify(cx: &mu
         );
         assert_eq!(sounds.effective_banks.len(), 1);
         assert_eq!(sounds.effective_banks[0].winner_mod_id, snd2_id);
+
+        // Close PackAlpha sheet and inspect DISABLED PackDisabled: must NEVER claim "被 ... 覆盖"!
+        window.click("sound-detail-close", cx);
+        window.render_frame(cx);
+        window.click(
+            SharedString::from(format!("sound-detail-btn-{snd3_id}")),
+            cx,
+        );
+        window.render_frame(cx);
+        for el in window.elements() {
+            for txt in [el.label(), el.value()].into_iter().flatten() {
+                assert!(
+                    !txt.contains("覆盖") && !txt.contains("Overridden"),
+                    "disabled sound mod must never claim to be overridden; found `{txt}`"
+                );
+            }
+        }
     })
     .unwrap();
 }

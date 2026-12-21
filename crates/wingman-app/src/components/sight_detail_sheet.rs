@@ -1,37 +1,36 @@
-//! Floating Material 3 Sight Detail `SideSheet` (`SheetEdge::End`, `SheetMode::Modal`,
-//! `SheetPlacement::Detached`) scoped to [`crate::features::manage::ManageView`].
+//! Docked Material 3 Sight Detail `SideSheet` (`SheetEdge::End`, `SheetMode::Modal`,
+//! `SheetPlacement::Docked`) scoped to [`crate::features::manage::ManageView`].
 //!
-//! - Structured `UserSights/<target>/` packs render their real target directories (with live
-//!   filtering for large multi-vehicle packs) and `.blk` file list read-only.
-//! - Bare `.blk` sights allow switching between `all_tanks` and specific vehicle IDs, plus
-//!   one-click lossless `matchExpClass` patching when missing.
+//! Unified search-dropdown + clickable capsule target selector for both structured
+//! `UserSights/<target>/` packs and bare `.blk` sights:
+//! - Fuzzy search across supported targets (matching both localized `units.csv` names and raw IDs)
+//! - Dropdown shows ONLY supported vehicles using their localized display names; clicking applies immediately
+//! - Currently applied targets render below as clickable capsules (localized names); clicking removes immediately
+//! - Zero file list clutter.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, Entity, InteractiveElement, IntoElement, ParentElement, ScrollHandle,
+    App, Entity, InteractiveElement, IntoElement, ParentElement, Role, ScrollHandle, SharedString,
     StatefulInteractiveElement, Styled, Window, div, px,
 };
 use gpui_material::theme::ColorRole;
 use gpui_material::{
-    Banner, Button, Checkbox, CheckboxState, Chip, ControlSize, DialogCloseReason, DialogState,
-    Divider, Scrollbar, SemanticTone, Sheet, SheetEdge, SheetMode, SheetPlacement, Text, TextField,
-    TextFieldState,
+    Banner, Button, ControlSize, DialogCloseReason, DialogState, Scrollbar, SemanticTone, Sheet,
+    SheetEdge, SheetMode, SheetPlacement, Text, TextField, TextFieldState,
 };
 use gpui_material_symbols::Symbol;
 use wingman_core::{SightDetails, SightRecord, SightScope};
 
 use crate::components::tonal_pill;
 use crate::icons::symbol_icon;
-use crate::store::format_bytes;
+use crate::store::{format_bytes, localized_vehicle_name};
 use crate::theme::role_color;
 
-/// Maximum target directory pills rendered at once inside the detail drawer so multi-thousand-file
-/// packs remain instant.
-const MAX_VISIBLE_TARGETS: usize = 60;
-/// Maximum `.blk` filenames rendered at once inside the detail drawer.
-const MAX_VISIBLE_BLK_FILES: usize = 40;
+/// Maximum dropdown search suggestions rendered simultaneously below the search input.
+const MAX_DROPDOWN_RESULTS: usize = 12;
 
 /// Active Sight Detail inspection/edit session owned locally by `ManageView`.
 #[derive(Debug, Clone)]
@@ -42,67 +41,54 @@ pub struct SightDetailSession {
     pub display_name: String,
     /// Current on-disk byte size of the managed sight directory.
     pub byte_size: u64,
-    /// Authoritative on-disk layout, targets, and `.blk` files.
+    /// Authoritative on-disk layout, supported target directories, and `matchExpClass` state.
     pub details: SightDetails,
-    /// Bare-sight scope editor state (`true` = `all_tanks`, `false` = custom vehicle IDs).
-    pub edit_all_tanks: bool,
-    /// Initial comma-separated vehicle IDs string for the bare-sight text input.
-    pub initial_vehicles: String,
-    /// Whether switching/saving to `all_tanks` should auto-patch missing `matchExpClass`.
-    pub auto_add_match_exp_class: bool,
-    /// `true` while a scope update or `matchExpClass` patch is running in the background.
+    /// Currently applied target IDs:
+    /// - For structured packs: `None` means all supported subdirectories in `details.target_dirs`
+    ///   are applied; `Some(list)` means only those subdirectories are applied.
+    /// - For bare `.blk` sights: always `Some(list)` (e.g. `["all_tanks"]`, `["us_m4a3_75"]`, or `[]`).
+    pub applied_targets: Option<Vec<String>>,
+    /// `true` while a rename, target update, or `matchExpClass` patch is running in the background.
     pub saving: bool,
 }
 
 impl SightDetailSession {
     /// Builds a detail session from a [`SightRecord`] and its freshly inspected [`SightDetails`].
     pub fn from_record(record: &SightRecord, details: SightDetails) -> Self {
-        let (edit_all_tanks, initial_vehicles) = match &record.scope {
-            SightScope::AllTanks => (true, String::new()),
-            SightScope::Vehicles(vs) if vs.is_empty() => (true, String::new()),
-            SightScope::Vehicles(vs) => (false, vs.join(", ")),
+        let applied_targets = if details.has_subdir_layout {
+            record.selected_targets.clone()
+        } else {
+            let list = match &record.scope {
+                SightScope::AllTanks => vec!["all_tanks".to_owned()],
+                SightScope::Vehicles(vs) => vs.clone(),
+            };
+            Some(list)
         };
-        let auto_add_match_exp_class = details.missing_match_exp_class_count > 0;
 
         Self {
             sight_id: record.id.clone(),
             display_name: record.display_name.clone(),
             byte_size: record.byte_size,
             details,
-            edit_all_tanks,
-            initial_vehicles,
-            auto_add_match_exp_class,
+            applied_targets,
             saving: false,
         }
     }
 
-    /// Resolves the edited [`SightScope`] for a bare sight from the UI controls.
-    pub fn resolve_scope(&self, custom_vehicles_raw: &str) -> Option<SightScope> {
-        if self.details.has_subdir_layout {
-            return None;
-        }
-        if self.edit_all_tanks {
-            Some(SightScope::AllTanks)
-        } else {
-            let vehicles: Vec<String> = custom_vehicles_raw
-                .split([',', ';', '\n'])
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .collect();
-            if vehicles.is_empty() {
-                None
-            } else {
-                Some(SightScope::Vehicles(vehicles))
-            }
-        }
+    /// Returns whether `"all_tanks"` is currently applied on a bare `.blk` sight.
+    pub fn bare_has_all_tanks(&self) -> bool {
+        !self.details.has_subdir_layout
+            && self
+                .applied_targets
+                .as_ref()
+                .is_some_and(|list| list.iter().any(|t| t.eq_ignore_ascii_case("all_tanks")))
     }
 }
 
 /// Action callback taking no payload.
 pub type DetailActionFn = Rc<dyn Fn(&mut Window, &mut App)>;
-/// Callback taking a boolean state change.
-pub type DetailBoolFn = Rc<dyn Fn(bool, &mut Window, &mut App)>;
+/// Callback taking a target ID string (vehicle ID or `"all_tanks"`).
+pub type DetailTargetFn = Rc<dyn Fn(String, &mut Window, &mut App)>;
 /// Callback invoked when the detail sheet closes.
 pub type DetailClosedFn = Rc<dyn Fn(DialogCloseReason, &mut Window, &mut App)>;
 
@@ -111,14 +97,16 @@ pub type DetailClosedFn = Rc<dyn Fn(DialogCloseReason, &mut Window, &mut App)>;
 pub struct SightDetailCallbacks {
     /// Commits the edited display name for the sight.
     pub on_rename: DetailActionFn,
-    /// Switches bare-sight scope mode (`true` = `all_tanks`, `false` = custom vehicle IDs).
-    pub on_set_all_tanks: DetailBoolFn,
-    /// Toggles automatic `matchExpClass` patching when saving to `all_tanks`.
-    pub on_toggle_auto_match: DetailBoolFn,
-    /// Immediately patches missing `matchExpClass` entries on disk.
+    /// Immediately applies a supported target selected from the search dropdown.
+    pub on_add_target: DetailTargetFn,
+    /// Immediately un-applies a target when its capsule is clicked.
+    pub on_remove_target: DetailTargetFn,
+    /// Clears "all supported targets" on a structured pack so the user can choose specific vehicles.
+    pub on_clear_all_targets: DetailActionFn,
+    /// Restores "all supported targets" on a structured pack.
+    pub on_apply_all_targets: DetailActionFn,
+    /// Immediately patches missing `matchExpClass` entries on disk for a bare `.blk` sight.
     pub on_patch_match_now: DetailActionFn,
-    /// Persists the edited bare-sight scope and reconciles if active.
-    pub on_save_scope: DetailActionFn,
     /// Reveals the sight's managed library folder in the OS file explorer.
     pub on_reveal: DetailActionFn,
     /// Closes the detail sheet explicitly.
@@ -127,15 +115,15 @@ pub struct SightDetailCallbacks {
     pub on_closed: DetailClosedFn,
 }
 
-/// Renders the floating detached Sight Detail `SideSheet`.
+/// Renders the docked Sight Detail `SideSheet`.
 #[allow(clippy::too_many_arguments)]
 pub fn render_sight_detail_sheet(
     sheet_state: &Entity<DialogState>,
     session: Option<&SightDetailSession>,
+    vehicle_names: &BTreeMap<String, String>,
     is_locked: bool,
     rename_input: &Entity<TextFieldState>,
     search_input: &Entity<TextFieldState>,
-    vehicles_input: &Entity<TextFieldState>,
     scroll: &ScrollHandle,
     callbacks: SightDetailCallbacks,
     window: &Window,
@@ -144,10 +132,10 @@ pub fn render_sight_detail_sheet(
     let body = if let Some(sess) = session {
         render_body(
             sess,
+            vehicle_names,
             is_locked,
             rename_input,
             search_input,
-            vehicles_input,
             scroll,
             &callbacks,
             window,
@@ -158,18 +146,10 @@ pub fn render_sight_detail_sheet(
         div().into_any_element()
     };
 
-    let is_structured = session.is_some_and(|s| s.details.has_subdir_layout);
     let saving = session.is_some_and(|s| s.saving);
-    let can_save = session.is_some_and(|s| {
-        !s.details.has_subdir_layout
-            && !is_locked
-            && !s.saving
-            && s.resolve_scope(&vehicles_input.read(cx).value()).is_some()
-    });
-
     let on_reveal = Rc::clone(&callbacks.on_reveal);
     let on_close = Rc::clone(&callbacks.on_close);
-    let on_save = Rc::clone(&callbacks.on_save_scope);
+    let on_closed = Rc::clone(&callbacks.on_closed);
 
     let footer = div()
         .w_full()
@@ -187,34 +167,15 @@ pub fn render_sight_detail_sheet(
             .on_activate(move |window, cx| on_reveal(window, cx)),
         )
         .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .child(
-                    Button::text(
-                        "sight-detail-close",
-                        rust_i18n::t!("material.close").into_owned(),
-                    )
-                    .size(ControlSize::Small)
-                    .disabled(saving)
-                    .on_activate(move |window, cx| on_close(window, cx)),
-                )
-                .when(!is_structured, |row| {
-                    row.child(
-                        Button::filled(
-                            "sight-detail-save",
-                            rust_i18n::t!("manage.sight_detail.save_btn").into_owned(),
-                        )
-                        .size(ControlSize::Small)
-                        .disabled(!can_save)
-                        .loading(saving)
-                        .on_activate(move |window, cx| on_save(window, cx)),
-                    )
-                }),
+            Button::text(
+                "sight-detail-close",
+                rust_i18n::t!("material.close").into_owned(),
+            )
+            .size(ControlSize::Small)
+            .disabled(saving)
+            .on_activate(move |window, cx| on_close(window, cx)),
         );
 
-    let on_closed = Rc::clone(&callbacks.on_closed);
     Sheet::new(
         "wingman-sight-detail-sheet",
         sheet_state,
@@ -223,7 +184,7 @@ pub fn render_sight_detail_sheet(
     )
     .edge(SheetEdge::End)
     .mode(SheetMode::Modal)
-    .placement(SheetPlacement::Detached)
+    .placement(SheetPlacement::Docked)
     .extent(px(450.))
     .max_width(px(480.))
     .show_close(true)
@@ -234,23 +195,15 @@ pub fn render_sight_detail_sheet(
 #[allow(clippy::too_many_arguments)]
 fn render_body(
     sess: &SightDetailSession,
+    vehicle_names: &BTreeMap<String, String>,
     is_locked: bool,
     rename_input: &Entity<TextFieldState>,
     search_input: &Entity<TextFieldState>,
-    vehicles_input: &Entity<TextFieldState>,
     scroll: &ScrollHandle,
     callbacks: &SightDetailCallbacks,
     window: &Window,
     cx: &App,
 ) -> impl IntoElement {
-    let layout_pill = if sess.details.has_subdir_layout {
-        rust_i18n::t!("manage.sight_detail.preserved_badge").into_owned()
-    } else if sess.edit_all_tanks {
-        rust_i18n::t!("import.sight_scope_all").into_owned()
-    } else {
-        rust_i18n::t!("import.sight_scope_custom").into_owned()
-    };
-
     let draft_name = rename_input.read(cx).value().trim().to_owned();
     let can_rename =
         !is_locked && !sess.saving && !draft_name.is_empty() && draft_name != sess.display_name;
@@ -307,25 +260,6 @@ fn render_body(
                         .flex_wrap()
                         .gap(px(8.))
                         .child(tonal_pill(
-                            &layout_pill,
-                            ColorRole::PrimaryContainer,
-                            ColorRole::OnPrimaryContainer,
-                            false,
-                            window,
-                            cx,
-                        ))
-                        .child(tonal_pill(
-                            &rust_i18n::t!(
-                                "import.files_count",
-                                count = sess.details.blk_files.len()
-                            ),
-                            ColorRole::SurfaceContainerHigh,
-                            ColorRole::OnSurfaceVariant,
-                            true,
-                            window,
-                            cx,
-                        ))
-                        .child(tonal_pill(
                             &format_bytes(sess.byte_size),
                             ColorRole::SurfaceContainerHigh,
                             ColorRole::OnSurfaceVariant,
@@ -336,219 +270,238 @@ fn render_body(
                 ),
         );
 
-    if sess.details.has_subdir_layout {
-        let query = search_input.read(cx).value().trim().to_ascii_lowercase();
-        let filtered_targets: Vec<&String> = sess
-            .details
-            .target_dirs
-            .iter()
-            .filter(|t| query.is_empty() || t.to_ascii_lowercase().contains(&query))
-            .collect();
+    // Optional missing `matchExpClass` warning for bare `.blk` sights targeting `all_tanks`
+    if sess.bare_has_all_tanks() && sess.details.missing_match_exp_class_count > 0 {
+        let on_patch = Rc::clone(&callbacks.on_patch_match_now);
+        content = content
+            .child(
+                Banner::new(
+                    "sight-detail-missing-match-banner",
+                    rust_i18n::t!(
+                        "manage.sight_detail.missing_match_banner",
+                        count = sess.details.missing_match_exp_class_count
+                    )
+                    .into_owned(),
+                )
+                .tone(SemanticTone::Warning)
+                .icon(symbol_icon(Symbol::WARNING)),
+            )
+            .child(
+                Button::tonal(
+                    "sight-detail-patch-match",
+                    rust_i18n::t!("manage.sight_detail.patch_match_btn").into_owned(),
+                )
+                .size(ControlSize::Small)
+                .disabled(is_locked || sess.saving)
+                .loading(sess.saving)
+                .on_activate(move |window, cx| on_patch(window, cx)),
+            );
+    }
 
-        let mut target_section = div().w_full().flex().flex_col().gap(px(10.)).child(
+    // Unified Search-Dropdown + Clickable Capsule Target Selector
+    let query = search_input.read(cx).value().trim().to_owned();
+    let has_query = !query.is_empty();
+    let show_apply_all_btn = sess.details.has_subdir_layout
+        && sess.applied_targets.is_some()
+        && !sess.details.target_dirs.is_empty();
+    let on_apply_all = Rc::clone(&callbacks.on_apply_all_targets);
+
+    let mut target_section = div().w_full().flex().flex_col().gap(px(10.)).child(
+        div()
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .child(
+                Text::title_small(rust_i18n::t!("manage.sight_detail.targets_title").into_owned())
+                    .color(ColorRole::OnSurface),
+            )
+            .when(show_apply_all_btn, |row| {
+                row.child(
+                    Button::text(
+                        "sight-detail-apply-all",
+                        rust_i18n::t!(
+                            "manage.sight_detail.apply_all_btn",
+                            count = sess.details.target_dirs.len()
+                        )
+                        .into_owned(),
+                    )
+                    .size(ControlSize::ExtraSmall)
+                    .disabled(is_locked || sess.saving)
+                    .on_activate(move |window, cx| on_apply_all(window, cx)),
+                )
+            }),
+    );
+
+    // Search input (compact, magnifying glass leading icon, no floating label)
+    target_section = target_section.child(
+        TextField::outlined(
+            "sight-detail-target-search",
+            rust_i18n::t!("manage.sight_detail.targets_title").into_owned(),
+            search_input,
+        )
+        .show_label(false)
+        .leading(symbol_icon(Symbol::SEARCH).size(px(18.)))
+        .placeholder(rust_i18n::t!("manage.sight_detail.targets_search_placeholder").into_owned())
+        .clearable(true),
+    );
+
+    // Search-engine-style dropdown list directly under the search box when user types a query
+    if has_query {
+        let candidates = search_supported_targets(sess, vehicle_names, &query);
+        let dropdown_bg = role_color(ColorRole::SurfaceContainerHigh, window, cx);
+        let dropdown_border = role_color(ColorRole::OutlineVariant, window, cx);
+        let hover_bg = role_color(ColorRole::SecondaryContainer, window, cx);
+        let hover_fg = role_color(ColorRole::OnSecondaryContainer, window, cx);
+        let fg = role_color(ColorRole::OnSurface, window, cx);
+        let muted = role_color(ColorRole::OnSurfaceVariant, window, cx);
+
+        let mut dropdown = div()
+            .id("sight-detail-search-dropdown")
+            .w_full()
+            .p(px(6.))
+            .rounded(px(12.))
+            .bg(dropdown_bg)
+            .border_1()
+            .border_color(dropdown_border)
+            .shadow_md()
+            .flex()
+            .flex_col()
+            .gap(px(2.));
+
+        if candidates.is_empty() {
+            dropdown = dropdown.child(
+                div().px(px(10.)).py(px(8.)).child(
+                    Text::body_medium(
+                        rust_i18n::t!("manage.sight_detail.targets_empty").into_owned(),
+                    )
+                    .color(ColorRole::OnSurfaceVariant),
+                ),
+            );
+        } else {
+            let disabled = is_locked || sess.saving;
+            for (target_id, display_name) in candidates {
+                let on_add = Rc::clone(&callbacks.on_add_target);
+                let tid_click = target_id.clone();
+                let a11y_label = rust_i18n::t!(
+                    "manage.sight_detail.add_target_label",
+                    name = display_name.clone()
+                )
+                .into_owned();
+                let row_id = SharedString::from(format!("sight-target-option-{target_id}"));
+
+                let btn = gpui_base::Button::new(row_id)
+                    .role(Role::Button)
+                    .accessibility_label(a11y_label)
+                    .disabled(disabled)
+                    .w_full()
+                    .px(px(10.))
+                    .py(px(8.))
+                    .rounded(px(8.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .text_color(fg)
+                    .when(!disabled, |b| {
+                        b.cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
+                            .on_click(move |_, window, cx| {
+                                on_add(tid_click.clone(), window, cx);
+                            })
+                    })
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Text::body_medium(display_name)
+                                .color_override(fg)
+                                .truncate_to_container(),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .child(symbol_icon(Symbol::ADD).size(px(16.)).color_override(muted)),
+                    );
+                dropdown = dropdown.child(btn);
+            }
+        }
+
+        target_section = target_section.child(dropdown);
+    }
+
+    // Currently applied targets rendered as clickable capsules (localized names ONLY; clicking removes!)
+    let pill_bg = role_color(ColorRole::SecondaryContainer, window, cx);
+    let pill_fg = role_color(ColorRole::OnSecondaryContainer, window, cx);
+    let pill_hover_bg = role_color(ColorRole::ErrorContainer, window, cx);
+    let pill_hover_fg = role_color(ColorRole::OnErrorContainer, window, cx);
+    let pill_disabled = is_locked || sess.saving;
+
+    let applied_area: gpui::AnyElement = match &sess.applied_targets {
+        None if sess.details.has_subdir_layout => {
+            let label = rust_i18n::t!(
+                "manage.sight_detail.all_supported_pill",
+                count = sess.details.target_dirs.len()
+            )
+            .into_owned();
+            let a11y = rust_i18n::t!(
+                "manage.sight_detail.remove_target_label",
+                name = label.clone()
+            )
+            .into_owned();
+            let on_clear = Rc::clone(&callbacks.on_clear_all_targets);
+
             div()
                 .w_full()
                 .flex()
                 .items_center()
-                .justify_between()
-                .gap(px(8.))
-                .child(
-                    Text::title_small(
-                        rust_i18n::t!("manage.sight_detail.targets_title").into_owned(),
-                    )
-                    .color(ColorRole::OnSurface),
-                )
-                .child(tonal_pill(
-                    &sess.details.target_dirs.len().to_string(),
-                    ColorRole::SurfaceContainerHigh,
-                    ColorRole::OnSurfaceVariant,
-                    true,
-                    window,
-                    cx,
-                )),
-        );
-
-        if sess.details.target_dirs.len() > 8 {
-            target_section = target_section.child(
-                TextField::outlined(
-                    "sight-detail-target-search",
-                    rust_i18n::t!("manage.sight_detail.targets_title").into_owned(),
-                    search_input,
-                )
-                .placeholder(
-                    rust_i18n::t!("manage.sight_detail.targets_search_placeholder").into_owned(),
-                )
-                .clearable(true),
-            );
+                .flex_wrap()
+                .gap(px(6.))
+                .child(render_removable_capsule(
+                    "sight-target-pill-all-supported".into(),
+                    label,
+                    a11y,
+                    pill_bg,
+                    pill_fg,
+                    pill_hover_bg,
+                    pill_hover_fg,
+                    pill_disabled,
+                    move |window, cx| on_clear(window, cx),
+                ))
+                .into_any_element()
         }
-
-        if filtered_targets.is_empty() {
-            target_section = target_section.child(
-                Text::body_medium(rust_i18n::t!("manage.sight_detail.targets_empty").into_owned())
-                    .color(ColorRole::OnSurfaceVariant),
-            );
-        } else {
+        Some(list) if !list.is_empty() => {
             let mut pills = div().w_full().flex().items_center().flex_wrap().gap(px(6.));
-            for target in filtered_targets.iter().take(MAX_VISIBLE_TARGETS) {
-                pills = pills.child(tonal_pill(
-                    target,
-                    ColorRole::SecondaryContainer,
-                    ColorRole::OnSecondaryContainer,
-                    true,
-                    window,
-                    cx,
+            for target_id in list {
+                let display_name = localized_vehicle_name(vehicle_names, target_id);
+                let a11y = rust_i18n::t!(
+                    "manage.sight_detail.remove_target_label",
+                    name = display_name.clone()
+                )
+                .into_owned();
+                let tid_remove = target_id.clone();
+                let on_remove = Rc::clone(&callbacks.on_remove_target);
+                pills = pills.child(render_removable_capsule(
+                    SharedString::from(format!("sight-target-pill-{target_id}")),
+                    display_name,
+                    a11y,
+                    pill_bg,
+                    pill_fg,
+                    pill_hover_bg,
+                    pill_hover_fg,
+                    pill_disabled,
+                    move |window, cx| on_remove(tid_remove.clone(), window, cx),
                 ));
             }
-            if filtered_targets.len() > MAX_VISIBLE_TARGETS {
-                let extra = filtered_targets.len() - MAX_VISIBLE_TARGETS;
-                pills = pills.child(tonal_pill(
-                    &format!("+{extra}"),
-                    ColorRole::SurfaceContainerHigh,
-                    ColorRole::OnSurfaceVariant,
-                    true,
-                    window,
-                    cx,
-                ));
-            }
-            target_section = target_section.child(pills);
+            pills.into_any_element()
         }
+        _ => Text::body_medium(rust_i18n::t!("manage.sight_detail.applied_empty").into_owned())
+            .color(ColorRole::OnSurfaceVariant)
+            .into_any_element(),
+    };
 
-        content = content.child(target_section);
-    } else {
-        // Bare `.blk` sight: optional missing `matchExpClass` warning + scope controls
-        if sess.details.missing_match_exp_class_count > 0 {
-            let on_patch = Rc::clone(&callbacks.on_patch_match_now);
-            content = content
-                .child(
-                    Banner::new(
-                        "sight-detail-missing-match-banner",
-                        rust_i18n::t!(
-                            "manage.sight_detail.missing_match_banner",
-                            count = sess.details.missing_match_exp_class_count
-                        )
-                        .into_owned(),
-                    )
-                    .tone(SemanticTone::Warning)
-                    .icon(symbol_icon(Symbol::WARNING)),
-                )
-                .child(
-                    Button::tonal(
-                        "sight-detail-patch-match",
-                        rust_i18n::t!("manage.sight_detail.patch_match_btn").into_owned(),
-                    )
-                    .size(ControlSize::Small)
-                    .disabled(is_locked || sess.saving)
-                    .loading(sess.saving)
-                    .on_activate(move |window, cx| on_patch(window, cx)),
-                );
-        }
-
-        let on_all = Rc::clone(&callbacks.on_set_all_tanks);
-        let on_custom = Rc::clone(&callbacks.on_set_all_tanks);
-        let on_auto = Rc::clone(&callbacks.on_toggle_auto_match);
-
-        content = content.child(
-            div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap(px(10.))
-                .child(
-                    Text::title_small(rust_i18n::t!("import.sight_scope_label").into_owned())
-                        .color(ColorRole::OnSurface),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .flex_wrap()
-                        .gap(px(8.))
-                        .child(
-                            Chip::filter(
-                                "sight-detail-scope-all",
-                                rust_i18n::t!("import.sight_scope_all").into_owned(),
-                            )
-                            .tonal(true)
-                            .selected(sess.edit_all_tanks)
-                            .disabled(is_locked || sess.saving)
-                            .on_change(move |_, window, cx| on_all(true, window, cx)),
-                        )
-                        .child(
-                            Chip::filter(
-                                "sight-detail-scope-custom",
-                                rust_i18n::t!("import.sight_scope_custom").into_owned(),
-                            )
-                            .tonal(true)
-                            .selected(!sess.edit_all_tanks)
-                            .disabled(is_locked || sess.saving)
-                            .on_change(move |_, window, cx| on_custom(false, window, cx)),
-                        ),
-                )
-                .when(
-                    sess.edit_all_tanks && sess.details.missing_match_exp_class_count > 0,
-                    |col| {
-                        col.child(
-                            Checkbox::new(
-                                "sight-detail-auto-match",
-                                rust_i18n::t!("import.sight_auto_add_match").into_owned(),
-                                CheckboxState::from(sess.auto_add_match_exp_class),
-                            )
-                            .disabled(is_locked || sess.saving)
-                            .on_change(move |state, window, cx| {
-                                on_auto(state.is_checked(), window, cx);
-                            }),
-                        )
-                    },
-                )
-                .when(!sess.edit_all_tanks, |col| {
-                    col.child(
-                        TextField::outlined(
-                            "sight-detail-vehicles-input",
-                            rust_i18n::t!("import.sight_scope_custom").into_owned(),
-                            vehicles_input,
-                        )
-                        .placeholder(rust_i18n::t!("import.sight_scope_placeholder").into_owned())
-                        .clearable(true),
-                    )
-                }),
-        );
-    }
-
-    // Real `.blk` file list (bounded)
-    if !sess.details.blk_files.is_empty() {
-        let mut files_col = div().w_full().flex().flex_col().gap(px(6.)).child(
-            Text::title_small(rust_i18n::t!("manage.sight_detail.blk_files_title").into_owned())
-                .color(ColorRole::OnSurface),
-        );
-        for blk in sess.details.blk_files.iter().take(MAX_VISIBLE_BLK_FILES) {
-            files_col = files_col.child(
-                div()
-                    .w_full()
-                    .px(px(10.))
-                    .py(px(6.))
-                    .rounded(px(8.))
-                    .bg(role_color(ColorRole::SurfaceContainerLow, window, cx))
-                    .child(
-                        Text::label_medium(blk.clone())
-                            .monospace(true)
-                            .color(ColorRole::OnSurfaceVariant)
-                            .truncate_to_container(),
-                    ),
-            );
-        }
-        if sess.details.blk_files.len() > MAX_VISIBLE_BLK_FILES {
-            let extra = sess.details.blk_files.len() - MAX_VISIBLE_BLK_FILES;
-            files_col = files_col.child(tonal_pill(
-                &format!("+{extra}"),
-                ColorRole::SurfaceContainerHigh,
-                ColorRole::OnSurfaceVariant,
-                true,
-                window,
-                cx,
-            ));
-        }
-        content = content.child(Divider::horizontal()).child(files_col);
-    }
+    target_section = target_section.child(applied_area);
+    content = content.child(target_section);
 
     div()
         .relative()
@@ -562,4 +515,143 @@ fn render_body(
                 .child(content),
         )
         .child(Scrollbar::vertical("sight-detail-sheet-scrollbar", scroll))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_removable_capsule(
+    id: SharedString,
+    label: String,
+    a11y_label: String,
+    bg: gpui::Hsla,
+    fg: gpui::Hsla,
+    hover_bg: gpui::Hsla,
+    hover_fg: gpui::Hsla,
+    disabled: bool,
+    on_remove: impl Fn(&mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    gpui_base::Button::new(id)
+        .role(Role::Button)
+        .accessibility_label(a11y_label)
+        .disabled(disabled)
+        .px(px(10.))
+        .py(px(5.))
+        .rounded_full()
+        .bg(bg)
+        .text_color(fg)
+        .flex()
+        .items_center()
+        .gap(px(5.))
+        .flex_shrink_0()
+        .when(!disabled, |b| {
+            b.cursor_pointer()
+                .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
+                .on_click(move |_, window, cx| on_remove(window, cx))
+        })
+        .child(Text::label_medium(label).color_override(fg))
+        .child(symbol_icon(Symbol::CLOSE).size(px(14.)).color_override(fg))
+}
+
+/// Fuzzy-searches ONLY supported targets for `sess` against `query`, returning `(target_id, display_name)`
+/// ranked by relevance.
+fn search_supported_targets(
+    sess: &SightDetailSession,
+    vehicle_names: &BTreeMap<String, String>,
+    query: &str,
+) -> Vec<(String, String)> {
+    let tokens: Vec<String> = query
+        .split_whitespace()
+        .map(str::to_lowercase)
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return Vec::new();
+    }
+
+    // Already-selected targets are excluded from dropdown suggestions when in explicit list mode.
+    // (When a structured pack is in `applied_targets == None` ["all applied"], we keep all
+    // supported targets searchable so picking one narrows the pack cleanly.)
+    let already_applied: BTreeSet<String> = sess
+        .applied_targets
+        .as_ref()
+        .map(|list| list.iter().map(|t| t.to_ascii_lowercase()).collect())
+        .unwrap_or_default();
+
+    let mut scored: Vec<(u8, String, String)> = Vec::new();
+
+    if sess.details.has_subdir_layout {
+        for dir in &sess.details.target_dirs {
+            let id_lower = dir.to_ascii_lowercase();
+            if already_applied.contains(&id_lower) {
+                continue;
+            }
+            let display = localized_vehicle_name(vehicle_names, dir);
+            let display_lower = display.to_lowercase();
+            if let Some(rank) = fuzzy_match_rank(&tokens, &display_lower, &id_lower) {
+                scored.push((rank, dir.clone(), display));
+            }
+        }
+    } else {
+        // Bare `.blk` sight: supports `all_tanks` + every vehicle in the player's local `units.csv`.
+        if !already_applied.contains("all_tanks") {
+            let all_label = rust_i18n::t!("import.sight_scope_all").into_owned();
+            let all_lower = all_label.to_lowercase();
+            if let Some(rank) = fuzzy_match_rank(&tokens, &all_lower, "all_tanks") {
+                scored.push((rank, "all_tanks".to_owned(), all_label));
+            }
+        }
+        for (id_lower, display) in vehicle_names {
+            if already_applied.contains(id_lower) {
+                continue;
+            }
+            let display_lower = display.to_lowercase();
+            if let Some(rank) = fuzzy_match_rank(&tokens, &display_lower, id_lower) {
+                scored.push((rank, id_lower.clone(), display.clone()));
+            }
+        }
+
+        // Fallback when `units.csv` has no matching entry (e.g. player hasn't generated `lang/`
+        // yet) and user typed a clean ASCII vehicle ID slug directly.
+        if scored.is_empty() {
+            let trimmed = query.trim();
+            let is_clean_slug = !trimmed.is_empty()
+                && trimmed
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+            if is_clean_slug && !already_applied.contains(&trimmed.to_ascii_lowercase()) {
+                scored.push((3, trimmed.to_owned(), trimmed.to_owned()));
+            }
+        }
+    }
+
+    scored.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.2.to_lowercase().cmp(&b.2.to_lowercase()))
+            .then_with(|| a.1.cmp(&b.1))
+    });
+    scored
+        .into_iter()
+        .take(MAX_DROPDOWN_RESULTS)
+        .map(|(_, id, display)| (id, display))
+        .collect()
+}
+
+/// Returns a relevance rank (`0` = best) if every whitespace-separated token matches either
+/// `display_lower` or `id_lower`, or `None` if any token fails to match.
+fn fuzzy_match_rank(tokens: &[String], display_lower: &str, id_lower: &str) -> Option<u8> {
+    if !tokens
+        .iter()
+        .all(|tok| display_lower.contains(tok) || id_lower.contains(tok))
+    {
+        return None;
+    }
+    let first = &tokens[0];
+    if display_lower == first || id_lower == first {
+        Some(0)
+    } else if display_lower.starts_with(first) {
+        Some(1)
+    } else if id_lower.starts_with(first) {
+        Some(2)
+    } else {
+        Some(3)
+    }
 }

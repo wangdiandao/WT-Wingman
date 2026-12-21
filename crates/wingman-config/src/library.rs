@@ -113,6 +113,11 @@ pub struct SightRecord {
     /// `true` when imported with original `UserSights/<target>/` subdirectories preserved verbatim.
     #[serde(default)]
     pub has_usersights_structure: bool,
+    /// Optional explicit subset of target subdirectories enabled for a structured `UserSights/`
+    /// pack (`None` = deploy all supported subdirectories in the pack; `Some(vec)` = deploy only
+    /// matching subdirectories, which may be empty).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_targets: Option<Vec<String>>,
 }
 
 /// Community localization packaging paradigm detected on import.

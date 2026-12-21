@@ -1,9 +1,9 @@
 //! Floating Material 3 Hangar & Mission Detail `SideSheet` (`SheetEdge::End`, `SheetMode::Modal`,
-//! `SheetPlacement::Detached`) scoped to [`crate::features::manage::ManageView`].
+//! `SheetPlacement::Docked`) scoped to [`crate::features::manage::ManageView`].
 //!
-//! Displays real on-disk metadata (`entry_blk`, `mission_blk`, `mission_blks`, `usr_*.csv`,
-//! `content/` assets, bounded file list), universal rename, and `content/` / `UserMissions/`
-//! file overlap warnings across enabled hangars and missions in the viewed playset.
+//! Displays concise metadata (`entry_blk`, `mission_blk`, `usr_*.csv`, `content/` assets),
+//! universal rename, and `content/` / `UserMissions/` path overlap warnings across enabled
+//! hangars and missions in the viewed playset (without file list clutter).
 
 use std::rc::Rc;
 
@@ -14,8 +14,8 @@ use gpui::{
 };
 use gpui_material::theme::ColorRole;
 use gpui_material::{
-    Banner, Button, ControlSize, DialogCloseReason, DialogState, Divider, Scrollbar, SemanticTone,
-    Sheet, SheetEdge, SheetMode, SheetPlacement, Text, TextField, TextFieldState,
+    Banner, Button, ControlSize, DialogCloseReason, DialogState, Scrollbar, SemanticTone, Sheet,
+    SheetEdge, SheetMode, SheetPlacement, Text, TextField, TextFieldState,
 };
 use gpui_material_symbols::Symbol;
 use wingman_core::{ContentOverlap, HangarDetails, MissionDetails, ModKind};
@@ -25,7 +25,6 @@ use crate::icons::symbol_icon;
 use crate::store::format_bytes;
 use crate::theme::role_color;
 
-const MAX_VISIBLE_FILES: usize = 40;
 const MAX_VISIBLE_OVERLAPS: usize = 20;
 
 /// Inspected payload kind for [`ResourceDetailSession`].
@@ -65,13 +64,6 @@ impl ResourceDetailSession {
         match &self.kind {
             ResourceDetailKind::Hangar(h) => &h.content_overlaps,
             ResourceDetailKind::Mission(m) => &m.content_overlaps,
-        }
-    }
-
-    fn files(&self) -> &[String] {
-        match &self.kind {
-            ResourceDetailKind::Hangar(h) => &h.files,
-            ResourceDetailKind::Mission(m) => &m.files,
         }
     }
 }
@@ -161,7 +153,7 @@ pub fn render_resource_detail_sheet(
     Sheet::new("wingman-resource-detail-sheet", sheet_state, title, body)
         .edge(SheetEdge::End)
         .mode(SheetMode::Modal)
-        .placement(SheetPlacement::Detached)
+        .placement(SheetPlacement::Docked)
         .extent(px(450.))
         .max_width(px(480.))
         .show_close(true)
@@ -240,14 +232,6 @@ fn render_body(
                         .gap(px(6.))
                         .child(tonal_pill(
                             &format_bytes(sess.byte_size),
-                            ColorRole::SurfaceContainerHigh,
-                            ColorRole::OnSurfaceVariant,
-                            true,
-                            window,
-                            cx,
-                        ))
-                        .child(tonal_pill(
-                            &rust_i18n::t!("import.files_count", count = sess.files().len()),
                             ColorRole::SurfaceContainerHigh,
                             ColorRole::OnSurfaceVariant,
                             true,
@@ -379,69 +363,7 @@ fn render_body(
             }
             content = content.child(meta);
         }
-        ResourceDetailKind::Mission(m) if !m.mission_blks.is_empty() => {
-            let mut blks_col = div().w_full().flex().flex_col().gap(px(6.)).child(
-                Text::title_small(
-                    rust_i18n::t!("manage.resource_detail.mission_blks_title").into_owned(),
-                )
-                .color(ColorRole::OnSurface),
-            );
-            for blk in &m.mission_blks {
-                blks_col = blks_col.child(
-                    div()
-                        .w_full()
-                        .px(px(10.))
-                        .py(px(6.))
-                        .rounded(px(8.))
-                        .bg(role_color(ColorRole::SurfaceContainerLow, window, cx))
-                        .child(
-                            Text::label_medium(blk.clone())
-                                .monospace(true)
-                                .color(ColorRole::OnSurface)
-                                .truncate_to_container(),
-                        ),
-                );
-            }
-            content = content.child(blks_col);
-        }
         ResourceDetailKind::Mission(_) => {}
-    }
-
-    // Bounded included files list
-    let files = sess.files();
-    if !files.is_empty() {
-        let mut files_col = div().w_full().flex().flex_col().gap(px(6.)).child(
-            Text::title_small(rust_i18n::t!("manage.resource_detail.files_title").into_owned())
-                .color(ColorRole::OnSurface),
-        );
-        for file in files.iter().take(MAX_VISIBLE_FILES) {
-            files_col = files_col.child(
-                div()
-                    .w_full()
-                    .px(px(10.))
-                    .py(px(5.))
-                    .rounded(px(8.))
-                    .bg(role_color(ColorRole::SurfaceContainerLow, window, cx))
-                    .child(
-                        Text::label_medium(file.clone())
-                            .monospace(true)
-                            .color(ColorRole::OnSurfaceVariant)
-                            .truncate_to_container(),
-                    ),
-            );
-        }
-        if files.len() > MAX_VISIBLE_FILES {
-            let extra = files.len() - MAX_VISIBLE_FILES;
-            files_col = files_col.child(tonal_pill(
-                &format!("+{extra}"),
-                ColorRole::SurfaceContainerHigh,
-                ColorRole::OnSurfaceVariant,
-                true,
-                window,
-                cx,
-            ));
-        }
-        content = content.child(Divider::horizontal()).child(files_col);
     }
 
     div()

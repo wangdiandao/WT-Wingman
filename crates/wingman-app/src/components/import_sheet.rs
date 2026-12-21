@@ -1,7 +1,7 @@
 //! Sniffing & Import Confirmation SideSheet (`Sheet` with `SheetEdge::End`, `SheetMode::Modal`,
 //! `SheetPlacement::Detached`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
@@ -23,7 +23,7 @@ use wingman_core::{
 
 use crate::components::tonal_pill;
 use crate::icons::symbol_icon;
-use crate::store::format_bytes;
+use crate::store::{format_bytes, localized_vehicle_name};
 use crate::theme::role_color;
 
 /// Active import confirmation session rendered inside the floating M3 SideSheet.
@@ -269,12 +269,13 @@ pub struct ImportSheetCallbacks {
     pub on_closed: SheetClosedFn,
 }
 
-/// Renders the floating modal Import Confirmation `Sheet` on the end edge.
+/// Renders the docked modal Import Confirmation `Sheet` on the end edge.
 #[allow(clippy::too_many_arguments)]
 pub fn render_import_sheet(
     sheet_state: &Entity<DialogState>,
     session: Option<&ImportSession>,
     active_playset_name: Option<&str>,
+    vehicle_names: &BTreeMap<String, String>,
     sight_scope_input: &Entity<TextFieldState>,
     scroll: &ScrollHandle,
     callbacks: ImportSheetCallbacks,
@@ -285,6 +286,7 @@ pub fn render_import_sheet(
         render_sheet_body(
             sess,
             active_playset_name,
+            vehicle_names,
             sight_scope_input,
             scroll,
             &callbacks,
@@ -338,7 +340,7 @@ pub fn render_import_sheet(
     )
     .edge(SheetEdge::End)
     .mode(SheetMode::Modal)
-    .placement(SheetPlacement::Detached)
+    .placement(SheetPlacement::Docked)
     .extent(px(450.))
     .max_width(px(480.))
     .show_close(true)
@@ -346,9 +348,11 @@ pub fn render_import_sheet(
     .on_closed(move |reason, window, cx| on_closed(reason, window, cx))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_sheet_body(
     sess: &ImportSession,
     active_playset_name: Option<&str>,
+    vehicle_names: &BTreeMap<String, String>,
     sight_scope_input: &Entity<TextFieldState>,
     scroll: &ScrollHandle,
     callbacks: &ImportSheetCallbacks,
@@ -492,7 +496,7 @@ fn render_sheet_body(
             .into_any_element()
         };
 
-        let meta_line = match format_variant_metadata(&variant.metadata) {
+        let meta_line = match format_variant_metadata(&variant.metadata, vehicle_names) {
             Some(summary) => format!("{summary} · {}", format_bytes(variant.byte_size)),
             None => format_bytes(variant.byte_size),
         };
@@ -541,11 +545,12 @@ fn render_sheet_body(
             const MAX_PREVIEW_TARGETS: usize = 8;
             let mut pills = div().w_full().flex().items_center().flex_wrap().gap(px(6.));
             for target in sess.sight_vehicle_targets.iter().take(MAX_PREVIEW_TARGETS) {
+                let label = localized_vehicle_name(vehicle_names, target);
                 pills = pills.child(tonal_pill(
-                    target,
+                    &label,
                     ColorRole::SecondaryContainer,
                     ColorRole::OnSecondaryContainer,
-                    true,
+                    false,
                     window,
                     cx,
                 ));
@@ -736,11 +741,18 @@ fn format_warning(warning: &SniffWarning) -> (SemanticTone, String) {
 }
 
 /// Formats real variant metadata into a concise, zero-fabrication summary line.
-fn format_variant_metadata(meta: &VariantMetadata) -> Option<String> {
+fn format_variant_metadata(
+    meta: &VariantMetadata,
+    vehicle_names: &BTreeMap<String, String>,
+) -> Option<String> {
     match meta {
-        VariantMetadata::Skin { vehicle_ids, .. } => {
-            (!vehicle_ids.is_empty()).then(|| vehicle_ids.join(", "))
-        }
+        VariantMetadata::Skin { vehicle_ids, .. } => (!vehicle_ids.is_empty()).then(|| {
+            vehicle_ids
+                .iter()
+                .map(|vid| localized_vehicle_name(vehicle_names, vid))
+                .collect::<Vec<_>>()
+                .join(", ")
+        }),
         VariantMetadata::Sound { .. } => None,
         VariantMetadata::Sight { blk_files, .. } => {
             (blk_files.len() == 1).then(|| blk_files[0].clone())

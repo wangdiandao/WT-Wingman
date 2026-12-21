@@ -316,6 +316,7 @@ pub fn import_from_path_with_budget(
                     blk_files: stored_blk_files,
                     scope,
                     has_usersights_structure: *has_usersights_structure,
+                    selected_targets: None,
                 };
                 library.upsert_sight(rec.clone());
                 ImportedMod::Sight(rec)

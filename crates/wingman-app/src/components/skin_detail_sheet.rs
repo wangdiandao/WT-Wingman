@@ -1,12 +1,11 @@
 //! Floating Material 3 Skin Detail `SideSheet` (`SheetEdge::End`, `SheetMode::Modal`,
-//! `SheetPlacement::Detached`) scoped to [`crate::features::manage::ManageView`].
+//! `SheetPlacement::Docked`) scoped to [`crate::features::manage::ManageView`].
 //!
-//! Displays real on-disk skin metadata without cluttering the main grid cards:
+//! Displays concise on-disk skin controls without file list clutter:
 //! - Optional cover preview image + custom cover image picker
 //! - Universal display name editor (automatically updates the human-readable `UserSkins/` folder)
-//! - Vehicle IDs paired with dynamic local `lang/units.csv` localized names
-//! - Pure-Rust DDS header specs (`width×height · format · size`)
-//! - Missing texture warnings & lossless one-click `.tga` ↔ `.dds` extension mismatch repair
+//! - Localized vehicle names resolved dynamically from local `lang/units.csv`
+//! - Missing texture notice & lossless one-click `.tga` ↔ `.dds` extension mismatch repair
 
 use std::rc::Rc;
 
@@ -17,8 +16,8 @@ use gpui::{
 };
 use gpui_material::theme::ColorRole;
 use gpui_material::{
-    Banner, Button, ControlSize, DialogCloseReason, DialogState, Divider, Scrollbar, SemanticTone,
-    Sheet, SheetEdge, SheetMode, SheetPlacement, Text, TextField, TextFieldState,
+    Banner, Button, ControlSize, DialogCloseReason, DialogState, Scrollbar, SemanticTone, Sheet,
+    SheetEdge, SheetMode, SheetPlacement, Text, TextField, TextFieldState,
 };
 use gpui_material_symbols::Symbol;
 use wingman_core::{SkinDetails, SkinViewItem};
@@ -27,9 +26,6 @@ use crate::components::tonal_pill;
 use crate::icons::symbol_icon;
 use crate::store::format_bytes;
 use crate::theme::role_color;
-
-const MAX_VISIBLE_TEXTURES: usize = 40;
-const MAX_VISIBLE_MISSING: usize = 30;
 
 /// Active Skin Detail inspection/edit session owned locally by `ManageView`.
 #[derive(Debug, Clone)]
@@ -149,7 +145,7 @@ pub fn render_skin_detail_sheet(
     )
     .edge(SheetEdge::End)
     .mode(SheetMode::Modal)
-    .placement(SheetPlacement::Detached)
+    .placement(SheetPlacement::Docked)
     .extent(px(450.))
     .max_width(px(480.))
     .show_close(true)
@@ -315,24 +311,6 @@ fn render_body(
     // `.tga` <-> `.dds` extension mismatch detector & lossless one-click repair
     if !sess.details.extension_mismatches.is_empty() {
         let on_fix = Rc::clone(&callbacks.on_fix_extensions);
-        let mut mismatch_list = div().w_full().flex().flex_col().gap(px(4.));
-        for m in sess.details.extension_mismatches.iter().take(12) {
-            mismatch_list = mismatch_list.child(
-                div()
-                    .w_full()
-                    .px(px(10.))
-                    .py(px(6.))
-                    .rounded(px(8.))
-                    .bg(role_color(ColorRole::SurfaceContainerLow, window, cx))
-                    .child(
-                        Text::label_medium(format!("{} → {}", m.referenced, m.actual_on_disk))
-                            .monospace(true)
-                            .color(ColorRole::OnSurface)
-                            .truncate_to_container(),
-                    ),
-            );
-        }
-
         content = content
             .child(
                 Banner::new(
@@ -346,7 +324,6 @@ fn render_body(
                 .tone(SemanticTone::Warning)
                 .icon(symbol_icon(Symbol::BUILD)),
             )
-            .child(mismatch_list)
             .child(
                 Button::filled(
                     "skin-detail-fix-ext",
@@ -359,65 +336,36 @@ fn render_body(
             );
     }
 
-    // Missing textures warning (truly absent on disk)
+    // Missing textures warning banner (without file list clutter)
     if !sess.details.missing_textures.is_empty() {
-        let mut missing_col = div().w_full().flex().flex_col().gap(px(4.));
-        for miss in sess
-            .details
-            .missing_textures
-            .iter()
-            .take(MAX_VISIBLE_MISSING)
-        {
-            missing_col = missing_col.child(
-                div()
-                    .w_full()
-                    .px(px(10.))
-                    .py(px(5.))
-                    .rounded(px(8.))
-                    .bg(role_color(ColorRole::SurfaceContainerLow, window, cx))
-                    .child(
-                        Text::label_medium(miss.clone())
-                            .monospace(true)
-                            .color(ColorRole::Error)
-                            .truncate_to_container(),
-                    ),
-            );
-        }
-        content = content
-            .child(
-                Banner::new(
-                    "skin-detail-missing-banner",
-                    rust_i18n::t!(
-                        "manage.skin_detail.missing_banner",
-                        count = sess.details.missing_textures.len()
-                    )
-                    .into_owned(),
+        content = content.child(
+            Banner::new(
+                "skin-detail-missing-banner",
+                rust_i18n::t!(
+                    "manage.skin_detail.missing_banner",
+                    count = sess.details.missing_textures.len()
                 )
-                .tone(SemanticTone::Warning)
-                .icon(symbol_icon(Symbol::WARNING)),
+                .into_owned(),
             )
-            .child(missing_col);
+            .tone(SemanticTone::Warning)
+            .icon(symbol_icon(Symbol::WARNING)),
+        );
     }
 
-    // Vehicles section: localized names from local `units.csv` + raw vehicle IDs
-    if !sess.details.vehicle_ids.is_empty() {
+    // Vehicles section: localized display names ONLY (from local `units.csv`, fallback to ID only when unmapped)
+    let vehicle_labels: Vec<String> = if !sess.vehicle_display_names.is_empty() {
+        sess.vehicle_display_names.clone()
+    } else {
+        sess.details.vehicle_ids.clone()
+    };
+    if !vehicle_labels.is_empty() {
         let mut pills = div().w_full().flex().items_center().flex_wrap().gap(px(6.));
-        for display in &sess.vehicle_display_names {
+        for display in &vehicle_labels {
             pills = pills.child(tonal_pill(
                 display,
                 ColorRole::PrimaryContainer,
                 ColorRole::OnPrimaryContainer,
                 false,
-                window,
-                cx,
-            ));
-        }
-        for vid in &sess.details.vehicle_ids {
-            pills = pills.child(tonal_pill(
-                vid,
-                ColorRole::SecondaryContainer,
-                ColorRole::OnSecondaryContainer,
-                true,
                 window,
                 cx,
             ));
@@ -436,62 +384,6 @@ fn render_body(
                 )
                 .child(pills),
         );
-    }
-
-    // Pure-Rust DDS header specs
-    if !sess.details.dds_textures.is_empty() {
-        let mut dds_col = div().w_full().flex().flex_col().gap(px(6.)).child(
-            Text::title_small(rust_i18n::t!("manage.skin_detail.dds_title").into_owned())
-                .color(ColorRole::OnSurface),
-        );
-        for dds in sess.details.dds_textures.iter().take(MAX_VISIBLE_TEXTURES) {
-            let spec = format!(
-                "{}×{} · {} · {}",
-                dds.width,
-                dds.height,
-                dds.format,
-                format_bytes(dds.byte_size)
-            );
-            dds_col = dds_col.child(
-                div()
-                    .w_full()
-                    .px(px(10.))
-                    .py(px(7.))
-                    .rounded(px(8.))
-                    .bg(role_color(ColorRole::SurfaceContainerLow, window, cx))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(10.))
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            Text::label_medium(dds.file_name.clone())
-                                .monospace(true)
-                                .color(ColorRole::OnSurface)
-                                .truncate_to_container(),
-                        ),
-                    )
-                    .child(
-                        div().flex_shrink_0().child(
-                            Text::label_medium(spec)
-                                .monospace(true)
-                                .color(ColorRole::OnSurfaceVariant),
-                        ),
-                    ),
-            );
-        }
-        if sess.details.dds_textures.len() > MAX_VISIBLE_TEXTURES {
-            let extra = sess.details.dds_textures.len() - MAX_VISIBLE_TEXTURES;
-            dds_col = dds_col.child(tonal_pill(
-                &format!("+{extra}"),
-                ColorRole::SurfaceContainerHigh,
-                ColorRole::OnSurfaceVariant,
-                true,
-                window,
-                cx,
-            ));
-        }
-        content = content.child(Divider::horizontal()).child(dds_col);
     }
 
     div()

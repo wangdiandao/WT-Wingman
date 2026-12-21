@@ -67,7 +67,7 @@
 | 现代按账号 UID 与旧版 `UserSights` 双路径分类部署 | **P0** | 自动发现并支持部署至现代每账号目录 `<Documents>\My Games\WarThunder\Saves\<UID>\production\UserSights` 及旧版 `<WT_ROOT>/UserSights/`，清理无残留孤儿文件 |
 | 轻量原生 GPUI Canvas 2D 准星预览 | **P1** | 解析 `.blk` 中的 `drawLines`、`drawCircles`、`drawTexts` 与测距刻度，在界面内实时渲染 2D 准星预览 |
 | 常用 `.blk` 参数查看/微调与原始 `.blk` 查看编辑 | **P1** | 在 `SideSheet` 中调整字号、线宽、准星颜色等常用项，或直接查看/编辑原始 `.blk` |
-| 炮镜详情抽屉（目标目录检索、`.blk` 清单与裸 `.blk` 作用域/补全） | **P1** | 点击炮镜卡片打开局部悬浮 `SideSheet`：对自带目录结构的炮镜包只读展示真实覆盖目标目录（多载具支持检索）与 `.blk` 清单；对裸 `.blk` 炮镜支持调整 `all_tanks` / 指定载具 ID 作用域，以及一键补全缺失的 `matchExpClass` 声明。不维护静态全载具表，也不修改游戏 `global.blk`（具体单车/国家等级套用交由游戏内官方炮镜设置完成） |
+| 炮镜详情抽屉（搜索下拉选择生效载具与可点击译名胶囊、裸 `.blk` 补全） | **P1** | 点击炮镜卡片打开贴边 `SideSheet`（`SheetPlacement::Docked`）：支持在搜索框内按载具译名/ID 模糊搜索，下拉仅展示该炮镜支持的载具（结构化合集包限定为其自身包含的子目录，裸 `.blk` 源自本地 `lang/units.csv` 与 `all_tanks`），点击即应用并在下方以译名胶囊展示，点击胶囊即取消应用；对裸 `.blk` 炮镜支持一键补全缺失的 `matchExpClass` 声明。不维护静态全载具表，也不修改游戏 `global.blk`，不展示冗余文件列表 |
 | 完整可视化 CAD 炮镜绘图器 | **Drop** | 小众高复杂度创作工具；本软件聚焦预览、常用微调与部署管理 |
 
 ### 5. 自定义文本管理（`lang/`）
@@ -89,7 +89,7 @@
 | 导入自定义机库压缩包（`.zip` / `.rar` 含 RAR5 / `.7z`）、原始目录或独立机库 `.blk` | **P0** | 一等识别 `BlkKind::Hangar` 入口 `<hangar>.blk`、可选伴生机库任务 `.blk` 与可选 `content/pkg_local/` 自定义地图/资产，自动解包冗余外层目录后入库至 `library/hangars/` |
 | **单播放集互斥单选激活 + 无损维护 `config.blk` 顶层 `hangarBlk`** | **P0** | 每个播放集仅激活 **1 个机库**（切换机库时自动替换上一个）；部署时写入 `config.blk` 顶层 `hangarBlk:t="<hangar>.blk"`，停用或切换至纯净模式时完整移除账本追踪的机库文件并无损删除 `hangarBlk` 行 |
 | 受部署账本追踪的根目录与 `content/pkg_local/` 资产部署 | **P0** | 所有落盘至 `<WT_ROOT>/` 的机库 `.blk` 与自定义资产均登记于部署账本，绝不覆盖未纳管的游戏或玩家文件 |
-| 机库详情抽屉（入口 `.blk`、伴生任务 `.blk`、自定义 `content/` 标记、文件数、磁盘体积、资源管理器定位） | **P1** | 悬浮 `SideSheet` 展示真实文件元数据 |
+| 机库详情抽屉（入口 `.blk`、伴生任务 `.blk`、自定义 `content/` 标记与重叠告警、资源管理器定位） | **P1** | 贴边 `SideSheet` 展示核心元数据与路径重叠告警，不展示冗余文件列表 |
 | 内置 3D CDK 机库地图编辑器 | **Drop** | 属于官方 War Thunder CDK 专业创作工具范畴，本软件聚焦安全导入、单选切换与无损回滚 |
 
 ### 7. 自定义任务与试车场管理（`UserMissions/`）
@@ -98,7 +98,7 @@
 | :--- | :---: | :--- |
 | 导入自定义任务与试车场压缩包（`.zip` / `.rar` / `.7z`）、原始目录或独立任务 `.blk` | **P0** | 一等识别 `BlkKind::Mission` 任务 `.blk`（含多 `.blk` 试车场如 TankPolygon）、伴生 `usr_*.csv` 任务文本及可选 `content/` 资产，清理多余外层 `UserMissions/` 封装后入库至 `library/missions/` |
 | **单播放集多选启用 + 账本追踪部署至 `UserMissions/`** | **P0** | 单个播放集支持同时启用多个自定义任务/试车场，部署至 `<WT_ROOT>/UserMissions/`（及可选 `<WT_ROOT>/content/`）；停用或切换至纯净模式时仅移除账本追踪文件，绝不触碰玩家自建私有任务 |
-| 任务详情抽屉（任务 `.blk` 清单、`usr_*.csv` 与自定义 `content/` 徽标、文件数、磁盘体积、资源管理器定位） | **P1** | 悬浮 `SideSheet` 展示真实文件元数据 |
+| 任务详情抽屉（`usr_*.csv` 与自定义 `content/` 徽标、路径重叠告警、资源管理器定位） | **P1** | 贴边 `SideSheet` 展示核心元数据与路径重叠告警，不展示冗余文件列表 |
 | 内置 CDK 任务编辑器 | **Drop** | 属于官方 CDK 创作范畴，不纳入 Mod 管理器 |
 
 ### 8. 设置与维护
@@ -129,7 +129,7 @@
     - 路径、部署策略与语言配置 → 页面内联分段行（`ListSection` + `SwitchTile` / `ChoiceTile`）；
     - 配置恢复或 `lang/` 基底过期 → 原生 `Banner` 横幅（游戏运行态由首页状态主卡色阶直观呈现，运行中触发写入拦截时通过右下角悬浮 `Snackbar` 提示）；
     - 瞬时操作反馈与外围错误 → 右下角绝对定位悬浮 `Snackbar`（不参与主布局流，弹出/消失对侧边栏与页面内容零位移）；
-    - Mod 详情、纹理/炮镜预览、击杀文本编辑器、冲突映射表与多变体导入确认 → 悬浮圆角模态抽屉（`SideSheet`，`SheetPlacement::Floating`）；
+    - Mod 详情、炮镜生效载具选择、击杀文本编辑器、冲突映射表与多变体导入确认 → 贴边铺满模态抽屉（`SideSheet`，`SheetPlacement::Docked`）；
     - 破坏性确认（移出资源库、删除播放集、还原 `config.blk`）→ 轻量模态 `ConfirmDialog`；
     - 空状态 → 无边框 `EmptyView`（`SoftBurst` 图标容器 + 明确操作按钮 + 拖放目标）。
 - **严格仅展示真实数据（Zero Fake Data）**：全部控件直接绑定 `wingman-core` 的分域快照切片与 `AppCommand`；**卡片仅展示可从真实游戏或压缩包文件中提取的字段**，文件未包含作者、版本或简介时绝不编造占位数据。

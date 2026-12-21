@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -56,6 +57,10 @@ pub struct OverviewSlice {
     pub deployed_entry_count: usize,
     pub discovered_user_sights: Vec<UserSightsLocation>,
     pub active_user_sights_dir: Option<PathBuf>,
+    /// Localized vehicle display names (`lowercase_vehicle_id -> localized_name`) dynamically
+    /// loaded read-only from `<WT_ROOT>/lang/units.csv` for the active UI language.
+    #[serde(default)]
+    pub vehicle_names: Arc<BTreeMap<String, String>>,
 }
 
 /// Read projection of a single managed skin for the `skins` slice.
