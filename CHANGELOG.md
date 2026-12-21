@@ -24,6 +24,7 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 ### UI & UX
 
+- Fixed vertical scrolling and scrollbar visibility on Manage's non-Text tabs (`Skins`, `Audio`, `Sights`, `Hangars`, and `Missions`) by constraining the `manage-cards-scroll` viewport height with `.size_full()` and resetting scroll offset on category switches.
 - Added docked detail `SideSheet` drawers for Skins (preview image, DDS specs, missing textures, `.tga`↔`.dds` repair, rename), Sounds (per-`.bank` switches, conflict attribution, major-version verification, effective `sound/mod/` map), Hangars, and Missions (`content/` overlap detection, rename), plus localized vehicle names via local `lang/units.csv`, live Manage search, contextual adopt actions, and Playset Rename / Clone controls.
 - Upgraded UserSight import & management UX: structured `UserSights/<vehicle_id>/` packs display a read-only target summary instead of ignored scope inputs, bare `.blk` sights offer default-on automatic `matchExpClass` patching, and clicking a Sight card opens a docked detail `SideSheet` with a fuzzy vehicle search dropdown and clickable translated capsules to apply or remove targets.
 - Added `wingman-editor` crate (adapted from `verve-editor`) providing Material 3 syntax-highlighted editing (`CSV`, `BLK`, and localization text with `{placeholder}`, `<color=...>`, `\t`, and `U+200B` highlighting), Find & Replace, and diagnostic markers.
