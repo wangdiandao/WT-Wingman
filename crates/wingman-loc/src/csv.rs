@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
@@ -238,36 +239,57 @@ impl CsvTable {
     /// Preserves UTF-8 BOM if the original table had one, preserves the detected line ending,
     /// and never strips or normalizes `\t`, literal `\\t`, or `\u{200B}` in any cell.
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = String::new();
-        let eol = self.line_ending.as_str();
-
-        write_csv_record(&mut out, &self.headers, self.quote_all);
-        out.push_str(eol);
-
-        for row in &self.rows {
-            write_csv_record(&mut out, &row.cells, self.quote_all);
-            out.push_str(eol);
-        }
-
-        let mut bytes = Vec::with_capacity(out.len() + 3);
+        let bom_len = if self.encoding == DetectedEncoding::Utf8Bom {
+            3
+        } else {
+            0
+        };
+        let mut out = String::with_capacity(self.estimate_csv_capacity() + bom_len);
         if self.encoding == DetectedEncoding::Utf8Bom {
-            bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+            out.push('\u{FEFF}');
         }
-        bytes.extend_from_slice(out.as_bytes());
-        bytes
+        self.write_csv_into(&mut out);
+        out.into_bytes()
     }
 
     /// Serializes the table to a UTF-8 string (without BOM).
     pub fn to_csv_string(&self) -> String {
-        let mut out = String::new();
+        let mut out = String::with_capacity(self.estimate_csv_capacity());
+        self.write_csv_into(&mut out);
+        out
+    }
+
+    fn estimate_csv_capacity(&self) -> usize {
+        let eol_len = self.line_ending.as_str().len();
+        let quote_overhead = if self.quote_all { 2 } else { 0 };
+        let header_bytes: usize = self
+            .headers
+            .iter()
+            .map(|h| h.len() + 1 + quote_overhead)
+            .sum::<usize>()
+            + eol_len;
+        let rows_bytes: usize = self
+            .rows
+            .iter()
+            .map(|row| {
+                row.cells
+                    .iter()
+                    .map(|c| c.len() + 1 + quote_overhead)
+                    .sum::<usize>()
+                    + eol_len
+            })
+            .sum();
+        header_bytes + rows_bytes
+    }
+
+    fn write_csv_into(&self, out: &mut String) {
         let eol = self.line_ending.as_str();
-        write_csv_record(&mut out, &self.headers, self.quote_all);
+        write_csv_record(out, &self.headers, self.quote_all);
         out.push_str(eol);
         for row in &self.rows {
-            write_csv_record(&mut out, &row.cells, self.quote_all);
+            write_csv_record(out, &row.cells, self.quote_all);
             out.push_str(eol);
         }
-        out
     }
 }
 
@@ -295,17 +317,17 @@ fn normalize_header_name(raw: &str) -> String {
     strip_angle_brackets(raw).trim().to_ascii_lowercase()
 }
 
-fn decode_text(bytes: &[u8]) -> (String, DetectedEncoding) {
+fn decode_text(bytes: &[u8]) -> (Cow<'_, str>, DetectedEncoding) {
     if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF])
         && let Ok(s) = std::str::from_utf8(rest)
     {
-        return (s.to_string(), DetectedEncoding::Utf8Bom);
+        return (Cow::Borrowed(s), DetectedEncoding::Utf8Bom);
     }
     if let Ok(s) = std::str::from_utf8(bytes) {
-        return (s.to_string(), DetectedEncoding::Utf8);
+        return (Cow::Borrowed(s), DetectedEncoding::Utf8);
     }
     let (decoded, _, _) = GB18030.decode(bytes);
-    (decoded.into_owned(), DetectedEncoding::Gb18030)
+    (decoded, DetectedEncoding::Gb18030)
 }
 
 fn detect_line_ending(text: &str) -> LineEnding {
@@ -345,95 +367,185 @@ fn detect_quote_all(text: &str) -> bool {
     text.starts_with("\"<")
 }
 
-/// Semicolon CSV state-machine parser preserving all in-cell characters (`\t`, `\\t`, `\u{200B}`,
-/// embedded newlines in quoted fields) and handling `\r\n`, `\n`, and standalone `\r`.
+/// High-throughput byte-slice semicolon CSV state-machine parser preserving all in-cell
+/// characters (`\t`, `\\t`, `\u{200B}`, embedded newlines in quoted fields) and handling
+/// `\r\n`, `\n`, and standalone `\r`.
+///
+/// All delimiters and syntax tokens (`;`, `"`, `\r`, `\n`, ` `) are single-byte ASCII (`< 0x80`),
+/// so they never occur inside multi-byte UTF-8 sequences and byte-index slicing is always valid.
 fn parse_semicolon_records(input: &str) -> Vec<Vec<String>> {
-    let mut records: Vec<Vec<String>> = Vec::new();
-    let mut current_row: Vec<String> = Vec::new();
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+
+    let mut records: Vec<Vec<String>> = Vec::with_capacity((len / 80).clamp(16, 131_072));
+    let mut expected_cols = 4usize;
+    let mut current_row: Vec<String> = Vec::with_capacity(expected_cols);
     let mut current_field = String::new();
 
-    let mut chars = input.chars().peekable();
+    let mut i = 0usize;
     let mut in_quotes = false;
     let mut at_field_start = true;
     let mut just_closed_quote = false;
 
-    while let Some(ch) = chars.next() {
+    while i < len {
         if in_quotes {
-            if ch == '"' {
-                if chars.peek() == Some(&'"') {
-                    // Escaped quote "" -> "
-                    chars.next();
-                    current_field.push('"');
+            let start = i;
+            while i < len && bytes[i] != b'"' {
+                i += 1;
+            }
+            if i < len {
+                // `bytes[i] == b'"'`
+                if i + 1 < len && bytes[i + 1] == b'"' {
+                    // Escaped quote `""` -> include the first `"` in the slice and skip the second.
+                    current_field.push_str(&input[start..=i]);
+                    i += 2;
                 } else {
+                    if i > start {
+                        if current_field.is_empty() {
+                            current_field = input[start..i].to_owned();
+                        } else {
+                            current_field.push_str(&input[start..i]);
+                        }
+                    }
+                    i += 1;
                     in_quotes = false;
                     just_closed_quote = true;
                 }
-            } else {
-                // Preserve EVERY character verbatim inside quoted fields (including \n, \r, \t, \u{200B}).
-                current_field.push(ch);
+            } else if i > start {
+                // Unclosed quote at EOF: preserve remaining content verbatim.
+                if current_field.is_empty() {
+                    current_field = input[start..i].to_owned();
+                } else {
+                    current_field.push_str(&input[start..i]);
+                }
             }
             continue;
         }
 
         if just_closed_quote {
-            match ch {
-                ';' => {
+            // Ignore stray ASCII spaces between closing quote and `;` or EOL (seen in #7190).
+            while i < len && bytes[i] == b' ' {
+                i += 1;
+            }
+            if i >= len {
+                break;
+            }
+            match bytes[i] {
+                b';' => {
                     current_row.push(std::mem::take(&mut current_field));
                     at_field_start = true;
                     just_closed_quote = false;
+                    i += 1;
                 }
-                '\r' => {
-                    if chars.peek() == Some(&'\n') {
-                        chars.next();
+                b'\r' => {
+                    i += 1;
+                    if i < len && bytes[i] == b'\n' {
+                        i += 1;
                     }
                     current_row.push(std::mem::take(&mut current_field));
-                    records.push(std::mem::take(&mut current_row));
+                    if records.is_empty() && !current_row.is_empty() {
+                        expected_cols = current_row.len();
+                    }
+                    records.push(std::mem::replace(
+                        &mut current_row,
+                        Vec::with_capacity(expected_cols),
+                    ));
                     at_field_start = true;
                     just_closed_quote = false;
                 }
-                '\n' => {
+                b'\n' => {
+                    i += 1;
                     current_row.push(std::mem::take(&mut current_field));
-                    records.push(std::mem::take(&mut current_row));
+                    if records.is_empty() && !current_row.is_empty() {
+                        expected_cols = current_row.len();
+                    }
+                    records.push(std::mem::replace(
+                        &mut current_row,
+                        Vec::with_capacity(expected_cols),
+                    ));
                     at_field_start = true;
                     just_closed_quote = false;
                 }
-                ' ' => {
-                    // Ignore stray ASCII spaces between closing quote and `;` or EOL (seen in #7190).
-                }
-                other => {
-                    // Lenient fallback if text follows a quote without delimiter.
-                    current_field.push(other);
+                _ => {
+                    // Lenient fallback if text follows a closing quote without delimiter;
+                    // `at_field_start` is already `false`, so re-entering the unquoted scan
+                    // copies all bytes (including any `"`) until `;`, `\r`, or `\n`.
                     just_closed_quote = false;
                 }
             }
             continue;
         }
 
-        match ch {
-            '"' if at_field_start => {
-                in_quotes = true;
-                at_field_start = false;
-            }
-            ';' => {
-                current_row.push(std::mem::take(&mut current_field));
-                at_field_start = true;
-            }
-            '\r' => {
-                if chars.peek() == Some(&'\n') {
-                    chars.next();
+        if at_field_start && bytes[i] == b'"' {
+            in_quotes = true;
+            at_field_start = false;
+            i += 1;
+            continue;
+        }
+
+        // Fast unquoted run: scan forward until `;`, `\r`, or `\n`.
+        let start = i;
+        while i < len && !matches!(bytes[i], b';' | b'\r' | b'\n') {
+            i += 1;
+        }
+        if i > start {
+            at_field_start = false;
+        }
+
+        if i < len {
+            let field = if current_field.is_empty() {
+                if i > start {
+                    input[start..i].to_owned()
+                } else {
+                    String::new()
                 }
-                current_row.push(std::mem::take(&mut current_field));
-                records.push(std::mem::take(&mut current_row));
-                at_field_start = true;
+            } else {
+                if i > start {
+                    current_field.push_str(&input[start..i]);
+                }
+                std::mem::take(&mut current_field)
+            };
+
+            match bytes[i] {
+                b';' => {
+                    current_row.push(field);
+                    at_field_start = true;
+                    i += 1;
+                }
+                b'\r' => {
+                    i += 1;
+                    if i < len && bytes[i] == b'\n' {
+                        i += 1;
+                    }
+                    current_row.push(field);
+                    if records.is_empty() && !current_row.is_empty() {
+                        expected_cols = current_row.len();
+                    }
+                    records.push(std::mem::replace(
+                        &mut current_row,
+                        Vec::with_capacity(expected_cols),
+                    ));
+                    at_field_start = true;
+                }
+                b'\n' => {
+                    i += 1;
+                    current_row.push(field);
+                    if records.is_empty() && !current_row.is_empty() {
+                        expected_cols = current_row.len();
+                    }
+                    records.push(std::mem::replace(
+                        &mut current_row,
+                        Vec::with_capacity(expected_cols),
+                    ));
+                    at_field_start = true;
+                }
+                _ => unreachable!("loop only breaks on ';', '\\r', or '\\n'"),
             }
-            '\n' => {
-                current_row.push(std::mem::take(&mut current_field));
-                records.push(std::mem::take(&mut current_row));
-                at_field_start = true;
-            }
-            other => {
-                current_field.push(other);
-                at_field_start = false;
+        } else if i > start {
+            if current_field.is_empty() {
+                current_field = input[start..i].to_owned();
+            } else {
+                current_field.push_str(&input[start..i]);
             }
         }
     }
@@ -451,23 +563,121 @@ fn write_csv_record(out: &mut String, cells: &[String], quote_all: bool) {
         if i > 0 {
             out.push(';');
         }
-        let needs_quote = quote_all
-            || cell.contains(';')
-            || cell.contains('"')
-            || cell.contains('\n')
-            || cell.contains('\r');
-        if needs_quote {
-            out.push('"');
-            for ch in cell.chars() {
-                if ch == '"' {
-                    out.push_str("\"\"");
-                } else {
-                    out.push(ch);
+        write_csv_cell(out, cell, quote_all);
+    }
+}
+
+pub(crate) fn write_csv_cell(out: &mut String, cell: &str, quote_all: bool) {
+    let bytes = cell.as_bytes();
+    let mut needs_quote = quote_all;
+    let mut has_quote = false;
+    for &b in bytes {
+        match b {
+            b'"' => {
+                needs_quote = true;
+                has_quote = true;
+                break;
+            }
+            b';' | b'\n' | b'\r' => {
+                needs_quote = true;
+            }
+            _ => {}
+        }
+    }
+    if needs_quote {
+        out.push('"');
+        if has_quote {
+            let mut start = 0usize;
+            for (idx, &b) in bytes.iter().enumerate() {
+                if b == b'"' {
+                    out.push_str(&cell[start..=idx]);
+                    out.push('"');
+                    start = idx + 1;
                 }
             }
-            out.push('"');
+            out.push_str(&cell[start..]);
         } else {
             out.push_str(cell);
         }
+        out.push('"');
+    } else {
+        out.push_str(cell);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn byte_slice_csv_edge_cases_and_round_trip() {
+        // Tabs, literal \t, ZWSP, escaped quotes, lone quoted quote, multiline quoted cell,
+        // stray spaces after closing quote (#7190), lenient text/quote after closing quote,
+        // and trailing empty cells.
+        let raw = "<ID|readonly|noverify>;<Chinese>;<English>;<Comments>\r\n\
+                   key/special;新\\t改\t进\u{200B}文;\"Quoted;with\"\"quotes\"\"\nline2\u{200B}\\t\t\";\r\n\
+                   key/single_quote;\"\"\"\";\"\"\"a\"\"\";\r\n\
+                   \"key/spaces\"   ;\"值带空格后\"  ;  plain  ; \r\n\
+                   key/lenient;\"前\"中文;\"a\" \"b\";end\r\n\
+                   key/mid_quote;unquoted\"quote;ok;";
+
+        let table = CsvTable::parse_bytes(raw.as_bytes()).unwrap();
+        assert_eq!(table.line_ending, LineEnding::Crlf);
+        assert_eq!(table.rows.len(), 5);
+
+        assert_eq!(table.rows[0].key(), "key/special");
+        assert_eq!(table.rows[0].get(1), Some("新\\t改\t进\u{200B}文"));
+        assert_eq!(
+            table.rows[0].get(2),
+            Some("Quoted;with\"quotes\"\nline2\u{200B}\\t\t")
+        );
+        assert_eq!(table.rows[0].get(3), Some(""));
+
+        assert_eq!(table.rows[1].get(1), Some("\""));
+        assert_eq!(table.rows[1].get(2), Some("\"a\""));
+
+        assert_eq!(table.rows[2].key(), "key/spaces");
+        assert_eq!(table.rows[2].get(1), Some("值带空格后"));
+        assert_eq!(table.rows[2].get(2), Some("  plain  "));
+        assert_eq!(table.rows[2].get(3), Some(" "));
+
+        assert_eq!(table.rows[3].get(1), Some("前中文"));
+        assert_eq!(table.rows[3].get(2), Some("a\"b\""));
+        assert_eq!(table.rows[3].get(3), Some("end"));
+
+        assert_eq!(table.rows[4].get(1), Some("unquoted\"quote"));
+        assert_eq!(table.rows[4].get(2), Some("ok"));
+        assert_eq!(table.rows[4].get(3), Some(""));
+
+        // Round-trip serialization preserves every cell verbatim.
+        let bytes = table.to_bytes();
+        let reparsed = CsvTable::parse_bytes(&bytes).unwrap();
+        assert_eq!(reparsed, table);
+
+        // Standalone \r (#7190) + trailing spaces after closing quote + LF + quote_all + BOM.
+        let cr_raw =
+            "\"<ID|readonly|noverify>\";\"<Chinese>\"\r\"k1\"  ;\"值1\"   \r\"k2\";\"值\u{200B}2\"";
+        let mut bom_cr = vec![0xEF, 0xBB, 0xBF];
+        bom_cr.extend_from_slice(cr_raw.as_bytes());
+        let cr_table = CsvTable::parse_bytes(&bom_cr).unwrap();
+        assert_eq!(cr_table.encoding, DetectedEncoding::Utf8Bom);
+        assert_eq!(cr_table.line_ending, LineEnding::Cr);
+        assert!(cr_table.quote_all);
+        assert_eq!(cr_table.rows.len(), 2);
+        assert_eq!(cr_table.rows[0].key(), "k1");
+        assert_eq!(cr_table.rows[0].get(1), Some("值1"));
+        assert_eq!(cr_table.rows[1].key(), "k2");
+        assert_eq!(cr_table.rows[1].get(1), Some("值\u{200B}2"));
+
+        let cr_bytes = cr_table.to_bytes();
+        assert!(cr_bytes.starts_with(&[0xEF, 0xBB, 0xBF]));
+        let cr_reparsed = CsvTable::parse_bytes(&cr_bytes).unwrap();
+        assert_eq!(cr_reparsed, cr_table);
+
+        // Unclosed quote at EOF still preserves trailing text without panicking.
+        let unclosed = "<ID>;<Chinese>\nk_eof;\"未闭合\u{200B}文本";
+        let unclosed_table = CsvTable::parse_bytes(unclosed.as_bytes()).unwrap();
+        assert_eq!(unclosed_table.line_ending, LineEnding::Lf);
+        assert_eq!(unclosed_table.rows[0].get(1), Some("未闭合\u{200B}文本"));
     }
 }
