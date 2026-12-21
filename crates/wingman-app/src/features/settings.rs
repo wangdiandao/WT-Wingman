@@ -11,6 +11,7 @@ use gpui::{
     App, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render, Role,
     ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
+use gpui_base::TestSupportExt as _;
 use gpui_material::foundation::set_material_theme;
 use gpui_material::theme::ColorRole;
 use gpui_material::{
@@ -20,6 +21,7 @@ use gpui_material::{
 use gpui_material_symbols::Symbol;
 use wingman_core::{DeployStrategy, ThemeMode, UiDensity};
 
+use crate::components::tonal_pill_with_id;
 use crate::i18n::{AppLocale, apply_locale};
 use crate::icons::symbol_icon;
 use crate::store::{AppStore, format_core_error};
@@ -271,6 +273,35 @@ impl Render for SettingsView {
             .items_center()
             .gap(px(6.))
             .flex_shrink_0()
+            .when_some(snap.settings.library_same_volume, |row, same_vol| {
+                let (label, bg, fg) = if same_vol {
+                    (
+                        rust_i18n::t!("settings.volume_same_hardlink").into_owned(),
+                        ColorRole::SecondaryContainer,
+                        ColorRole::OnSecondaryContainer,
+                    )
+                } else {
+                    (
+                        rust_i18n::t!("settings.volume_cross_copy").into_owned(),
+                        ColorRole::SurfaceContainerHigh,
+                        ColorRole::OnSurfaceVariant,
+                    )
+                };
+                row.child(
+                    div()
+                        .id("settings-backup-volume-pill")
+                        .child(tonal_pill_with_id(
+                            "settings-backup-volume-pill-inner",
+                            &label,
+                            bg,
+                            fg,
+                            false,
+                            window,
+                            cx,
+                        ))
+                        .test_support(),
+                )
+            })
             .child(
                 Button::outlined(
                     "settings-backup-browse",

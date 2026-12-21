@@ -24,7 +24,7 @@ use wingman_core::OverviewSlice;
 use crate::icons::symbol_icon;
 use crate::theme::{
     HERO_DISABLED_TRIGGER_BG_DARK_ARGB, HERO_DISABLED_TRIGGER_BG_LIGHT_ARGB,
-    HERO_DISABLED_TRIGGER_FG_ARGB, argb_hsla, role_color,
+    HERO_DISABLED_TRIGGER_FG_ARGB, HERO_DISABLED_TRIGGER_FG_DARK_ARGB, argb_hsla, role_color,
 };
 
 /// Fixed logical width shared by both the Playset pill trigger and its dropdown popup menu
@@ -127,7 +127,11 @@ pub fn render_playset_menu(
         role_color(ColorRole::OnSurface, window, cx).opacity(0.12)
     };
     let disabled_fg = if options.on_hero_surface {
-        argb_hsla(HERO_DISABLED_TRIGGER_FG_ARGB)
+        argb_hsla(if is_dark {
+            HERO_DISABLED_TRIGGER_FG_DARK_ARGB
+        } else {
+            HERO_DISABLED_TRIGGER_FG_ARGB
+        })
     } else {
         role_color(ColorRole::OnSurface, window, cx).opacity(0.38)
     };

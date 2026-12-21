@@ -20,7 +20,7 @@ use gpui_material::{
 use gpui_material_symbols::Symbol;
 use wingman_core::{ContentOverlap, HangarDetails, MissionDetails, ModKind};
 
-use crate::components::tonal_pill;
+use crate::components::{DETAIL_RENAME_ROW_HEIGHT_PX, tonal_pill};
 use crate::icons::symbol_icon;
 use crate::store::format_bytes;
 use crate::theme::role_color;
@@ -201,7 +201,7 @@ fn render_body(
                     div()
                         .w_full()
                         .flex()
-                        .items_end()
+                        .items_center()
                         .gap(px(8.))
                         .child(
                             div().flex_1().min_w_0().child(
@@ -210,6 +210,7 @@ fn render_body(
                                     rust_i18n::t!("manage.rename_label").into_owned(),
                                     rename_input,
                                 )
+                                .min_height(px(DETAIL_RENAME_ROW_HEIGHT_PX))
                                 .clearable(false),
                             ),
                         )
@@ -219,6 +220,7 @@ fn render_body(
                                 rust_i18n::t!("manage.rename_save_btn").into_owned(),
                             )
                             .size(ControlSize::Small)
+                            .height(px(DETAIL_RENAME_ROW_HEIGHT_PX))
                             .disabled(!can_rename)
                             .loading(sess.saving)
                             .on_activate(move |window, cx| on_rename(window, cx)),

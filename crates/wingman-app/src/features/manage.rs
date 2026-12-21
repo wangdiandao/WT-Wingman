@@ -14,15 +14,16 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::{
     Anchor, Animation, AnimationExt as _, AnyElement, App, AppContext as _, Bounds, Context,
     CursorStyle, ElementId, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    PathPromptOptions, Pixels, Render, ScrollHandle, SharedString, StatefulInteractiveElement,
-    Styled, Subscription, Window, div, px,
+    Pixels, Render, Role, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
+    Subscription, Window, div, px,
 };
+use gpui_base::TestSupportExt as _;
 use gpui_material::theme::{ColorRole, CornerRole, LogicalEdges};
 use gpui_material::{
-    Banner, Button, ButtonGroup, ButtonGroupItem, ButtonGroupSelection, ButtonGroupWidth,
-    ButtonVariant, Card, CardColors, Chip, ControlSize, DialogState, Divider, EmptyView,
-    IconButton, MenuItem, Scrollbar, SemanticTone, SplitButton, Switch, Text, TextField,
-    TextFieldEvent, TextFieldState, Tooltip,
+    Banner, Button, ButtonColors, ButtonGroup, ButtonGroupItem, ButtonGroupSelection,
+    ButtonGroupWidth, ButtonShape, ButtonVariant, Card, CardColors, ControlSize, DialogState,
+    Divider, EmptyView, IconButton, MenuItem, Scrollbar, SemanticTone, SplitButton, Switch, Text,
+    TextFieldEvent, TextFieldState, ToggleButton, Tooltip,
 };
 use gpui_material_symbols::Symbol;
 use wingman_core::{
@@ -47,17 +48,18 @@ use crate::components::sound_detail_sheet::{
     SoundDetailCallbacks, SoundDetailSession, render_effective_banks_sheet,
     render_sound_detail_sheet,
 };
-use crate::components::tonal_pill_with_id;
+use crate::components::{
+    TOOLBAR_CONTROL_HEIGHT_PX, render_toolbar_search_field, tonal_pill_with_id,
+};
 use crate::features::localization::{LocToastFn, LocalizationCallbacks, LocalizationView};
 use crate::icons::symbol_icon;
 use crate::store::{
     AppStore, ManageCategory, StatusFilter, fix_skin_extensions_on_core, format_bytes,
     format_core_error, inspect_hangar_on_core, inspect_mission_on_core, inspect_sight_on_core,
     inspect_skin_on_core, mark_sound_verified_on_core, patch_sight_match_exp_class_on_core,
-    rename_mod_on_core, set_skin_preview_on_core, set_sound_bank_disabled_on_core,
-    update_sight_targets_on_core,
+    rename_mod_on_core, set_sound_bank_disabled_on_core, update_sight_targets_on_core,
 };
-use crate::theme::role_color;
+use crate::theme::{role_color, warning_dot_color};
 
 /// Inner height of every 2-column grid card (`102px` inner + `32px` padding + `2px` border = `136px` total).
 const GRID_CARD_INNER_HEIGHT_PX: f32 = 102.0;
@@ -950,65 +952,6 @@ impl ManageView {
         .detach();
     }
 
-    fn pick_skin_detail_cover(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(sess) = self.skin_detail_session.as_ref() else {
-            return;
-        };
-        if sess.saving {
-            return;
-        }
-        let skin_id = sess.skin_id.clone();
-        let rx = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some(
-                rust_i18n::t!("manage.skin_detail.pick_cover_prompt")
-                    .into_owned()
-                    .into(),
-            ),
-        });
-        let core = self.store.read(cx).core_handle();
-        let store = self.store.clone();
-        let on_toast = Rc::clone(&self.callbacks.on_toast);
-
-        cx.spawn_in(window, async move |weak, cx| {
-            let Ok(Ok(Some(mut paths))) = rx.await else {
-                return;
-            };
-            let Some(img_path) = paths.pop() else {
-                return;
-            };
-            let (res, snap) = cx
-                .background_executor()
-                .spawn(async move { set_skin_preview_on_core(&core, &skin_id, &img_path) })
-                .await;
-
-            let _ = weak.update_in(cx, |view, window, cx| {
-                store.update(cx, |s, cx| s.apply_snapshot(snap, cx));
-                match res {
-                    Ok(saved_path) => {
-                        if let Some(s) = view.skin_detail_session.as_mut() {
-                            s.details.preview_image = Some(saved_path);
-                        }
-                        on_toast(
-                            rust_i18n::t!("manage.skin_detail.cover_saved_toast")
-                                .into_owned()
-                                .into(),
-                            window,
-                            cx,
-                        );
-                    }
-                    Err(err) => {
-                        on_toast(format_core_error(&err).into(), window, cx);
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
     fn open_sound_detail(
         &mut self,
         item: &SoundViewItem,
@@ -1586,11 +1529,72 @@ impl ManageView {
             .child(group)
     }
 
-    fn render_filter_bar(&self, has_game_dir: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_filter_bar(
+        &self,
+        has_game_dir: bool,
+        total_count: usize,
+        enabled_count: usize,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let weak_all = cx.entity().downgrade();
         let weak_on = cx.entity().downgrade();
         let weak_off = cx.entity().downgrade();
         let weak_map = cx.entity().downgrade();
+        let disabled_count = total_count.saturating_sub(enabled_count);
+
+        let all_label = if total_count > 0 {
+            format!("{} {total_count}", rust_i18n::t!("manage.filter.all"))
+        } else {
+            rust_i18n::t!("manage.filter.all").into_owned()
+        };
+        let enabled_label = if total_count > 0 {
+            format!("{} {enabled_count}", rust_i18n::t!("manage.filter.enabled"))
+        } else {
+            rust_i18n::t!("manage.filter.enabled").into_owned()
+        };
+        let disabled_label = if total_count > 0 {
+            format!(
+                "{} {disabled_count}",
+                rust_i18n::t!("manage.filter.disabled")
+            )
+        } else {
+            rust_i18n::t!("manage.filter.disabled").into_owned()
+        };
+
+        let filter_colors = ButtonColors {
+            container: Some(role_color(ColorRole::SurfaceContainerHigh, window, cx)),
+            content: Some(role_color(ColorRole::OnSurfaceVariant, window, cx)),
+            checked_container: Some(role_color(ColorRole::SecondaryContainer, window, cx)),
+            checked_content: Some(role_color(ColorRole::OnSecondaryContainer, window, cx)),
+            ..ButtonColors::default()
+        };
+        let filter_padding = LogicalEdges::new(0., 14., 0., 14.);
+
+        let make_filter_btn = |id: &'static str,
+                               label: String,
+                               selected: bool,
+                               target: StatusFilter,
+                               weak: gpui::WeakEntity<Self>| {
+            ToggleButton::tonal(id, label, selected)
+                .size(ControlSize::Small)
+                .height(px(TOOLBAR_CONTROL_HEIGHT_PX))
+                .shape(ButtonShape::Round)
+                .content_padding(filter_padding)
+                .colors(filter_colors)
+                .when(selected, |btn| {
+                    btn.leading_icon(symbol_icon(Symbol::CHECK).size(px(16.)))
+                })
+                .on_change(move |_, _, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        if view.filter != target {
+                            view.filter = target;
+                            view.clear_sound_drag();
+                            cx.notify();
+                        }
+                    });
+                })
+        };
 
         let on_files_primary = Rc::clone(&self.callbacks.on_import_files);
         let on_files_menu = Rc::clone(&self.callbacks.on_import_files);
@@ -1646,6 +1650,17 @@ impl ManageView {
         }
 
         let is_sounds = self.category == ManageCategory::Sounds;
+        let search_field = render_toolbar_search_field(
+            "manage-search-input",
+            "manage-search-clear",
+            rust_i18n::t!("manage.search_label").into_owned(),
+            rust_i18n::t!("manage.search_placeholder").into_owned(),
+            &self.search_input,
+            TOOLBAR_CONTROL_HEIGHT_PX,
+            None,
+            window,
+            cx,
+        );
 
         div()
             .w_full()
@@ -1660,70 +1675,28 @@ impl ManageView {
                     .items_center()
                     .flex_wrap()
                     .gap(px(8.))
-                    .child(
-                        Chip::filter(
-                            "filter-all",
-                            rust_i18n::t!("manage.filter.all").into_owned(),
-                        )
-                        .tonal(true)
-                        .selected(self.filter == StatusFilter::All)
-                        .on_change(move |_, _, cx| {
-                            let _ = weak_all.update(cx, |view, cx| {
-                                if view.filter != StatusFilter::All {
-                                    view.filter = StatusFilter::All;
-                                    view.clear_sound_drag();
-                                    cx.notify();
-                                }
-                            });
-                        }),
-                    )
-                    .child(
-                        Chip::filter(
-                            "filter-enabled",
-                            rust_i18n::t!("manage.filter.enabled").into_owned(),
-                        )
-                        .tonal(true)
-                        .selected(self.filter == StatusFilter::Enabled)
-                        .on_change(move |_, _, cx| {
-                            let _ = weak_on.update(cx, |view, cx| {
-                                if view.filter != StatusFilter::Enabled {
-                                    view.filter = StatusFilter::Enabled;
-                                    view.clear_sound_drag();
-                                    cx.notify();
-                                }
-                            });
-                        }),
-                    )
-                    .child(
-                        Chip::filter(
-                            "filter-disabled",
-                            rust_i18n::t!("manage.filter.disabled").into_owned(),
-                        )
-                        .tonal(true)
-                        .selected(self.filter == StatusFilter::Disabled)
-                        .on_change(move |_, _, cx| {
-                            let _ = weak_off.update(cx, |view, cx| {
-                                if view.filter != StatusFilter::Disabled {
-                                    view.filter = StatusFilter::Disabled;
-                                    view.clear_sound_drag();
-                                    cx.notify();
-                                }
-                            });
-                        }),
-                    )
-                    .child(
-                        div().w(px(240.)).child(
-                            TextField::outlined(
-                                "manage-search-input",
-                                rust_i18n::t!("manage.search_label").into_owned(),
-                                &self.search_input,
-                            )
-                            .show_label(false)
-                            .leading(symbol_icon(Symbol::SEARCH).size(px(18.)))
-                            .placeholder(rust_i18n::t!("manage.search_placeholder").into_owned())
-                            .clearable(true),
-                        ),
-                    ),
+                    .child(make_filter_btn(
+                        "filter-all",
+                        all_label,
+                        self.filter == StatusFilter::All,
+                        StatusFilter::All,
+                        weak_all,
+                    ))
+                    .child(make_filter_btn(
+                        "filter-enabled",
+                        enabled_label,
+                        self.filter == StatusFilter::Enabled,
+                        StatusFilter::Enabled,
+                        weak_on,
+                    ))
+                    .child(make_filter_btn(
+                        "filter-disabled",
+                        disabled_label,
+                        self.filter == StatusFilter::Disabled,
+                        StatusFilter::Disabled,
+                        weak_off,
+                    ))
+                    .child(div().w(px(220.)).child(search_field)),
             )
             .child(
                 div()
@@ -1737,6 +1710,7 @@ impl ManageView {
                                 rust_i18n::t!("manage.sound_detail.effective_map_btn").into_owned(),
                             )
                             .size(ControlSize::Small)
+                            .height(px(TOOLBAR_CONTROL_HEIGHT_PX))
                             .leading_icon(symbol_icon(Symbol::GRAPHIC_EQ))
                             .on_activate(move |window, cx| {
                                 let _ = weak_map.update(cx, |view, cx| {
@@ -1757,6 +1731,7 @@ impl ManageView {
                         )
                         .variant(ButtonVariant::FilledTonal)
                         .size(ControlSize::Small)
+                        .height(px(TOOLBAR_CONTROL_HEIGHT_PX))
                         .menu_anchor(Anchor::TopRight)
                         .leading_icon(symbol_icon(Symbol::UPLOAD))
                         .on_activate(move |window, cx| on_files_primary(window, cx)),
@@ -1764,8 +1739,8 @@ impl ManageView {
             )
     }
 
-    /// Shared fixed-height 2-column grid card container ensuring 100% identical height and
-    /// flush-aligned bottom action rows across Skins, Sights, Localization, Hangars, and Missions.
+    /// Shared fixed-height 2-column grid card container ensuring 100% identical height (`136px`)
+    /// and flush-aligned bottom action rows across Skins, Sights, Hangars, and Missions.
     #[allow(clippy::too_many_arguments)]
     fn render_grid_card(
         &self,
@@ -1781,6 +1756,11 @@ impl ManageView {
         cx: &App,
     ) -> AnyElement {
         let card_bg = card_container_color(enabled, window, cx);
+        let title_role = if enabled {
+            ColorRole::OnSurface
+        } else {
+            ColorRole::OnSurfaceVariant
+        };
         let badge_row = div()
             .flex()
             .items_center()
@@ -1805,7 +1785,7 @@ impl ManageView {
             })
             .child(
                 Text::title_small(title)
-                    .color(ColorRole::OnSurface)
+                    .color(title_role)
                     .truncate_to_container(),
             )
             .when_some(subtitle, |col, sub| {
@@ -1818,6 +1798,7 @@ impl ManageView {
                 )
             });
 
+        let group_name = SharedString::from(format!("{card_id}-grp"));
         Card::elevated(card_id)
             .shape(CornerRole::Large.shape())
             .content_padding(LogicalEdges::all(16.))
@@ -1828,6 +1809,7 @@ impl ManageView {
             })
             .child(
                 div()
+                    .group(group_name)
                     .w_full()
                     .h(px(GRID_CARD_INNER_HEIGHT_PX))
                     .flex()
@@ -1886,27 +1868,42 @@ impl ManageView {
         let details_tip = rust_i18n::t!("manage.skin_details_action").into_owned();
         let details_a11y =
             rust_i18n::t!("manage.skin_details_btn_label", name = rec.display_name).into_owned();
+        let group_name = SharedString::from(format!("skin-card-{}-grp", rec.id));
         let controls = div()
             .flex()
             .items_center()
             .gap(px(4.))
             .flex_shrink_0()
-            .child(Tooltip::plain(
-                SharedString::from(format!("tip-skin-detail-{}", rec.id)),
-                IconButton::standard(
-                    SharedString::from(format!("skin-detail-btn-{}", rec.id)),
-                    details_a11y,
-                    symbol_icon(Symbol::TUNE),
-                )
-                .size(ControlSize::ExtraSmall)
-                .on_activate(move |window, cx| {
-                    let _ = weak_btn.update(cx, |view, cx| {
-                        view.open_skin_detail(item_for_btn.clone(), window, cx);
-                    });
-                }),
-                details_tip,
-            ))
-            .child(self.render_card_controls(
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .opacity(0.62)
+                    .group_hover(group_name, |s| s.opacity(1.0))
+                    .child(Tooltip::plain(
+                        SharedString::from(format!("tip-skin-detail-{}", rec.id)),
+                        IconButton::standard(
+                            SharedString::from(format!("skin-detail-btn-{}", rec.id)),
+                            details_a11y,
+                            symbol_icon(Symbol::TUNE),
+                        )
+                        .size(ControlSize::ExtraSmall)
+                        .on_activate(move |window, cx| {
+                            let _ = weak_btn.update(cx, |view, cx| {
+                                view.open_skin_detail(item_for_btn.clone(), window, cx);
+                            });
+                        }),
+                        details_tip,
+                    ))
+                    .child(self.render_secondary_card_actions(
+                        ModKind::Skin,
+                        &rec.id,
+                        &rec.display_name,
+                        state,
+                    )),
+            )
+            .child(self.render_mod_switch(
                 ModKind::Skin,
                 &rec.id,
                 &rec.display_name,
@@ -1949,6 +1946,7 @@ impl ManageView {
         item: &SoundViewItem,
         state: CardInteractionState,
         enabled_ids_snapshot: &[String],
+        enabled_position: Option<(usize, usize)>,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1970,8 +1968,15 @@ impl ManageView {
         }
 
         let card_bg = card_container_color(item.enabled, window, cx);
+        let warn_dot = warning_dot_color(window, cx);
+        let title_role = if item.enabled {
+            ColorRole::OnSurface
+        } else {
+            ColorRole::OnSurfaceVariant
+        };
         let can_drag = item.enabled && item.priority_index.is_some() && !state.is_read_only;
         let meta_line = format_bytes(rec.byte_size);
+        let has_conflict = item.enabled && !item.conflicting_banks.is_empty();
 
         let meta_row = div()
             .flex()
@@ -1988,35 +1993,108 @@ impl ManageView {
                 ),
             );
 
-        // Stop MouseDown propagation on the right-side controls so clicking Details / Reveal /
-        // Delete / Switch never initiates a card drag.
+        // Stop MouseDown propagation on the right-side controls so clicking Move / Details /
+        // Reveal / Delete / Switch never initiates a card drag.
         let weak_btn = cx.entity().downgrade();
         let item_for_btn = item.clone();
         let details_tip = rust_i18n::t!("manage.sound_details_action").into_owned();
         let details_a11y =
             rust_i18n::t!("manage.sound_details_btn_label", name = rec.display_name).into_owned();
+
+        let move_controls = enabled_position
+            .filter(|&(_, total)| total > 1 && !state.is_read_only)
+            .map(|(idx, total)| {
+                let on_reorder_up = Rc::clone(&self.callbacks.on_reorder_sound);
+                let on_reorder_down = Rc::clone(&self.callbacks.on_reorder_sound);
+                let id_up = rec.id.clone();
+                let name_up = rec.display_name.clone();
+                let id_down = rec.id.clone();
+                let name_down = rec.display_name.clone();
+                let up_tip = rust_i18n::t!("manage.sound_move_up").into_owned();
+                let down_tip = rust_i18n::t!("manage.sound_move_down").into_owned();
+
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.))
+                    .child(Tooltip::plain(
+                        SharedString::from(format!("tip-sound-up-{}", rec.id)),
+                        IconButton::standard(
+                            SharedString::from(format!("sound-move-up-{}", rec.id)),
+                            up_tip.clone(),
+                            symbol_icon(Symbol::ARROW_UPWARD),
+                        )
+                        .size(ControlSize::ExtraSmall)
+                        .disabled(idx == 0)
+                        .on_activate(move |window, cx| {
+                            if idx > 0 {
+                                on_reorder_up(id_up.clone(), name_up.clone(), idx - 1, window, cx);
+                            }
+                        }),
+                        up_tip,
+                    ))
+                    .child(Tooltip::plain(
+                        SharedString::from(format!("tip-sound-down-{}", rec.id)),
+                        IconButton::standard(
+                            SharedString::from(format!("sound-move-down-{}", rec.id)),
+                            down_tip.clone(),
+                            symbol_icon(Symbol::ARROW_DOWNWARD),
+                        )
+                        .size(ControlSize::ExtraSmall)
+                        .disabled(idx + 1 >= total)
+                        .on_activate(move |window, cx| {
+                            if idx + 1 < total {
+                                on_reorder_down(
+                                    id_down.clone(),
+                                    name_down.clone(),
+                                    idx + 1,
+                                    window,
+                                    cx,
+                                );
+                            }
+                        }),
+                        down_tip,
+                    ))
+            });
+
+        let row_group = SharedString::from(format!("sound-row-{}-grp", rec.id));
         let controls = div()
             .flex_shrink_0()
             .flex()
             .items_center()
             .gap(px(4.))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(Tooltip::plain(
-                SharedString::from(format!("tip-sound-detail-{}", rec.id)),
-                IconButton::standard(
-                    SharedString::from(format!("sound-detail-btn-{}", rec.id)),
-                    details_a11y,
-                    symbol_icon(Symbol::TUNE),
-                )
-                .size(ControlSize::ExtraSmall)
-                .on_activate(move |window, cx| {
-                    let _ = weak_btn.update(cx, |view, cx| {
-                        view.open_sound_detail(&item_for_btn, window, cx);
-                    });
-                }),
-                details_tip,
-            ))
-            .child(self.render_card_controls(
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .opacity(0.65)
+                    .group_hover(row_group.clone(), |s| s.opacity(1.0))
+                    .when_some(move_controls, |row, mv| row.child(mv))
+                    .child(Tooltip::plain(
+                        SharedString::from(format!("tip-sound-detail-{}", rec.id)),
+                        IconButton::standard(
+                            SharedString::from(format!("sound-detail-btn-{}", rec.id)),
+                            details_a11y,
+                            symbol_icon(Symbol::TUNE),
+                        )
+                        .size(ControlSize::ExtraSmall)
+                        .on_activate(move |window, cx| {
+                            let _ = weak_btn.update(cx, |view, cx| {
+                                view.open_sound_detail(&item_for_btn, window, cx);
+                            });
+                        }),
+                        details_tip,
+                    ))
+                    .child(self.render_secondary_card_actions(
+                        ModKind::Sound,
+                        &rec.id,
+                        &rec.display_name,
+                        state,
+                    )),
+            )
+            .child(self.render_mod_switch(
                 ModKind::Sound,
                 &rec.id,
                 &rec.display_name,
@@ -2025,6 +2103,7 @@ impl ManageView {
             ));
 
         let row_content = div()
+            .group(row_group)
             .w_full()
             .h(px(SOUND_ROW_INNER_HEIGHT_PX))
             .flex()
@@ -2042,9 +2121,33 @@ impl ManageView {
                     .gap(px(3.))
                     .overflow_hidden()
                     .child(
-                        Text::title_small(rec.display_name.clone())
-                            .color(ColorRole::OnSurface)
-                            .truncate_to_container(),
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .min_w_0()
+                            .when(has_conflict, |r| {
+                                r.child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "sound-conflict-dot-{}",
+                                            rec.id
+                                        )))
+                                        .size(px(7.))
+                                        .rounded_full()
+                                        .bg(warn_dot)
+                                        .flex_shrink_0()
+                                        .test_support(),
+                                )
+                            })
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    Text::title_small(rec.display_name.clone())
+                                        .color(title_role)
+                                        .truncate_to_container(),
+                                ),
+                            ),
                     )
                     .child(meta_row),
             )
@@ -2162,27 +2265,42 @@ impl ManageView {
         let details_tip = rust_i18n::t!("manage.sight_details_action").into_owned();
         let details_a11y =
             rust_i18n::t!("manage.sight_details_btn_label", name = rec.display_name).into_owned();
+        let group_name = SharedString::from(format!("sight-card-{}-grp", rec.id));
         let controls = div()
             .flex()
             .items_center()
             .gap(px(4.))
             .flex_shrink_0()
-            .child(Tooltip::plain(
-                SharedString::from(format!("tip-sight-detail-{}", rec.id)),
-                IconButton::standard(
-                    SharedString::from(format!("sight-detail-btn-{}", rec.id)),
-                    details_a11y,
-                    symbol_icon(Symbol::TUNE),
-                )
-                .size(ControlSize::ExtraSmall)
-                .on_activate(move |window, cx| {
-                    let _ = weak_btn.update(cx, |view, cx| {
-                        view.open_sight_detail(rec_for_btn.clone(), window, cx);
-                    });
-                }),
-                details_tip,
-            ))
-            .child(self.render_card_controls(
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .opacity(0.62)
+                    .group_hover(group_name, |s| s.opacity(1.0))
+                    .child(Tooltip::plain(
+                        SharedString::from(format!("tip-sight-detail-{}", rec.id)),
+                        IconButton::standard(
+                            SharedString::from(format!("sight-detail-btn-{}", rec.id)),
+                            details_a11y,
+                            symbol_icon(Symbol::TUNE),
+                        )
+                        .size(ControlSize::ExtraSmall)
+                        .on_activate(move |window, cx| {
+                            let _ = weak_btn.update(cx, |view, cx| {
+                                view.open_sight_detail(rec_for_btn.clone(), window, cx);
+                            });
+                        }),
+                        details_tip,
+                    ))
+                    .child(self.render_secondary_card_actions(
+                        ModKind::Sight,
+                        &rec.id,
+                        &rec.display_name,
+                        state,
+                    )),
+            )
+            .child(self.render_mod_switch(
                 ModKind::Sight,
                 &rec.id,
                 &rec.display_name,
@@ -2242,32 +2360,48 @@ impl ManageView {
         let details_tip = rust_i18n::t!("manage.hangar_details_action").into_owned();
         let details_a11y =
             rust_i18n::t!("manage.hangar_details_btn_label", name = rec.display_name).into_owned();
+        let group_name = SharedString::from(format!("hangar-card-{}-grp", rec.id));
         let controls = div()
             .flex()
             .items_center()
             .gap(px(4.))
             .flex_shrink_0()
-            .child(Tooltip::plain(
-                SharedString::from(format!("tip-hangar-detail-{}", rec.id)),
-                IconButton::standard(
-                    SharedString::from(format!("hangar-detail-btn-{}", rec.id)),
-                    details_a11y,
-                    symbol_icon(Symbol::TUNE),
-                )
-                .size(ControlSize::ExtraSmall)
-                .on_activate(move |window, cx| {
-                    let _ = weak_btn.update(cx, |view, cx| {
-                        view.open_hangar_detail(rec_for_btn.clone(), window, cx);
-                    });
-                }),
-                details_tip,
-            ))
-            .child(self.render_card_controls(
-                ModKind::Hangar,
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .opacity(0.62)
+                    .group_hover(group_name, |s| s.opacity(1.0))
+                    .child(Tooltip::plain(
+                        SharedString::from(format!("tip-hangar-detail-{}", rec.id)),
+                        IconButton::standard(
+                            SharedString::from(format!("hangar-detail-btn-{}", rec.id)),
+                            details_a11y,
+                            symbol_icon(Symbol::TUNE),
+                        )
+                        .size(ControlSize::ExtraSmall)
+                        .on_activate(move |window, cx| {
+                            let _ = weak_btn.update(cx, |view, cx| {
+                                view.open_hangar_detail(rec_for_btn.clone(), window, cx);
+                            });
+                        }),
+                        details_tip,
+                    ))
+                    .child(self.render_secondary_card_actions(
+                        ModKind::Hangar,
+                        &rec.id,
+                        &rec.display_name,
+                        state,
+                    )),
+            )
+            .child(self.render_hangar_radio_toggle(
                 &rec.id,
                 &rec.display_name,
                 item.enabled,
                 state,
+                window,
+                cx,
             ));
 
         let weak_hdr = cx.entity().downgrade();
@@ -2324,27 +2458,42 @@ impl ManageView {
         let details_tip = rust_i18n::t!("manage.mission_details_action").into_owned();
         let details_a11y =
             rust_i18n::t!("manage.mission_details_btn_label", name = rec.display_name).into_owned();
+        let group_name = SharedString::from(format!("mission-card-{}-grp", rec.id));
         let controls = div()
             .flex()
             .items_center()
             .gap(px(4.))
             .flex_shrink_0()
-            .child(Tooltip::plain(
-                SharedString::from(format!("tip-mission-detail-{}", rec.id)),
-                IconButton::standard(
-                    SharedString::from(format!("mission-detail-btn-{}", rec.id)),
-                    details_a11y,
-                    symbol_icon(Symbol::TUNE),
-                )
-                .size(ControlSize::ExtraSmall)
-                .on_activate(move |window, cx| {
-                    let _ = weak_btn.update(cx, |view, cx| {
-                        view.open_mission_detail(rec_for_btn.clone(), window, cx);
-                    });
-                }),
-                details_tip,
-            ))
-            .child(self.render_card_controls(
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .opacity(0.62)
+                    .group_hover(group_name, |s| s.opacity(1.0))
+                    .child(Tooltip::plain(
+                        SharedString::from(format!("tip-mission-detail-{}", rec.id)),
+                        IconButton::standard(
+                            SharedString::from(format!("mission-detail-btn-{}", rec.id)),
+                            details_a11y,
+                            symbol_icon(Symbol::TUNE),
+                        )
+                        .size(ControlSize::ExtraSmall)
+                        .on_activate(move |window, cx| {
+                            let _ = weak_btn.update(cx, |view, cx| {
+                                view.open_mission_detail(rec_for_btn.clone(), window, cx);
+                            });
+                        }),
+                        details_tip,
+                    ))
+                    .child(self.render_secondary_card_actions(
+                        ModKind::Mission,
+                        &rec.id,
+                        &rec.display_name,
+                        state,
+                    )),
+            )
+            .child(self.render_mod_switch(
                 ModKind::Mission,
                 &rec.id,
                 &rec.display_name,
@@ -2374,23 +2523,19 @@ impl ManageView {
         )
     }
 
-    fn render_card_controls(
+    fn render_secondary_card_actions(
         &self,
         kind: ModKind,
         mod_id: &str,
         display_name: &str,
-        enabled: bool,
         state: CardInteractionState,
     ) -> impl IntoElement {
         let on_reveal = Rc::clone(&self.callbacks.on_reveal_mod);
         let on_delete = Rc::clone(&self.callbacks.on_delete_mod);
-        let on_toggle = Rc::clone(&self.callbacks.on_toggle_mod);
 
         let id_reveal = mod_id.to_owned();
         let id_delete = mod_id.to_owned();
         let name_delete = display_name.to_owned();
-        let id_toggle = mod_id.to_owned();
-        let name_toggle = display_name.to_owned();
 
         let reveal_tip = rust_i18n::t!("manage.reveal_action").into_owned();
         let delete_tip = rust_i18n::t!("manage.delete_mod_action").into_owned();
@@ -2427,26 +2572,94 @@ impl ManageView {
                 }),
                 delete_tip,
             ))
+    }
+
+    fn render_mod_switch(
+        &self,
+        kind: ModKind,
+        mod_id: &str,
+        display_name: &str,
+        enabled: bool,
+        state: CardInteractionState,
+    ) -> impl IntoElement {
+        let on_toggle = Rc::clone(&self.callbacks.on_toggle_mod);
+        let id_toggle = mod_id.to_owned();
+        let name_toggle = display_name.to_owned();
+
+        Switch::new(
+            SharedString::from(format!("mod-switch-{mod_id}")),
+            display_name.to_owned(),
+            enabled,
+        )
+        .show_label(false)
+        .disabled(state.is_read_only)
+        .on_change(move |checked, window, cx| {
+            if !state.is_read_only {
+                on_toggle(
+                    kind,
+                    id_toggle.clone(),
+                    name_toggle.clone(),
+                    checked,
+                    window,
+                    cx,
+                );
+            }
+        })
+    }
+
+    /// Circular single-active radio indicator for mutually exclusive Hangar cards.
+    fn render_hangar_radio_toggle(
+        &self,
+        mod_id: &str,
+        display_name: &str,
+        enabled: bool,
+        state: CardInteractionState,
+        window: &Window,
+        cx: &App,
+    ) -> impl IntoElement {
+        let on_toggle = Rc::clone(&self.callbacks.on_toggle_mod);
+        let id_toggle = mod_id.to_owned();
+        let name_toggle = display_name.to_owned();
+        let primary = role_color(ColorRole::Primary, window, cx);
+        let outline = role_color(ColorRole::Outline, window, cx);
+        let ring_color = if enabled { primary } else { outline };
+
+        gpui_base::Button::new(SharedString::from(format!("mod-switch-{mod_id}")))
+            .role(Role::Button)
+            .accessibility_label(display_name.to_owned())
+            .aria_selected(enabled)
+            .disabled(state.is_read_only)
+            .size(px(32.))
+            .rounded_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .when(!state.is_read_only, |btn| btn.cursor_pointer())
+            .when(state.is_read_only, |btn| btn.opacity(0.38))
+            .on_click(move |_, window, cx| {
+                if !state.is_read_only {
+                    on_toggle(
+                        ModKind::Hangar,
+                        id_toggle.clone(),
+                        name_toggle.clone(),
+                        !enabled,
+                        window,
+                        cx,
+                    );
+                }
+            })
             .child(
-                Switch::new(
-                    SharedString::from(format!("mod-switch-{mod_id}")),
-                    display_name.to_owned(),
-                    enabled,
-                )
-                .show_label(false)
-                .disabled(state.is_read_only)
-                .on_change(move |checked, window, cx| {
-                    if !state.is_read_only {
-                        on_toggle(
-                            kind,
-                            id_toggle.clone(),
-                            name_toggle.clone(),
-                            checked,
-                            window,
-                            cx,
-                        );
-                    }
-                }),
+                div()
+                    .size(px(20.))
+                    .rounded_full()
+                    .border_2()
+                    .border_color(ring_color)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when(enabled, |ring| {
+                        ring.child(div().size(px(10.)).rounded_full().bg(primary))
+                    }),
             )
     }
 }
@@ -2659,7 +2872,8 @@ impl Render for ManageView {
                     .collect();
 
                 let mut enabled_rows = Vec::with_capacity(display_enabled_ids.len());
-                for id in &display_enabled_ids {
+                let total_enabled = display_enabled_ids.len();
+                for (idx, id) in display_enabled_ids.iter().enumerate() {
                     if let Some(item) = enabled_by_id.get(id.as_str()) {
                         let state = CardInteractionState {
                             is_read_only,
@@ -2670,6 +2884,7 @@ impl Render for ManageView {
                             item,
                             state,
                             &canonical_enabled_ids,
+                            Some((idx, total_enabled)),
                             window,
                             cx,
                         ));
@@ -2687,6 +2902,7 @@ impl Render for ManageView {
                         item,
                         state,
                         &canonical_enabled_ids,
+                        None,
                         window,
                         cx,
                     ));
@@ -2982,6 +3198,14 @@ impl Render for ManageView {
             }
         };
 
+        let enabled_in_cat = match self.category {
+            ManageCategory::Skins => snap.skins.enabled_count,
+            ManageCategory::Sounds => snap.sounds.enabled_count,
+            ManageCategory::Sights => snap.sights.enabled_count,
+            ManageCategory::Localization => 0,
+            ManageCategory::Hangars => snap.hangars.enabled_count,
+            ManageCategory::Missions => snap.missions.enabled_count,
+        };
         let show_sound_stale_banner =
             self.category == ManageCategory::Sounds && snap.sounds.stale_count > 0;
         let stale_sound_count = snap.sounds.stale_count;
@@ -3001,7 +3225,13 @@ impl Render for ManageView {
                     .flex()
                     .flex_col()
                     .gap(px(16.))
-                    .child(self.render_filter_bar(has_game_dir, cx))
+                    .child(self.render_filter_bar(
+                        has_game_dir,
+                        total_in_cat,
+                        enabled_in_cat,
+                        window,
+                        cx,
+                    ))
                     .when(show_sound_stale_banner, |col| {
                         col.child(
                             Banner::new(
@@ -3144,12 +3374,6 @@ impl Render for ManageView {
                 let weak = weak_detail.clone();
                 Rc::new(move |window, cx| {
                     let _ = weak.update(cx, |view, cx| view.rename_skin_detail(window, cx));
-                })
-            },
-            on_pick_cover: {
-                let weak = weak_detail.clone();
-                Rc::new(move |window, cx| {
-                    let _ = weak.update(cx, |view, cx| view.pick_skin_detail_cover(window, cx));
                 })
             },
             on_fix_extensions: {

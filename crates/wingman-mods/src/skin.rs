@@ -9,8 +9,6 @@ use wingman_config::{SkinRecord, atomic_write_raw};
 
 use crate::error::ModsError;
 
-/// Allowed preview image extensions for custom skin covers.
-const PREVIEW_IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "webp"];
 /// Reserved Windows device names disallowed as folder names.
 const WINDOWS_RESERVED_NAMES: &[&str] = &[
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
@@ -52,8 +50,6 @@ pub struct SkinDetails {
     pub vehicle_ids: Vec<String>,
     /// Relative `.blk` manifest files present on disk.
     pub blk_files: Vec<String>,
-    /// Optional preview/cover image path inside the managed skin folder.
-    pub preview_image: Option<PathBuf>,
     /// `.dds` textures found on disk with parsed dimensions and compression format.
     pub dds_textures: Vec<DdsTextureInfo>,
     /// Number of `.tga` textures found on disk.
@@ -209,8 +205,8 @@ fn dxgi_format_label(dxgi: u32) -> &'static str {
     }
 }
 
-/// Inspects a managed [`SkinRecord`] directly on disk, extracting real preview images, DDS header
-/// specs, truly missing textures, and fixable `.tga` ↔ `.dds` extension mismatches.
+/// Inspects a managed [`SkinRecord`] directly on disk, extracting DDS header specs, truly missing
+/// textures, and fixable `.tga` ↔ `.dds` extension mismatches.
 pub fn inspect_skin_record(skin: &SkinRecord) -> Result<SkinDetails, ModsError> {
     let deploy_folder_name = skin.effective_deploy_folder().to_owned();
     if !skin.stored_path.is_dir() {
@@ -218,7 +214,6 @@ pub fn inspect_skin_record(skin: &SkinRecord) -> Result<SkinDetails, ModsError> 
             deploy_folder_name,
             vehicle_ids: skin.vehicle_ids.clone(),
             blk_files: skin.blk_files.clone(),
-            preview_image: None,
             dds_textures: Vec::new(),
             tga_texture_count: 0,
             missing_textures: skin.missing_textures.clone(),
@@ -236,7 +231,6 @@ pub fn inspect_skin_record(skin: &SkinRecord) -> Result<SkinDetails, ModsError> 
     let mut dds_textures = Vec::new();
     let mut tga_texture_count = 0usize;
     let mut blk_disk_files = Vec::new();
-    let mut preview_candidates: Vec<(bool, PathBuf)> = Vec::new();
 
     for full in &all_files {
         let Ok(rel) = full.strip_prefix(&skin.stored_path) else {
@@ -269,16 +263,9 @@ pub fn inspect_skin_record(skin: &SkinRecord) -> Result<SkinDetails, ModsError> 
                     .or_insert_with(|| fname.to_owned());
             } else if ext == "blk" {
                 blk_disk_files.push((rel_str, full.clone()));
-            } else if PREVIEW_IMAGE_EXTS.contains(&ext) {
-                let is_named_preview = stem == "preview" || stem.contains("preview");
-                preview_candidates.push((is_named_preview, full.clone()));
             }
         }
     }
-
-    // Prefer explicit `preview.*` image, else first image in the skin directory.
-    preview_candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    let preview_image = preview_candidates.into_iter().next().map(|(_, p)| p);
 
     // Sort DDS textures largest-first so heavy 8K/4K maps surface immediately.
     dds_textures.sort_by(|a, b| {
@@ -363,7 +350,6 @@ pub fn inspect_skin_record(skin: &SkinRecord) -> Result<SkinDetails, ModsError> 
         deploy_folder_name,
         vehicle_ids,
         blk_files,
-        preview_image,
         dds_textures,
         tga_texture_count,
         missing_textures,
@@ -424,41 +410,6 @@ pub fn fix_skin_extension_mismatches(skin: &SkinRecord) -> Result<SkinFixReport,
         fixed_entries,
         total_bytes,
     })
-}
-
-/// Copies a user-selected cover image (`.png`/`.jpg`/`.jpeg`/`.webp`) into the managed skin
-/// directory as `preview.<ext>`, replacing any previous `preview.*` file.
-pub fn set_skin_preview_image(
-    skin: &SkinRecord,
-    source_image: &Path,
-) -> Result<PathBuf, ModsError> {
-    if !source_image.is_file() {
-        return Err(ModsError::InvalidImport(format!(
-            "preview image not found: {}",
-            source_image.display()
-        )));
-    }
-    let ext = source_image
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase)
-        .filter(|e| PREVIEW_IMAGE_EXTS.contains(&e.as_str()))
-        .ok_or_else(|| {
-            ModsError::InvalidImport(
-                "preview image must be a .png, .jpg, .jpeg, or .webp file".to_owned(),
-            )
-        })?;
-
-    for old_ext in PREVIEW_IMAGE_EXTS {
-        let old = skin.stored_path.join(format!("preview.{old_ext}"));
-        if old.is_file() {
-            let _ = fs::remove_file(&old);
-        }
-    }
-
-    let dest = skin.stored_path.join(format!("preview.{ext}"));
-    fs::copy(source_image, &dest).map_err(|e| ModsError::io(&dest, e))?;
-    Ok(dest)
 }
 
 fn rewrite_preserving_prefix(referenced: &str, actual_filename: &str) -> String {

@@ -56,21 +56,36 @@ pub const RUNNING_HERO_CONTAINER_LIGHT_ARGB: u32 = 0xFFC9_E2D2;
 /// running Hero Card.
 pub const RUNNING_HERO_CONTENT_LIGHT_ARGB: u32 = 0xFF16_3523;
 
-/// Soft muted sage light-green ("normal running") Home Hero Card background in dark mode (`#85B096`).
-pub const RUNNING_HERO_CONTAINER_DARK_ARGB: u32 = 0xFF85_B096;
+/// Calm forest emerald status bar/dot accent on the light-mode running Hero Card (`#1E824C`).
+pub const RUNNING_HERO_ACCENT_LIGHT_ARGB: u32 = 0xFF1E_824C;
 
-/// High-contrast deep forest charcoal foreground (`#0E2116`, ~6.9:1 WCAG AA+/AAA) on the dark-mode
+/// Glare-free deep sage ("normal running") Home Hero Card background in dark mode (`#1B3126`).
+pub const RUNNING_HERO_CONTAINER_DARK_ARGB: u32 = 0xFF1B_3126;
+
+/// High-contrast crisp mint-white foreground (`#C9F0D8`, ~10.8:1 WCAG AAA) on the dark-mode
 /// running Hero Card.
-pub const RUNNING_HERO_CONTENT_DARK_ARGB: u32 = 0xFF0E_2116;
+pub const RUNNING_HERO_CONTENT_DARK_ARGB: u32 = 0xFFC9_F0D8;
 
-/// Neutral grey disabled trigger background on the light-green Home Hero Card in light mode.
+/// Calm luminous emerald status bar/dot accent on the dark-mode running Hero Card (`#4ADE80`).
+pub const RUNNING_HERO_ACCENT_DARK_ARGB: u32 = 0xFF4A_DE80;
+
+/// Neutral grey disabled trigger background on the running Home Hero Card in light mode.
 pub const HERO_DISABLED_TRIGGER_BG_LIGHT_ARGB: u32 = 0xFFCC_D1CE;
 
-/// Neutral grey disabled trigger background on the light-green Home Hero Card in dark mode.
-pub const HERO_DISABLED_TRIGGER_BG_DARK_ARGB: u32 = 0xFFB4_BCB8;
+/// Muted dark-sage disabled trigger background on the running Home Hero Card in dark mode.
+pub const HERO_DISABLED_TRIGGER_BG_DARK_ARGB: u32 = 0xFF27_3C31;
 
-/// Muted grey disabled trigger foreground on the light-green Home Hero Card.
+/// Muted grey disabled trigger foreground on the running Home Hero Card in light mode.
 pub const HERO_DISABLED_TRIGGER_FG_ARGB: u32 = 0xFF52_5B56;
+
+/// Muted sage disabled trigger foreground on the running Home Hero Card in dark mode.
+pub const HERO_DISABLED_TRIGGER_FG_DARK_ARGB: u32 = 0xFF96_B2A3;
+
+/// Calm amber indicator dot color in light mode (`#D97706`) for non-blocking conflict signals.
+pub const WARNING_DOT_LIGHT_ARGB: u32 = 0xFFD9_7706;
+
+/// Calm amber indicator dot color in dark mode (`#FBBF24`) for non-blocking conflict signals.
+pub const WARNING_DOT_DARK_ARGB: u32 = 0xFFFB_BF24;
 
 /// Returns `true` when the OS window appearance is dark.
 pub const fn is_dark_appearance(appearance: WindowAppearance) -> bool {
@@ -121,7 +136,7 @@ pub fn build_theme_with(
         resolved,
         ContrastLevel::Standard.value(),
         DynamicVariant::TonalSpot,
-        SpecVersion::Spec2021,
+        SpecVersion::Spec2025,
     );
     MaterialTheme::baseline(resolved)
         .colors(colors)
@@ -150,6 +165,16 @@ pub fn argb_hsla(argb: u32) -> Hsla {
     color(Argb::from_u32(argb))
 }
 
+/// Resolves the light/dark-aware calm amber warning indicator dot color.
+pub fn warning_dot_color(window: &Window, cx: &App) -> Hsla {
+    let is_dark = current_material_theme(window, cx).colors.appearance() == Appearance::Dark;
+    argb_hsla(if is_dark {
+        WARNING_DOT_DARK_ARGB
+    } else {
+        WARNING_DOT_LIGHT_ARGB
+    })
+}
+
 /// Resolved colors for the Home Hero status card and its version pill.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HeroCardPalette {
@@ -161,6 +186,8 @@ pub struct HeroCardPalette {
     pub version_pill_bg: Hsla,
     /// Version pill text color with crisp readability against `version_pill_bg`.
     pub version_pill_fg: Hsla,
+    /// Left accent bar and status dot color when War Thunder is running (`None` when idle).
+    pub status_accent: Option<Hsla>,
 }
 
 /// Returns the Material 3 `(container, on_container)` [`ColorRole`] pair for the idle Home Hero
@@ -178,10 +205,9 @@ pub const fn hero_card_idle_color_roles(has_game_dir: bool) -> (ColorRole, Color
 
 /// Resolves light/dark-aware colors for the Home Hero Card from an explicit [`MaterialTheme`].
 ///
-/// - **Game running**: soft, low-saturation sage light-green ("normal running" status color —
-///   `#C9E2D2` with `#163523` foreground in light mode, `#85B096` with `#0E2116` foreground in
-///   dark mode) paired with a soft dark-tinted translucent version pill (`14%` opacity) for
-///   calm, glare-free readability in both themes.
+/// - **Game running**: calm, glare-free sage status surface (`#C9E2D2` with `#163523` foreground
+///   and `#1E824C` accent in light mode; `#1B3126` deep sage with `#C9F0D8` foreground and
+///   `#4ADE80` accent in dark mode) paired with a soft translucent version pill (`14%` opacity).
 /// - **Idle with configured game directory**: steel-blue (`PrimaryContainer` / `OnPrimaryContainer`).
 /// - **Idle without configured game directory**: neutral surface (`SurfaceContainerHigh` / `OnSurface`).
 pub fn hero_card_palette_for_theme(
@@ -201,11 +227,17 @@ pub fn hero_card_palette_for_theme(
         } else {
             RUNNING_HERO_CONTENT_LIGHT_ARGB
         });
+        let accent = argb_hsla(if is_dark {
+            RUNNING_HERO_ACCENT_DARK_ARGB
+        } else {
+            RUNNING_HERO_ACCENT_LIGHT_ARGB
+        });
         return HeroCardPalette {
             container,
             content,
             version_pill_bg: content.opacity(0.14),
             version_pill_fg: content,
+            status_accent: Some(accent),
         };
     }
 
@@ -215,6 +247,7 @@ pub fn hero_card_palette_for_theme(
         content: color(theme.colors.color(fg_role)),
         version_pill_bg: color(theme.colors.color(ColorRole::Surface)).opacity(0.84),
         version_pill_fg: color(theme.colors.color(ColorRole::OnSurface)),
+        status_accent: None,
     }
 }
 
