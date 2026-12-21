@@ -6,9 +6,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use gpui::{
-    AppContext as _, Bounds, ElementId, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, PlatformInput, Role, SharedString, TestAppContext, WindowAppearance,
-    WindowOptions, point, px, size,
+    AppContext as _, Bounds, ElementId, InputEvent as _, Modifiers, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, PlatformInput, Role, ScrollDelta, ScrollEvent, SharedString,
+    TestAppContext, TouchPhase, WindowAppearance, WindowOptions, point, px, size,
 };
 use gpui_material::foundation::{
     ReduceMotionPreference, current_material_theme, set_reduce_motion_preference,
@@ -4650,6 +4650,181 @@ fn manage_localization_top_bar_and_container_align_with_other_tabs(cx: &mut Test
             loc_import_bounds.right(),
             playset_on_loc.right(),
             "Localization workspace right edge must align flush with Manage top bar right edge"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui::test]
+fn home_settings_and_manage_pages_scroll_vertically_on_wheel(cx: &mut TestAppContext) {
+    let _locale_guard = lock_locale();
+    let temp = TempDir::new().unwrap();
+    let wt_dir = temp.path().join("WT");
+    setup_mock_wt_dir(&wt_dir, Some("2.63.0.21"));
+
+    // Create 10 real skins (5 grid rows × 136px > 520px window height) so Manage overflows cleanly.
+    let mut skin_dirs = Vec::new();
+    for i in 0..10 {
+        let dir = temp.path().join(format!("Skin_Scroll_{i:02}"));
+        write_file(
+            &dir.join(format!("plane_{i:02}.blk")),
+            format!(
+                "name:t=\"user\"\nreplace_tex{{\n from:t=\"p{i:02}*\"\n to:t=\"p{i:02}.dds\"\n}}\n"
+            )
+            .as_bytes(),
+        );
+        write_file(
+            &dir.join(format!("p{i:02}.dds")),
+            &synthetic_dxt5_header(512, 512),
+        );
+        skin_dirs.push(dir);
+    }
+
+    let paths = DataPaths::from_root(temp.path().join("WT-Wingman-Data"));
+    let initial_store = open_idle_store(paths);
+
+    let (store, first_skin_id) = cx.update(|cx| {
+        gpui_material::init(build_theme(WindowAppearance::Light), cx);
+        wingman_editor::init(cx);
+        set_reduce_motion_preference(ReduceMotionPreference::Reduce, cx);
+        apply_locale(AppLocale::ZhCn, cx);
+        let entity = cx.new(|_| initial_store);
+        entity
+            .update(cx, |s, cx| s.set_game_dir(wt_dir.clone(), cx))
+            .unwrap();
+        entity
+            .update(cx, |s, cx| {
+                s.set_deploy_strategy(DeployStrategy::AlwaysCopy, cx)
+            })
+            .unwrap();
+        let ps = entity
+            .update(cx, |s, cx| s.create_playset("滚动测试", cx))
+            .unwrap();
+        entity
+            .update(cx, |s, cx| s.switch_playset_sync(Some(ps.id.clone()), cx))
+            .unwrap();
+        entity.update(cx, |s, cx| s.set_manage_playset_id(Some(ps.id), cx));
+
+        let core = entity.read(cx).core_handle();
+        let enable_opts = CommitImportOptions {
+            enable_in_active_playset: true,
+            ..Default::default()
+        };
+        let mut first_id = String::new();
+        let mut last_snap = None;
+        for dir in &skin_dirs {
+            let (res, snap) = commit_import_on_core(
+                &core,
+                &sniff_on_core(&core, dir).unwrap(),
+                vec![],
+                enable_opts.clone(),
+            );
+            let id = res.unwrap().import_report.imported[0].id().to_owned();
+            if first_id.is_empty() {
+                first_id = id;
+            }
+            last_snap = Some(snap);
+        }
+        if let Some(snap) = last_snap {
+            entity.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+        }
+        (entity, first_id)
+    });
+
+    // Use a short window (1000x520) so Home, Settings, and Manage all overflow vertically.
+    let short_options = WindowOptions {
+        window_bounds: Some(gpui::WindowBounds::Windowed(Bounds::new(
+            point(px(0.), px(0.)),
+            size(px(1000.), px(520.)),
+        ))),
+        ..Default::default()
+    };
+    let store_for_window = store.clone();
+    let (handle, _) = cx.open_material_window(short_options, move |window, cx| {
+        cx.new(|cx| AppShell::new(store_for_window, window, cx))
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.activate_window();
+        window.render_frame(cx);
+
+        // 1. Home page scrolls on mouse wheel when viewport is shorter than dashboard content.
+        let hero_before = window.find("home-hero-card").bounds();
+        window.dispatch_event(
+            ScrollEvent {
+                position: point(px(600.), px(300.)),
+                delta: ScrollDelta::Pixels(point(px(0.), px(-120.))),
+                touch_phase: TouchPhase::Moved,
+                ..Default::default()
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.render_frame(cx);
+        let hero_after = window.find("home-hero-card").bounds();
+        assert!(
+            hero_after.origin.y < hero_before.origin.y,
+            "Home page must scroll vertically on wheel: before={:?}, after={:?}",
+            hero_before.origin.y,
+            hero_after.origin.y
+        );
+
+        // 2. Settings page scrolls on mouse wheel when viewport is shorter than settings sections.
+        window.click("sidebar-item-settings", cx);
+        window.render_frame(cx);
+        let game_row_before = window.find("settings-game-dir-row").bounds();
+        window.dispatch_event(
+            ScrollEvent {
+                position: point(px(600.), px(300.)),
+                delta: ScrollDelta::Pixels(point(px(0.), px(-120.))),
+                touch_phase: TouchPhase::Moved,
+                ..Default::default()
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.render_frame(cx);
+        let game_row_after = window.find("settings-game-dir-row").bounds();
+        assert!(
+            game_row_after.origin.y < game_row_before.origin.y,
+            "Settings page must scroll vertically on wheel: before={:?}, after={:?}",
+            game_row_before.origin.y,
+            game_row_after.origin.y
+        );
+
+        // 3. Manage (Skins / non-Localization tabs) scrolls on mouse wheel and constrains its viewport.
+        window.click("sidebar-item-manage", cx);
+        window.render_frame(cx);
+        let first_card_id = SharedString::from(format!("skin-card-{first_skin_id}"));
+        let card_before = window.find(first_card_id.clone()).bounds();
+        window.dispatch_event(
+            ScrollEvent {
+                position: point(px(600.), px(300.)),
+                delta: ScrollDelta::Pixels(point(px(0.), px(-200.))),
+                touch_phase: TouchPhase::Moved,
+                ..Default::default()
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.render_frame(cx);
+        let card_after = window.find(first_card_id.clone()).bounds();
+        assert!(
+            card_after.origin.y < card_before.origin.y - px(50.),
+            "Manage Skins page must scroll vertically on wheel: before={:?}, after={:?}",
+            card_before.origin.y,
+            card_after.origin.y
+        );
+
+        // Switching category resets scroll offset back to the top.
+        window.click((ElementId::from("manage-category-group"), "sounds"), cx);
+        window.render_frame(cx);
+        window.click((ElementId::from("manage-category-group"), "skins"), cx);
+        window.render_frame(cx);
+        let card_reset = window.find(first_card_id).bounds();
+        assert_eq!(
+            card_reset.origin.y, card_before.origin.y,
+            "Switching Manage category must reset scroll offset back to top"
         );
     })
     .unwrap();

@@ -1504,6 +1504,7 @@ impl ManageView {
         if self.category != category {
             self.category = category;
             self.filter = StatusFilter::All;
+            self.scroll.set_offset(gpui::Point::default());
             self.clear_sound_drag();
             self.pending_reorder = None;
             cx.notify();
@@ -1564,6 +1565,7 @@ impl ManageView {
                     if view.category != next {
                         view.category = next;
                         view.filter = StatusFilter::All;
+                        view.scroll.set_offset(gpui::Point::default());
                         view.search_input.update(cx, |input, cx| {
                             input.set_value("", window, cx);
                         });
@@ -2985,9 +2987,7 @@ impl Render for ManageView {
         let stale_sound_count = snap.sounds.stale_count;
         let scroll_body = div()
             .id("manage-cards-scroll")
-            .flex_1()
-            .min_h_0()
-            .w_full()
+            .size_full()
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
             .child(
