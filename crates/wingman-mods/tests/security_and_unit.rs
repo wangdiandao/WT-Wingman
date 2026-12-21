@@ -564,6 +564,7 @@ fn diff_reconcile_keeps_unchanged_mods_and_skips_unchanged_config_and_loc() {
         strategy: DeployStrategy::AlwaysCopy,
         user_sights_dir: None,
         sync_config_blk: true,
+        loc_workspaces_dir: None,
     };
 
     // 1. Deploy Playset A from scratch

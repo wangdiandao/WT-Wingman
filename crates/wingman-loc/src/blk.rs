@@ -309,7 +309,7 @@ fn find_named_block<'a>(content: &'a str, block_name: &str) -> Option<(usize, us
             continue;
         }
 
-        if depth == 0 && content[i..].starts_with(block_name) {
+        if depth == 0 && bytes[i..].starts_with(block_name.as_bytes()) {
             let prev_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
             let after_name = i + block_name.len();
             if prev_ok {

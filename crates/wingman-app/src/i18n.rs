@@ -3,6 +3,7 @@
 use gpui::App;
 use gpui_material::{MaterialStrings, set_material_strings};
 use wingman_core::Language;
+use wingman_editor::{EditorLabels, set_editor_labels};
 
 /// Supported UI locales for WT-Wingman.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -71,4 +72,48 @@ pub fn apply_locale(locale: AppLocale, cx: &mut App) {
         .maximize(rust_i18n::t!("app.window.maximize", locale = tag).into_owned())
         .restore(rust_i18n::t!("app.window.restore", locale = tag).into_owned());
     set_material_strings(strings, cx);
+    set_editor_labels(
+        EditorLabels {
+            find: rust_i18n::t!("editor.find", locale = tag)
+                .into_owned()
+                .into(),
+            replace: rust_i18n::t!("editor.replace", locale = tag)
+                .into_owned()
+                .into(),
+            match_case: rust_i18n::t!("editor.match_case", locale = tag)
+                .into_owned()
+                .into(),
+            previous_match: rust_i18n::t!("editor.previous_match", locale = tag)
+                .into_owned()
+                .into(),
+            next_match: rust_i18n::t!("editor.next_match", locale = tag)
+                .into_owned()
+                .into(),
+            toggle_replace: rust_i18n::t!("editor.toggle_replace", locale = tag)
+                .into_owned()
+                .into(),
+            close_search: rust_i18n::t!("editor.close_search", locale = tag)
+                .into_owned()
+                .into(),
+            replace_one: rust_i18n::t!("editor.replace_one", locale = tag)
+                .into_owned()
+                .into(),
+            replace_all: rust_i18n::t!("editor.replace_all", locale = tag)
+                .into_owned()
+                .into(),
+            severity_error: rust_i18n::t!("editor.severity_error", locale = tag)
+                .into_owned()
+                .into(),
+            severity_warning: rust_i18n::t!("editor.severity_warning", locale = tag)
+                .into_owned()
+                .into(),
+            severity_info: rust_i18n::t!("editor.severity_info", locale = tag)
+                .into_owned()
+                .into(),
+            severity_hint: rust_i18n::t!("editor.severity_hint", locale = tag)
+                .into_owned()
+                .into(),
+        },
+        cx,
+    );
 }

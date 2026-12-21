@@ -2420,23 +2420,18 @@ fn manage_grid_cards_have_uniform_fixed_height_and_loc_keeps_stable_order(cx: &m
             "All grid card categories must share the exact same uniform fixed height"
         );
 
-        // 3. Localization: identical fixed height AND toggling 2nd card ON does NOT move its position!
-        window.click(
-            (ElementId::from("manage-category-group"), "localization"),
-            cx,
-        );
+        // 3. Skins: toggling 2nd skin card ON keeps its exact in-place slot (no jumping left/up),
+        //    and Manage -> Localization opens the direct CSV workspace (no legacy pack cards).
+        window.click((ElementId::from("manage-category-group"), "skins"), cx);
         window.render_frame(cx);
-        let loc1_before = window
-            .find(SharedString::from(format!("loc-card-{l1_id}")))
+        let s1_before = window
+            .find(SharedString::from(format!("skin-card-{s1_id}")))
             .bounds();
-        let loc2_before = window
-            .find(SharedString::from(format!("loc-card-{l2_id}")))
+        let s2_before = window
+            .find(SharedString::from(format!("skin-card-{s2_id}")))
             .bounds();
-        assert_eq!(loc1_before.size.height, loc2_before.size.height);
-        assert_eq!(loc1_before.size.height, skin1_h);
-
-        // Toggle 2nd localization card ON
-        window.click(SharedString::from(format!("mod-switch-{l2_id}")), cx);
+        assert!(s2_before.origin.x > s1_before.origin.x);
+        window.click(SharedString::from(format!("mod-switch-{s2_id}")), cx);
         window.render_frame(cx);
     })
     .unwrap();
@@ -2445,21 +2440,39 @@ fn manage_grid_cards_have_uniform_fixed_height_and_loc_keeps_stable_order(cx: &m
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         let snap = store.read(cx).manage_snapshot().clone();
-        assert_eq!(snap.localization.items[0].record.id, l1_id);
-        assert!(!snap.localization.items[0].enabled);
-        assert_eq!(snap.localization.items[1].record.id, l2_id);
-        assert!(snap.localization.items[1].enabled);
+        assert_eq!(snap.skins.items[0].record.id, s1_id);
+        assert!(!snap.skins.items[0].enabled);
+        assert_eq!(snap.skins.items[1].record.id, s2_id);
+        assert!(snap.skins.items[1].enabled);
 
-        let loc1_after = window
-            .find(SharedString::from(format!("loc-card-{l1_id}")))
+        let s1_after = window
+            .find(SharedString::from(format!("skin-card-{s1_id}")))
             .bounds();
-        let loc2_after = window
-            .find(SharedString::from(format!("loc-card-{l2_id}")))
+        let s2_after = window
+            .find(SharedString::from(format!("skin-card-{s2_id}")))
             .bounds();
         assert!(
-            loc2_after.origin.x > loc1_after.origin.x,
-            "toggling 2nd localization card ON must keep it in its exact in-place slot (not jump left/up ahead of 1st card)"
+            s2_after.origin.x > s1_after.origin.x,
+            "toggling 2nd skin card ON must keep it in its exact in-place slot (not jump left/up ahead of 1st card)"
         );
+
+        // Switching to Localization renders direct CSV empty state (no legacy loc-card-* grid).
+        window.click(
+            (ElementId::from("manage-category-group"), "localization"),
+            cx,
+        );
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find(SharedString::from(format!("loc-card-{l1_id}")))
+                .is_none(),
+            "legacy loc pack cards must no longer render on Manage -> Localization"
+        );
+        assert!(
+            window.try_find("loc-empty-no-game").is_some(),
+            "expected direct CSV empty-no-game view when game_dir is unset"
+        );
+        let _ = l2_id;
     })
     .unwrap();
 }
@@ -3039,6 +3052,21 @@ fn manage_and_home_cards_declutter_sights_loc_hangars_and_missions(cx: &mut Test
         b"\"<ID|readonly|noverify>\";\"<English>\"\r\n\"missions/clean\";\"Clean Mission\"\r\n",
     );
 
+    let wt_root = temp.path().join("SimulatedWT");
+    write_file(
+        &wt_root.join("config.blk"),
+        b"debug{\n  testLocalization:b=yes\n}\n",
+    );
+    write_file(
+        &wt_root.join("lang/localization.blk"),
+        b"locTable{\r\n  file:t=\"%lang/menu.csv\"\r\n}\r\n",
+    );
+    write_file(
+        &wt_root.join("lang/menu.csv"),
+        "\"<ID|readonly|noverify>\";\"<English>\";\"<Chinese>\"\r\n\"mainmenu/one\";\"One\";\"原一\"\r\n"
+            .as_bytes(),
+    );
+
     let paths = DataPaths::from_root(temp.path().join("WT-Wingman-Data"));
     let initial_store = open_idle_store(paths);
 
@@ -3047,6 +3075,10 @@ fn manage_and_home_cards_declutter_sights_loc_hangars_and_missions(cx: &mut Test
         set_reduce_motion_preference(ReduceMotionPreference::Reduce, cx);
         apply_locale(AppLocale::ZhCn, cx);
         let entity = cx.new(|_| initial_store);
+
+        entity
+            .update(cx, |s, cx| s.set_game_dir(wt_root.clone(), cx))
+            .unwrap();
 
         let ps = entity
             .update(cx, |s, cx| s.create_playset("界面精简测试", cx))
@@ -3075,6 +3107,23 @@ fn manage_and_home_cards_declutter_sights_loc_hangars_and_missions(cx: &mut Test
             let (_, snap) = commit_import_on_core(&core, &plan, vec![], opts.clone());
             entity.update(cx, |s, cx| s.apply_snapshot(snap, cx));
         }
+
+        // Apply one real workspace edit so Home Localization summary reflects real file count.
+        {
+            let mut guard = core.lock().unwrap();
+            guard
+                .set_loc_entry(
+                    &ps.id,
+                    "menu.csv",
+                    "mainmenu/one",
+                    "Chinese",
+                    "改一".to_string(),
+                    "手动编辑",
+                )
+                .unwrap();
+            let snap = guard.snapshot();
+            entity.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+        }
         entity
     });
 
@@ -3086,21 +3135,12 @@ fn manage_and_home_cards_declutter_sights_loc_hangars_and_missions(cx: &mut Test
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
 
-        // 1. Home Localization summary card shows formatted byte size (NOT entry count)
-        let loc_bytes: u64 = store
-            .read(cx)
-            .snapshot()
-            .localization
-            .items
-            .iter()
-            .map(|i| i.record.byte_size)
-            .sum();
-        let expected_loc_size = format_bytes(loc_bytes);
+        // 1. Home Localization summary card shows modified file count in meta slot
         let loc_meta = window.find("home-cat-loc-meta");
-        assert_eq!(
-            loc_meta.value(),
-            Some(expected_loc_size.as_str()),
-            "Home Localization summary card must display byte size `{expected_loc_size}`"
+        assert!(
+            matches!(loc_meta.value(), Some("1 文件" | "1 files")),
+            "Home Localization summary card must display modified file count, got {:?}",
+            loc_meta.value()
         );
 
         // 2a. Manage -> Sounds: NO `.bank` file count (`N .bank`) and NO domain tags
@@ -3208,48 +3248,20 @@ fn manage_and_home_cards_declutter_sights_loc_hangars_and_missions(cx: &mut Test
             );
         }
 
-        // 3. Manage -> Localization: NO CSV count (`N CSV`) and NO entry count (`N 条`)
+        // 3. Manage -> Localization: renders direct CSV workspace instead of legacy pack cards
         window.click(
             (ElementId::from("manage-category-group"), "localization"),
             cx,
         );
         window.render_frame(cx);
-        let loc_id = store.read(cx).manage_snapshot().localization.items[0]
-            .record
-            .id
-            .clone();
         assert!(
-            window
-                .try_find(SharedString::from(format!("loc-card-{loc_id}")))
-                .is_some(),
-            "expected localization card to render"
+            window.try_find("loc-scope-all").is_some(),
+            "expected collapsible CSV file sidebar to render on Manage -> Localization"
         );
         assert!(
-            window
-                .try_find(SharedString::from(format!("loc-card-{loc_id}-subtitle")))
-                .is_none(),
-            "Localization card must omit CSV/entry count subtitle"
+            window.try_find("loc-search-input").is_some(),
+            "expected cross-file fuzzy search input to render"
         );
-        assert!(
-            window
-                .try_find(SharedString::from(format!("loc-paradigm-{loc_id}")))
-                .is_some(),
-            "Localization card must keep paradigm pill"
-        );
-        assert!(
-            window
-                .try_find(SharedString::from(format!("loc-size-{loc_id}")))
-                .is_some(),
-            "Localization card must keep byte size pill"
-        );
-        for el in window.elements() {
-            for txt in [el.label(), el.value()].into_iter().flatten() {
-                assert!(
-                    !txt.contains(" CSV") && !txt.contains(" 条") && !txt.contains(" entries"),
-                    "Localization card must not display CSV count or entry count; found `{txt}`"
-                );
-            }
-        }
 
         // 4. Manage -> Hangars: NO file count (`N 文件` / `N files`) and NO custom-assets tag
         window.click((ElementId::from("manage-category-group"), "hangars"), cx);
@@ -4101,6 +4113,543 @@ fn hangar_mission_detail_sheet_overlaps_and_playset_clone_rename(cx: &mut TestAp
         assert!(
             renamed.contains("BaseSet") && renamed.contains('2'),
             "expected renamed playset to include typed character, got `{renamed}`"
+        );
+    })
+    .unwrap();
+}
+
+fn setup_simulated_loc_wt_dir(root: &Path) {
+    write_file(
+        &root.join("config.blk"),
+        b"debug{\n  testLocalization:b=yes\n}\n",
+    );
+    write_file(
+        &root.join("lang/localization.blk"),
+        b"locTable{\r\n  file:t=\"%lang/menu.csv\"\r\n  file:t=\"%lang/units.csv\"\r\n}\r\n",
+    );
+    write_file(
+        &root.join("lang/menu.csv"),
+        "\"<ID|readonly|noverify>\";\"<English>\";\"<Chinese>\"\r\n\"exp_reasons/kill\";\"Target Destroyed {player}\";\"目标已摧毁 {player}\"\r\n\"mainmenu/btnBattle\";\"To Battle!\";\"加入战斗\"\r\n"
+            .as_bytes(),
+    );
+    write_file(
+        &root.join("lang/units.csv"),
+        "\"<ID|readonly|noverify>\";\"<English>\";\"<Chinese>\"\r\n\"germ_pzkpfw_VI_ausf_h1_tiger_shop\";\"Tiger H1\";\"虎式 H1\"\r\n"
+            .as_bytes(),
+    );
+}
+
+#[gpui::test]
+fn loc_csv_editor_sidebar_fuzzy_search_detail_sheet_raw_csv_and_reset(cx: &mut TestAppContext) {
+    let _locale_guard = lock_locale();
+    let temp = TempDir::new().unwrap();
+    let wt_root = temp.path().join("WT");
+    setup_simulated_loc_wt_dir(&wt_root);
+    let orig_menu = fs::read_to_string(wt_root.join("lang/menu.csv")).unwrap();
+
+    let paths = DataPaths::from_root(temp.path().join("Data"));
+    let initial_store = open_idle_store(paths);
+
+    let (store, ps_id) = cx.update(|cx| {
+        gpui_material::init(build_theme(WindowAppearance::Light), cx);
+        set_reduce_motion_preference(ReduceMotionPreference::Reduce, cx);
+        apply_locale(AppLocale::ZhCn, cx);
+        let entity = cx.new(|_| initial_store);
+        entity
+            .update(cx, |s, cx| s.set_game_dir(wt_root.clone(), cx))
+            .unwrap();
+        let ps = entity
+            .update(cx, |s, cx| s.create_playset("文本编辑测试", cx))
+            .unwrap();
+        entity
+            .update(cx, |s, cx| s.switch_playset_sync(Some(ps.id.clone()), cx))
+            .unwrap();
+        entity.update(cx, |s, cx| s.set_manage_playset_id(Some(ps.id.clone()), cx));
+        (entity, ps.id)
+    });
+
+    let store_for_window = store.clone();
+    let (handle, _) = cx.open_material_window(WindowOptions::default(), move |window, cx| {
+        cx.new(|cx| AppShell::new(store_for_window, window, cx))
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("sidebar-item-manage", cx);
+        window.render_frame(cx);
+        window.click(
+            (ElementId::from("manage-category-group"), "localization"),
+            cx,
+        );
+        window.render_frame(cx);
+
+        // Sidebar scopes and file entries render
+        assert!(window.try_find("loc-scope-all").is_some());
+        assert!(window.try_find("loc-scope-modified").is_some());
+        assert!(window.try_find("loc-scope-favorites").is_some());
+        assert!(window.try_find("loc-scope-kill").is_none());
+        assert!(window.try_find("loc-file-menu.csv").is_some());
+        assert!(window.try_find("loc-file-units.csv").is_some());
+        assert!(window.try_find("loc-cell-current-0").is_some());
+        assert!(
+            window.try_find("loc-det-btn-0").is_none(),
+            "Detail SideSheet button must be removed"
+        );
+        assert!(
+            window.try_find("loc-fav-btn-0").is_some(),
+            "Favorite star button must replace the detail button"
+        );
+
+        // Toggle favorite on row 0, then verify Favorites smart view shows only that row
+        window.click("loc-fav-btn-0", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("loc-scope-favorites", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("loc-cell-current-0").is_some());
+        assert!(window.try_find("loc-cell-current-1").is_none());
+
+        // Switch to menu.csv and test Raw CSV view toggle
+        window.click("loc-file-menu.csv", cx);
+        window.render_frame(cx);
+        window.click((ElementId::from("loc-mode-csv"), "activate"), cx);
+        window.render_frame(cx);
+        assert!(window.try_find("loc-cell-current-0").is_none());
+        window.click((ElementId::from("loc-mode-table"), "activate"), cx);
+        window.render_frame(cx);
+        assert!(window.try_find("loc-cell-current-0").is_some());
+    })
+    .unwrap();
+
+    // Perform an instant edit through core, verify single-row reset & global reset dialog appear
+    cx.update(|cx| {
+        let core = store.read(cx).core_handle();
+        let snap = {
+            let mut guard = core.lock().unwrap();
+            guard
+                .set_loc_entry(
+                    &ps_id,
+                    "menu.csv",
+                    "exp_reasons/kill",
+                    "Chinese",
+                    "重创敌军 {player}".to_string(),
+                    "手动编辑",
+                )
+                .unwrap();
+            guard.snapshot()
+        };
+        store.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+    });
+
+    // Official menu.csv must remain untouched!
+    assert_eq!(
+        fs::read_to_string(wt_root.join("lang/menu.csv")).unwrap(),
+        orig_menu,
+        "official lang/menu.csv must never be mutated"
+    );
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("loc-scope-modified", cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("loc-rev-btn-0").is_some(),
+            "modified row must show single-row reset button"
+        );
+        // Open global reset confirmation dialog
+        window.click("loc-reset-all-btn", cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("loc-reset-all-dialog").is_some(),
+            "clicking Reset All must open confirmation dialog"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui::test]
+fn loc_pack_import_diff_review_and_apply_workspace(cx: &mut TestAppContext) {
+    let _locale_guard = lock_locale();
+    let temp = TempDir::new().unwrap();
+    let wt_root = temp.path().join("WT");
+    setup_simulated_loc_wt_dir(&wt_root);
+
+    // Build a community localization pack with 1 conflict + 1 clean override
+    let pack_dir = temp.path().join("CommunityKillPack");
+    write_file(
+        &pack_dir.join("localization.blk"),
+        b"locTable{\r\n  file:t=\"%lang/menu.csv\"\r\n  file:t=\"%lang/pack/pack_menu.csv\"\r\n}\r\n",
+    );
+    write_file(
+        &pack_dir.join("pack/pack_menu.csv"),
+        "\"<ID|readonly|noverify>\";\"<Chinese>\"\r\n\"exp_reasons/kill\";\"社区击毁 {player}\"\r\n\"mainmenu/btnBattle\";\"立即出击\"\r\n"
+            .as_bytes(),
+    );
+
+    let paths = DataPaths::from_root(temp.path().join("Data"));
+    let initial_store = open_idle_store(paths.clone());
+
+    let (store, ps_id, preview) = cx.update(|cx| {
+        gpui_material::init(build_theme(WindowAppearance::Dark), cx);
+        set_reduce_motion_preference(ReduceMotionPreference::Reduce, cx);
+        apply_locale(AppLocale::ZhCn, cx);
+        let entity = cx.new(|_| initial_store);
+        entity
+            .update(cx, |s, cx| s.set_game_dir(wt_root.clone(), cx))
+            .unwrap();
+        let ps = entity
+            .update(cx, |s, cx| s.create_playset("差异审阅测试", cx))
+            .unwrap();
+        entity
+            .update(cx, |s, cx| s.switch_playset_sync(Some(ps.id.clone()), cx))
+            .unwrap();
+        entity.update(cx, |s, cx| s.set_manage_playset_id(Some(ps.id.clone()), cx));
+
+        let core = entity.read(cx).core_handle();
+        let (preview, snap) = {
+            let mut guard = core.lock().unwrap();
+            // Create a manual edit on exp_reasons/kill so importing the pack produces a Conflict
+            guard
+                .set_loc_entry(
+                    &ps.id,
+                    "menu.csv",
+                    "exp_reasons/kill",
+                    "Chinese",
+                    "我的手动击杀 {player}".to_string(),
+                    "手动编辑",
+                )
+                .unwrap();
+            let preview = guard
+                .preview_loc_pack_diff(Some(&ps.id), &pack_dir, None, Some("Chinese"), false)
+                .unwrap();
+            (preview, guard.snapshot())
+        };
+        entity.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+        (entity, ps.id, preview)
+    });
+
+    assert_eq!(preview.plan.conflict_count, 1);
+    assert_eq!(preview.plan.clean_count, 1);
+
+    let store_for_window = store.clone();
+    let (handle, _) = cx.open_material_window(WindowOptions::default(), move |window, cx| {
+        cx.new(|cx| AppShell::new(store_for_window, window, cx))
+    });
+
+    // Drop the pack onto the window's external drop flow via core + LocalizationView diff API
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("sidebar-item-manage", cx);
+        window.render_frame(cx);
+        window.click(
+            (ElementId::from("manage-category-group"), "localization"),
+            cx,
+        );
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    // Verify applying selected diff items updates workspace & deploys clean CSV without metadata
+    let ws_file = paths.loc_workspace_file(&ps_id);
+    cx.update(|cx| {
+        let core = store.read(cx).core_handle();
+        let snap = {
+            let mut guard = core.lock().unwrap();
+            let items: Vec<wingman_core::LocDiffApplyItem> = preview
+                .plan
+                .entries
+                .iter()
+                .map(|e| wingman_core::LocDiffApplyItem {
+                    target_csv: e.target_csv.clone(),
+                    key: e.key.clone(),
+                    language: e.language.clone(),
+                    value: e.incoming_value.clone(),
+                    base_value: e.base_value.clone(),
+                })
+                .collect();
+            guard
+                .apply_loc_pack_diff(
+                    &ps_id,
+                    &preview.plan.pack_name,
+                    preview.plan.paradigm,
+                    &items,
+                )
+                .unwrap();
+            guard.snapshot()
+        };
+        store.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+    });
+
+    assert!(
+        ws_file.exists(),
+        "workspace JSON must exist at <data_root>/loc_workspaces/"
+    );
+    assert!(
+        !paths.loc_overlays_dir().exists()
+            && !paths.loc_base_dir().exists()
+            && !paths.legacy_loc_workspaces_dir().exists(),
+        "library/ must not contain any legacy custom localization subdirectories"
+    );
+    let wt_wingman_dir = wt_root.join("lang/wt_wingman");
+    let mut deployed_csvs = Vec::new();
+    for entry in fs::read_dir(&wt_wingman_dir).unwrap() {
+        let p = entry.unwrap().path();
+        if p.is_dir() {
+            for sub in fs::read_dir(&p).unwrap() {
+                let sp = sub.unwrap().path();
+                if sp.extension().and_then(|e| e.to_str()) == Some("csv") {
+                    deployed_csvs.push(sp);
+                }
+            }
+        } else if p.extension().and_then(|e| e.to_str()) == Some("csv") {
+            deployed_csvs.push(p);
+        }
+    }
+    assert!(
+        !deployed_csvs.is_empty(),
+        "compiled pure CSV must be deployed under lang/wt_wingman/"
+    );
+    let combined_raw: String = deployed_csvs
+        .iter()
+        .map(|p| fs::read_to_string(p).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(combined_raw.contains("社区击毁 {player}"));
+    assert!(combined_raw.contains("立即出击"));
+    assert!(
+        !combined_raw.contains("source") && !combined_raw.contains("CommunityKillPack"),
+        "compiled game CSV must never contain private origin source metadata"
+    );
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("loc-sources-trigger").is_some(),
+            "Sources menu trigger must be visible with active origin batches"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui::test]
+fn loc_diff_review_ui_renders_conflicts_bulk_actions_and_applies_via_button(
+    cx: &mut TestAppContext,
+) {
+    let _locale_guard = lock_locale();
+    let temp = TempDir::new().unwrap();
+    let wt_root = temp.path().join("WT");
+    setup_simulated_loc_wt_dir(&wt_root);
+
+    let pack_dir = temp.path().join("DiffUiPack");
+    write_file(
+        &pack_dir.join("localization.blk"),
+        b"locTable{\r\n  file:t=\"%lang/menu.csv\"\r\n  file:t=\"%lang/dp/dp_menu.csv\"\r\n}\r\n",
+    );
+    write_file(
+        &pack_dir.join("dp/dp_menu.csv"),
+        "\"<ID|readonly|noverify>\";\"<Chinese>\"\r\n\"exp_reasons/kill\";\"新包击毁 {player}\"\r\n\"mainmenu/btnBattle\";\"立即开战\"\r\n"
+            .as_bytes(),
+    );
+
+    let paths = DataPaths::from_root(temp.path().join("Data"));
+    let initial_store = open_idle_store(paths);
+
+    let (store, preview) = cx.update(|cx| {
+        gpui_material::init(build_theme(WindowAppearance::Light), cx);
+        wingman_editor::init(cx);
+        set_reduce_motion_preference(ReduceMotionPreference::Reduce, cx);
+        apply_locale(AppLocale::ZhCn, cx);
+        let entity = cx.new(|_| initial_store);
+        entity
+            .update(cx, |s, cx| s.set_game_dir(wt_root.clone(), cx))
+            .unwrap();
+        let ps = entity
+            .update(cx, |s, cx| s.create_playset("Diff按钮测试", cx))
+            .unwrap();
+        entity
+            .update(cx, |s, cx| s.switch_playset_sync(Some(ps.id.clone()), cx))
+            .unwrap();
+        entity.update(cx, |s, cx| s.set_manage_playset_id(Some(ps.id.clone()), cx));
+
+        let core = entity.read(cx).core_handle();
+        let (preview, snap) = {
+            let mut guard = core.lock().unwrap();
+            guard
+                .set_loc_entry(
+                    &ps.id,
+                    "menu.csv",
+                    "exp_reasons/kill",
+                    "Chinese",
+                    "旧手动击杀 {player}".to_string(),
+                    "手动编辑",
+                )
+                .unwrap();
+            let preview = guard
+                .preview_loc_pack_diff(Some(&ps.id), &pack_dir, None, Some("Chinese"), false)
+                .unwrap();
+            (preview, guard.snapshot())
+        };
+        entity.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+        (entity, preview)
+    });
+
+    let store_for_window = store.clone();
+    let preview_for_window = preview.clone();
+    let (handle, _) = cx.open_material_window(WindowOptions::default(), move |window, cx| {
+        let callbacks = wingman_app::features::localization::LocalizationCallbacks {
+            on_import_files: std::rc::Rc::new(|_, _| {}),
+            on_import_folder: std::rc::Rc::new(|_, _| {}),
+            on_toast: std::rc::Rc::new(|_, _, _| {}),
+        };
+        let view = cx.new(|cx| {
+            wingman_app::features::localization::LocalizationView::new(
+                store_for_window,
+                callbacks,
+                window,
+                cx,
+            )
+        });
+        view.update(cx, |v, cx| {
+            v.open_diff_preview(preview_for_window, window, cx);
+        });
+        view
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let _ = window.find((ElementId::from("loc-diff-tab-conflicts"), "activate"));
+        let _ = window.find((ElementId::from("loc-diff-tab-clean"), "activate"));
+        let _ = window.find("loc-diff-use-all");
+
+        // Select incoming for all conflicts and click Apply
+        window.click("loc-diff-use-all", cx);
+        window.render_frame(cx);
+        window.click("loc-diff-apply-btn", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("loc-diff-apply-btn").is_none(),
+            "Diff Review must close after applying changes"
+        );
+        assert!(
+            window.try_find("loc-scope-all").is_some(),
+            "Workspace must return to CSV table after applying diff"
+        );
+        let snap = store.read(cx).snapshot().clone();
+        assert_eq!(snap.overview.loc_modified_entries, 2);
+        assert_eq!(snap.overview.loc_modified_files, 1);
+    })
+    .unwrap();
+}
+
+#[gpui::test]
+fn manage_localization_top_bar_and_container_align_with_other_tabs(cx: &mut TestAppContext) {
+    let _locale_guard = lock_locale();
+    let temp = TempDir::new().unwrap();
+    let wt_root = temp.path().join("WT");
+    setup_simulated_loc_wt_dir(&wt_root);
+
+    let paths = DataPaths::from_root(temp.path().join("Data"));
+    let initial_store = open_idle_store(paths);
+
+    let store = cx.update(|cx| {
+        gpui_material::init(build_theme(WindowAppearance::Light), cx);
+        wingman_editor::init(cx);
+        set_reduce_motion_preference(ReduceMotionPreference::Reduce, cx);
+        apply_locale(AppLocale::ZhCn, cx);
+        let entity = cx.new(|_| initial_store);
+        entity
+            .update(cx, |s, cx| s.set_game_dir(wt_root.clone(), cx))
+            .unwrap();
+        let ps = entity
+            .update(cx, |s, cx| s.create_playset("布局对齐测试", cx))
+            .unwrap();
+        entity
+            .update(cx, |s, cx| s.switch_playset_sync(Some(ps.id.clone()), cx))
+            .unwrap();
+        entity.update(cx, |s, cx| s.set_manage_playset_id(Some(ps.id.clone()), cx));
+        entity
+    });
+
+    // Use a wide window (> 1120px + sidebar) so max_w(1120px) + mx_auto actively centers content.
+    let wide_options = WindowOptions {
+        window_bounds: Some(gpui::WindowBounds::Windowed(Bounds::new(
+            point(px(0.), px(0.)),
+            size(px(1600.), px(900.)),
+        ))),
+        ..Default::default()
+    };
+    let store_for_window = store.clone();
+    let (handle, _) = cx.open_material_window(wide_options, move |window, cx| {
+        cx.new(|cx| AppShell::new(store_for_window, window, cx))
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("sidebar-item-manage", cx);
+        window.render_frame(cx);
+
+        let skins_tab_on_skins = window
+            .find((ElementId::from("manage-category-group"), "skins"))
+            .bounds();
+        let playset_on_skins = window.find("manage-playset-menu-trigger").bounds();
+        let skins_filter_left = window
+            .find((ElementId::from("filter-all"), "activate"))
+            .bounds()
+            .origin
+            .x;
+        let skins_import_bounds = window.find("manage-import-split").bounds();
+
+        // Switch to Localization tab
+        window.click(
+            (ElementId::from("manage-category-group"), "localization"),
+            cx,
+        );
+        window.render_frame(cx);
+
+        let skins_tab_on_loc = window
+            .find((ElementId::from("manage-category-group"), "skins"))
+            .bounds();
+        let playset_on_loc = window.find("manage-playset-menu-trigger").bounds();
+
+        assert_eq!(
+            skins_tab_on_skins, skins_tab_on_loc,
+            "Manage category switcher must stay at the exact same position on Localization tab"
+        );
+        assert_eq!(
+            playset_on_skins, playset_on_loc,
+            "Manage playset menu must stay at the exact same position on Localization tab"
+        );
+
+        // Verify the Localization workspace container is constrained to the exact same 1120px column
+        // as the other Manage tabs (both left edge and right edge align flush).
+        let loc_scope_bounds = window.find("loc-scope-all").bounds();
+        let loc_import_bounds = window.find("loc-import-split").bounds();
+        // `loc-scope-all` sits inside the sidebar's `p(px(8.))`, whose outer edge aligns with `filter-all`.
+        assert_eq!(
+            loc_scope_bounds.origin.x,
+            skins_filter_left + px(8.),
+            "Localization workspace left edge must align flush with Skins content left edge"
+        );
+        assert_eq!(
+            loc_import_bounds.right(),
+            skins_import_bounds.right(),
+            "Localization workspace right edge must align flush with Skins content right edge"
+        );
+        assert_eq!(
+            loc_import_bounds.right(),
+            playset_on_loc.right(),
+            "Localization workspace right edge must align flush with Manage top bar right edge"
         );
     })
     .unwrap();

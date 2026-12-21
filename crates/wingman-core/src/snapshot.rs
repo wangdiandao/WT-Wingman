@@ -8,6 +8,7 @@ use wingman_config::{
     SoundModRecord, StoreNotice, ThemeMode,
 };
 use wingman_game::{ConfigBlkStatus, DetectedInstallation, UserSightsLocation};
+use wingman_loc::LocSourceSummary;
 use wingman_mods::{BankConflict, EffectiveBankEntry};
 
 /// Summary of a user-defined playset for navigation / switcher UIs.
@@ -48,6 +49,10 @@ pub struct OverviewSlice {
     pub enabled_sights: usize,
     pub total_locs: usize,
     pub enabled_locs: usize,
+    /// Total overridden localization cells in the active playset workspace.
+    pub loc_modified_entries: usize,
+    /// Number of distinct official CSV files overridden in the active playset workspace.
+    pub loc_modified_files: usize,
     pub hangars_total: usize,
     pub hangars_enabled: usize,
     pub missions_total: usize,
@@ -126,6 +131,14 @@ pub struct SightsSlice {
     pub enabled_count: usize,
 }
 
+/// Summary of an official War Thunder CSV file inside `<WT_ROOT>/lang/`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocFileSummary {
+    pub file_name: String,
+    pub base_entry_count: usize,
+    pub modified_count: usize,
+}
+
 /// Read projection of a single managed localization mod for the `localization` slice.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocViewItem {
@@ -143,6 +156,20 @@ pub struct LocSlice {
     pub mounted_blk_entries: Vec<String>,
     pub total_count: usize,
     pub enabled_count: usize,
+    /// Official CSV files available in `<WT_ROOT>/lang/` (modified-first sorted).
+    pub csv_files: Vec<LocFileSummary>,
+    /// Available language column names across `<WT_ROOT>/lang/*.csv`.
+    pub languages: Vec<String>,
+    /// Active origin source batches in the viewed playset workspace (`Manual` + imported packs).
+    pub sources: Vec<LocSourceSummary>,
+    /// Total overridden cells in the viewed playset workspace.
+    pub modified_entry_count: usize,
+    /// Number of distinct CSV files with overrides in the viewed playset workspace.
+    pub modified_file_count: usize,
+    /// Total bookmarked favorite entries in the viewed playset workspace.
+    pub favorite_entry_count: usize,
+    /// Byte size of the viewed playset's workspace JSON on disk.
+    pub workspace_byte_size: u64,
 }
 
 /// Read projection of a single managed custom hangar for the `hangars` slice.

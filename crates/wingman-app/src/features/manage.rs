@@ -26,11 +26,10 @@ use gpui_material::{
 };
 use gpui_material_symbols::Symbol;
 use wingman_core::{
-    HangarRecord, HangarViewItem, LocViewItem, MissionRecord, MissionViewItem, ModKind,
+    HangarRecord, HangarViewItem, LocPackDiffPreview, MissionRecord, MissionViewItem, ModKind,
     SightRecord, SightScope, SightViewItem, SkinViewItem, SoundViewItem,
 };
 
-use crate::components::import_sheet::loc_paradigm_label;
 use crate::components::playset_menu::{
     PlaysetMenuActions, PlaysetMenuOptions, render_playset_menu,
 };
@@ -49,6 +48,7 @@ use crate::components::sound_detail_sheet::{
     render_sound_detail_sheet,
 };
 use crate::components::tonal_pill_with_id;
+use crate::features::localization::{LocToastFn, LocalizationCallbacks, LocalizationView};
 use crate::icons::symbol_icon;
 use crate::store::{
     AppStore, ManageCategory, StatusFilter, fix_skin_extensions_on_core, format_bytes,
@@ -322,7 +322,7 @@ pub struct ManageCallbacks {
     /// Request confirmation to delete a mod from library (`kind`, `id`, `display_name`).
     pub on_delete_mod: DeleteModFn,
     /// Show a floating snackbar notification.
-    pub on_toast: ManageToastFn,
+    pub on_toast: LocToastFn,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -340,6 +340,7 @@ pub struct ManageView {
     scroll: ScrollHandle,
     playset_actions: PlaysetMenuActions,
     callbacks: ManageCallbacks,
+    localization: Entity<LocalizationView>,
 
     // Transient in-memory state for live whole-card sound drag-reordering
     drag_sound_id: Option<String>,
@@ -436,6 +437,15 @@ impl ManageView {
             ),
         ];
 
+        let loc_callbacks = LocalizationCallbacks {
+            on_import_files: Rc::clone(&callbacks.on_import_files),
+            on_import_folder: Rc::clone(&callbacks.on_import_folder),
+            on_toast: Rc::clone(&callbacks.on_toast),
+        };
+        let localization = cx.new({
+            let store = store.clone();
+            move |cx| LocalizationView::new(store, loc_callbacks, window, cx)
+        });
         Self {
             store,
             category: initial_category,
@@ -444,6 +454,7 @@ impl ManageView {
             scroll: ScrollHandle::new(),
             playset_actions,
             callbacks,
+            localization,
             drag_sound_id: None,
             drag_sound_name: None,
             drag_original_order: None,
@@ -1332,6 +1343,31 @@ impl ManageView {
         .detach();
     }
 
+    /// Opens the full-width Import Pack Diff Review workspace inside the Localization view.
+    pub fn open_loc_diff_preview(
+        &mut self,
+        preview: LocPackDiffPreview,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.category = ManageCategory::Localization;
+        self.localization.update(cx, |loc, cx| {
+            loc.open_diff_preview(preview, window, cx);
+        });
+        cx.notify();
+    }
+
+    /// Notifies [`LocalizationView`] that [`AppStore`] changed.
+    ///
+    /// Does NOT unconditionally clear cached search results — `LocalizationView`'s `QueryCacheKey`
+    /// tracks `(revision, playset_id)` so transient store updates (such as busy messages) never
+    /// trigger redundant full-catalog rescans.
+    pub fn notify_localization(&mut self, cx: &mut Context<Self>) {
+        self.localization.update(cx, |_loc, cx| {
+            cx.notify();
+        });
+    }
+
     fn clear_sound_drag(&mut self) {
         self.drag_sound_id = None;
         self.drag_sound_name = None;
@@ -2174,62 +2210,6 @@ impl ManageView {
         )
     }
 
-    /// Localization Card: ONLY clean real fields (display name, real paradigm badge, byte size,
-    /// reveal, delete, switch — no redundant CSV count or entry count clutter).
-    fn render_loc_card(
-        &self,
-        item: &LocViewItem,
-        state: CardInteractionState,
-        window: &Window,
-        cx: &App,
-    ) -> AnyElement {
-        let rec = &item.record;
-
-        let controls = self.render_card_controls(
-            ModKind::Localization,
-            &rec.id,
-            &rec.display_name,
-            item.enabled,
-            state,
-        );
-
-        let badges = vec![
-            tonal_pill_with_id(
-                SharedString::from(format!("loc-paradigm-{}", rec.id)),
-                &loc_paradigm_label(rec.paradigm),
-                ColorRole::SecondaryContainer,
-                ColorRole::OnSecondaryContainer,
-                true,
-                window,
-                cx,
-            )
-            .into_any_element(),
-            tonal_pill_with_id(
-                SharedString::from(format!("loc-size-{}", rec.id)),
-                &format_bytes(rec.byte_size),
-                ColorRole::SurfaceContainerHigh,
-                ColorRole::OnSurfaceVariant,
-                true,
-                window,
-                cx,
-            )
-            .into_any_element(),
-        ];
-
-        self.render_grid_card(
-            SharedString::from(format!("loc-card-{}", rec.id)),
-            rec.display_name.clone(),
-            None,
-            true,
-            badges,
-            controls,
-            None,
-            item.enabled,
-            window,
-            cx,
-        )
-    }
-
     /// Hangars Card: ONLY clean real fields (display name, entry `.blk` filename, byte size,
     /// details, reveal, delete, switch — no custom-assets tag; backend enforces single-active
     /// hangar per playset).
@@ -2507,6 +2487,64 @@ impl Render for ManageView {
             }
         }
 
+        let weak_menu = cx.entity().downgrade();
+        let playset_menu = render_playset_menu(
+            "manage-playset-menu",
+            ov,
+            self.playset_menu_open,
+            move |next, _, cx| {
+                let _ = weak_menu.update(cx, |view, cx| {
+                    view.playset_menu_open = next;
+                    cx.notify();
+                });
+            },
+            self.playset_actions.clone(),
+            PlaysetMenuOptions {
+                selected_playset_id: manage_playset_id.as_deref(),
+                on_hero_surface: false,
+                disabled: false,
+                lock_active_playset: game_running,
+            },
+            window,
+            cx,
+        );
+
+        // Shared top bar across all 6 Manage tabs so switching to/from Localization never shifts it.
+        let top_bar = div()
+            .w_full()
+            .bg(role_color(ColorRole::Surface, window, cx))
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(1120.))
+                    .mx_auto()
+                    .px(px(28.))
+                    .pt(px(16.))
+                    .pb(px(4.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(16.))
+                    .child(self.render_category_switcher(window, cx))
+                    .child(div().flex_shrink_0().child(playset_menu)),
+            );
+
+        if self.category == ManageCategory::Localization {
+            return div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .min_h_0()
+                .child(top_bar)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .child(self.localization.clone()),
+                );
+        }
+
         enum ManageItems {
             Grid(Vec<AnyElement>),
             Sounds {
@@ -2707,52 +2745,7 @@ impl Render for ManageView {
                     ),
                 )
             }
-            ManageCategory::Localization => {
-                let active_ids: BTreeSet<&str> = if game_running && !is_locked {
-                    active_snap
-                        .localization
-                        .items
-                        .iter()
-                        .filter(|i| i.enabled)
-                        .map(|i| i.record.id.as_str())
-                        .collect()
-                } else {
-                    BTreeSet::new()
-                };
-                (
-                    snap.localization.total_count,
-                    ManageItems::Grid(
-                        snap.localization
-                            .items
-                            .iter()
-                            .filter(|item| {
-                                filter.matches(item.enabled)
-                                    && (!has_search
-                                        || matches_str(&item.record.display_name)
-                                        || item
-                                            .record
-                                            .target_csv_files
-                                            .iter()
-                                            .any(|c| matches_str(c))
-                                        || item
-                                            .record
-                                            .modular_blk_files
-                                            .iter()
-                                            .any(|c| matches_str(c)))
-                            })
-                            .map(|item| {
-                                let state = CardInteractionState {
-                                    is_read_only,
-                                    delete_disabled: is_read_only
-                                        || (game_running
-                                            && active_ids.contains(item.record.id.as_str())),
-                                };
-                                self.render_loc_card(item, state, window, cx)
-                            })
-                            .collect(),
-                    ),
-                )
-            }
+            ManageCategory::Localization => (0, ManageItems::Grid(Vec::new())),
             ManageCategory::Hangars => {
                 let active_hangar_id = if game_running && !is_locked {
                     active_snap.hangars.active_hangar_id.as_deref()
@@ -2987,32 +2980,9 @@ impl Render for ManageView {
             }
         };
 
-        let weak_menu = cx.entity().downgrade();
-        let playset_menu = render_playset_menu(
-            "manage-playset-menu",
-            ov,
-            self.playset_menu_open,
-            move |next, _, cx| {
-                let _ = weak_menu.update(cx, |view, cx| {
-                    view.playset_menu_open = next;
-                    cx.notify();
-                });
-            },
-            self.playset_actions.clone(),
-            PlaysetMenuOptions {
-                selected_playset_id: manage_playset_id.as_deref(),
-                on_hero_surface: false,
-                disabled: false,
-                lock_active_playset: game_running,
-            },
-            window,
-            cx,
-        );
-
         let show_sound_stale_banner =
             self.category == ManageCategory::Sounds && snap.sounds.stale_count > 0;
         let stale_sound_count = snap.sounds.stale_count;
-
         let scroll_body = div()
             .id("manage-cards-scroll")
             .flex_1()
@@ -3383,26 +3353,7 @@ impl Render for ManageView {
             .flex_col()
             .min_h_0()
             // Top bar: Left-aligned category switcher + Right-aligned Playset dropdown menu
-            .child(
-                div()
-                    .w_full()
-                    .bg(role_color(ColorRole::Surface, window, cx))
-                    .child(
-                        div()
-                            .w_full()
-                            .max_w(px(1120.))
-                            .mx_auto()
-                            .px(px(28.))
-                            .pt(px(16.))
-                            .pb(px(4.))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(16.))
-                            .child(self.render_category_switcher(window, cx))
-                            .child(div().flex_shrink_0().child(playset_menu)),
-                    ),
-            )
+            .child(top_bar)
             // Scrollable cards area with native interactive Material 3 scrollbar
             .child(
                 div()

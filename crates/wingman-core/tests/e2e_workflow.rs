@@ -1831,3 +1831,189 @@ fn phase2_skins_sounds_hangars_missions_and_adopt_workflows() {
     assert!(wt_root.join("UserMissions/manual_poly.blk").is_file());
     assert!(core.adopt_existing_user_missions().unwrap().is_empty());
 }
+
+#[test]
+fn direct_csv_workspace_fuzzy_search_diff_apply_and_zero_game_pollution() {
+    use wingman_core::{
+        LocDiffApplyItem, LocDiffKind, LocQueryParams, LocQueryScope, MANUAL_SOURCE_ID,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let wt_root = tmp.path().join("WarThunder");
+    setup_simulated_wt_dir(&wt_root);
+    let data_paths = DataPaths::from_root(tmp.path().join("WT-Wingman-Data"));
+
+    // Populate realistic official lang/*.csv base files (never to be mutated!)
+    let official_menu = "<ID|readonly|noverify>;<English>;<Chinese>\r\n\
+                         exp_reasons/kill;Target destroyed;摧毁目标\r\n\
+                         exp_reasons/critical_hit;Critical hit;致命伤\r\n\
+                         mainmenu/welcome;Welcome {player};欢迎 {player}\r\n";
+    let official_units = "<ID|readonly|noverify>;<English>;<Chinese>\r\n\
+                          us_m1a2_abrams_shop;M1A2 Abrams;M1A2 艾布拉姆斯\r\n\
+                          us_m1a2_abrams_0;M1A2 Abrams;M1A2 艾布拉姆斯\r\n";
+    fs::write(wt_root.join("lang/menu.csv"), official_menu).unwrap();
+    fs::write(wt_root.join("lang/units.csv"), official_units).unwrap();
+
+    let proc_checker = ToggleProcessChecker::default();
+    let mut core =
+        WingmanCore::open_with_process_checker(data_paths, proc_checker.clone()).unwrap();
+    core.set_game_dir(wt_root.clone()).unwrap();
+
+    let ps_active = core.create_playset("直编配置").unwrap();
+    let ps_other = core.create_playset("备用配置").unwrap();
+    core.switch_playset(Some(ps_active.id.clone())).unwrap();
+
+    // 1. Direct inline CSV edit auto-saves and deploys cleanly via Paradigm A localization.blk
+    core.set_loc_entry(
+        &ps_active.id,
+        "menu.csv",
+        "exp_reasons/kill",
+        "Chinese",
+        "一\u{200B}发\\t入魂".into(),
+        "手动编辑",
+    )
+    .unwrap();
+
+    let snap = core.snapshot();
+    assert_eq!(snap.overview.loc_modified_entries, 1);
+    assert_eq!(snap.overview.loc_modified_files, 1);
+    assert_eq!(snap.localization.modified_entry_count, 1);
+    assert_eq!(snap.localization.sources.len(), 1);
+    assert_eq!(snap.localization.sources[0].id, MANUAL_SOURCE_ID);
+
+    // Official lang/menu.csv MUST remain byte-for-byte untouched!
+    assert_eq!(
+        fs::read_to_string(wt_root.join("lang/menu.csv")).unwrap(),
+        official_menu
+    );
+    // Deployed modular CSV under lang/wt_wingman/ MUST contain pure CSV with ZERO source metadata!
+    let blk_text = fs::read_to_string(wt_root.join("lang/localization.blk")).unwrap();
+    assert!(blk_text.contains("%lang/wt_wingman/"));
+    let deployed_rel = snap.localization.mounted_blk_entries[0]
+        .strip_prefix("%lang/")
+        .unwrap();
+    let deployed_csv = fs::read_to_string(wt_root.join("lang").join(deployed_rel)).unwrap();
+    assert!(deployed_csv.contains("exp_reasons/kill"));
+    assert!(deployed_csv.contains("一\u{200B}发\\t入魂"));
+    assert!(!deployed_csv.contains("source_id"));
+    assert!(!deployed_csv.contains("手动编辑"));
+
+    // 2. Cross-file fuzzy search matches both custom text & keys
+    let (rows, total) = core.query_loc_rows(
+        Some(&ps_active.id),
+        &LocQueryParams {
+            scope: LocQueryScope::AllFiles,
+            language: "Chinese".into(),
+            query: "一魂".into(),
+            modified_only: false,
+            source_filter: None,
+            limit: None,
+        },
+    );
+    assert_eq!(total, 1);
+    assert_eq!(rows[0].key, "exp_reasons/kill");
+
+    // 3. Import a community pack via 3-way Diff Preview & Selective Apply
+    let pack_zip = tmp.path().join("community_loc.zip");
+    make_synthetic_zip(
+        &pack_zip,
+        &[
+            (
+                "menu.csv",
+                "<ID|readonly|noverify>;<Chinese>\r\n\
+                 exp_reasons/kill;社区击杀\r\n\
+                 exp_reasons/critical_hit;社区致命伤\r\n"
+                    .as_bytes(),
+            ),
+            (
+                "units.csv",
+                "<ID|readonly|noverify>;<Chinese>\r\n\
+                 us_m1a2_abrams_shop;M1A2 历史名称\r\n"
+                    .as_bytes(),
+            ),
+        ],
+    );
+    let preview = core
+        .preview_loc_pack_diff(Some(&ps_active.id), &pack_zip, None, Some("Chinese"), false)
+        .unwrap();
+    assert_eq!(preview.plan.conflict_count, 1); // exp_reasons/kill conflicts with manual edit
+    assert_eq!(preview.plan.clean_count, 2); // critical_hit + us_m1a2_abrams_shop
+    assert_eq!(preview.plan.entries[0].kind, LocDiffKind::Conflict);
+
+    // Apply ONLY the 2 clean overrides (keep manual edit on conflict!)
+    let apply_items: Vec<LocDiffApplyItem> = preview
+        .plan
+        .entries
+        .iter()
+        .filter(|e| e.kind == LocDiffKind::CleanOverride)
+        .map(|e| LocDiffApplyItem {
+            target_csv: e.target_csv.clone(),
+            key: e.key.clone(),
+            language: e.language.clone(),
+            value: e.incoming_value.clone(),
+            base_value: e.base_value.clone(),
+        })
+        .collect();
+    let (batch_source_id, applied, _) = core
+        .apply_loc_pack_diff(
+            &ps_active.id,
+            &preview.plan.pack_name,
+            preview.plan.paradigm,
+            &apply_items,
+        )
+        .unwrap();
+    assert_eq!(applied, 2);
+    let snap2 = core.snapshot();
+    assert_eq!(snap2.localization.modified_entry_count, 3);
+    assert_eq!(snap2.localization.modified_file_count, 2);
+    assert_eq!(snap2.localization.sources.len(), 2);
+
+    // 4. Game running guard: active playset edit refused, inactive playset edit succeeds!
+    proc_checker.set_running(&["aces.exe"]);
+    let err = core
+        .set_loc_entry(
+            &ps_active.id,
+            "menu.csv",
+            "exp_reasons/kill",
+            "Chinese",
+            "运行中修改".into(),
+            "手动编辑",
+        )
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        CoreError::Mods(ModsError::GameRunning { .. })
+    ));
+
+    let inactive_res = core
+        .set_loc_entry(
+            &ps_other.id,
+            "menu.csv",
+            "exp_reasons/kill",
+            "Chinese",
+            "备用击杀".into(),
+            "手动编辑",
+        )
+        .unwrap();
+    assert!(inactive_res.is_none());
+    proc_checker.set_running(&[]);
+
+    // 5. Per-source batch revert removes ONLY the imported batch; manual edit survives!
+    let (reverted_batch, _) = core
+        .revert_loc_source(&ps_active.id, &batch_source_id)
+        .unwrap();
+    assert_eq!(reverted_batch, 2);
+    assert_eq!(core.snapshot().localization.modified_entry_count, 1);
+
+    // 6. Single-entry revert & global revert cleanly unmount localization.blk!
+    core.revert_loc_entry(&ps_active.id, "menu.csv", "exp_reasons/kill", "Chinese")
+        .unwrap();
+    let snap_clean = core.snapshot();
+    assert_eq!(snap_clean.localization.modified_entry_count, 0);
+    assert!(snap_clean.localization.mounted_blk_entries.is_empty());
+    assert!(
+        !fs::read_to_string(wt_root.join("lang/localization.blk"))
+            .unwrap()
+            .contains("wt_wingman")
+    );
+}

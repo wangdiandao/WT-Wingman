@@ -11,6 +11,7 @@ pub mod csv;
 pub mod detect;
 pub mod error;
 pub mod overlay;
+pub mod workspace;
 
 pub use blk::{
     LocalizationBlk, OFFICIAL_LANG_CSV_FILES, is_official_lang_csv_name, mount_overlay_entries,
@@ -32,6 +33,15 @@ pub use overlay::{
     CsvDiffResult, LocOverlay, ModularCsvFile, OVERLAY_SCHEMA_VERSION, diff_csv_tables,
     extract_modular_overlay, extract_pack_json_overlay, extract_table_entries,
     import_csv_as_overlay,
+};
+pub use workspace::{
+    LocBaseCatalog, LocBaseFile, LocDiffApplyItem, LocDiffEntry, LocDiffFileStat, LocDiffKind,
+    LocDiffPlan, LocOverrideEntry, LocQueryParams, LocQueryScope, LocRowHandle, LocRowRef,
+    LocRowView, LocSourceKind, LocSourceRecord, LocSourceSummary, LocWorkspace, MANUAL_SOURCE_ID,
+    WORKSPACE_SCHEMA_VERSION, apply_diff_items_to_workspace, compute_pack_diff,
+    detect_missing_placeholders, extract_detected_pack_patches, fuzzy_match_score,
+    has_special_loc_chars, is_kill_message_key, make_diff_entry_id, materialize_row_handle,
+    query_workspace_handles, query_workspace_rows,
 };
 
 #[cfg(test)]
@@ -122,6 +132,11 @@ mod tests {
         let blk = LocalizationBlk::parse(original).unwrap();
         assert_eq!(blk.official_entries(), vec!["menu.csv", "units.csv"]);
         assert!(blk.custom_overlay_entries().is_empty());
+
+        // UTF-8 BOM + multibyte comments must never trigger UTF-8 char-boundary panics
+        let with_bom = format!("\u{feff}// 中文注释\r\n{original}");
+        let blk_bom = LocalizationBlk::parse(&with_bom).unwrap();
+        assert_eq!(blk_bom.official_entries(), vec!["menu.csv", "units.csv"]);
 
         let mounted = mount_overlay_entries(
             original,

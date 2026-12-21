@@ -76,7 +76,7 @@ flowchart TD
     end
 
     subgraph LibRoot["受管资源库 / 备份目录 (默认位于程序安装目录，与游戏目录隔离)"]
-        LibFiles["library/{skins, sounds, sights, loc_overlays, loc_base, hangars, missions}/ | backups/"]
+        LibFiles["library/{skins, sounds, sights, loc_workspaces, loc_overlays, loc_base, hangars, missions}/ | backups/"]
         MetaDb["settings.toml | local.toml | library & ledger"]
     end
 
@@ -145,7 +145,7 @@ flowchart BT
 | `wingman-sys` | lib | 操作系统原生抽象（优先交付 Windows，保留 macOS/Linux Trait 边界）：NTFS 硬链接与目录联接、同卷判断、运行进程检测（`aces.exe` / `aces-min-cpu.exe` / `aces-be.exe`）、资源管理器定位/外部打开、程序目录可写探测与单实例锁 | 屏蔽平台细节，提供可 Mock 的无头测试后端 |
 | `wingman-game` | lib | 多源《战争雷霆》安装目录探测（Steam `libraryfolders.vdf` + App `236390`、Gaijin 独立版注册表与 `%LOCALAPPDATA%\WarThunder`、Epic Games 清单、常见磁盘路径、手动选择）、版本读取（`content/pkg_main.ver` / `warthunder.yup` / PE 版本）、现代按账号 UID 与旧版 `UserSights` 路径探测、`UserMissions/` 与受账本追踪的机库根目录/自定义资产路径边界、带改前备份与只读检测的 `config.blk` 开关管理（`enable_mod`、`testLocalization`、`hangarBlk`） | 严格路径白名单边界：绝不读写已校验自定义表面之外的任何游戏文件 |
 | `wingman-mods` | lib | 领域模型、基于内容的 6 类资源嗅探器（`wingman-mods::sniff`）与多格式安全摄取（`.zip` / `.rar` / `.7z` / 原始文件夹 / 独立 `.blk`·`.csv`·`.bank` + 单层嵌套压缩包探测）、可执行文件过滤/拦截（`.exe`/`.dll`）、语义消歧与多变体选择、音效 `.bank` 冲突检测与优先级分层、双路径炮镜部署、互斥单选机库部署与回滚、多选任务/试车场部署、事务化播放集对账与纯净模式回滚 | 仅针对注入的根目录执行纯领域与文件系统操作，可在临时模拟游戏目录上 100% 无头测试 |
-| `wingman-loc` | lib | 流式分号分隔 CSV 读写器（UTF-8 / BOM / GB18030、`\r\n`/`\n`/`\r`、原样保留 `\t` 与 `U+200B`）、**范式 A 原生 `localization.blk` 模块化叠加挂载**（不覆写官方 CSV）与全量表差分/编译管线、多变体 CSV 域推断、`pack.json` 文本包解析与任务专用 `usr_*.csv` 隔离（避免混入全局 `lang/`） | 永不破坏官方原始 CSV 与基底快照；确定性输出并附带结构化诊断 |
+| `wingman-loc` | lib | 流式分号分隔 CSV 读写器（UTF-8 / BOM / GB18030、`\r\n`/`\n`/`\r`、原样保留 `\t` 与 `U+200B`）、按播放集隔离的轻量来源追踪工作区（`LocWorkspace`）、跨文件模糊搜索、**三方 Diff（官方基底 / 当前工作区 / 导入包）与冲突合并**、**范式 A 原生 `localization.blk` 模块化叠加挂载**（绝不覆写官方 CSV 且不向游戏写入私有元数据）、多变体 CSV 域推断、`pack.json` 文本包解析与任务专用 `usr_*.csv` 隔离 | 永不破坏官方原始 CSV 或向 `<WT_ROOT>/lang/` 写入私有字段；确定性输出并附带结构化诊断 |
 | `wingman-core` | lib | 单写者 `AppCoordinator` / `WingmanCore`、强类型 `AppCommand` 调度、仅含真实数据的分域 `AppSnapshot` 发布（覆盖全部 6 类受管资源）、播放集创建/删除/切换、后台嗅探导入与部署对账、配置备份导出与诊断脱敏 | **严禁依赖任何 GPUI / `gpui-material` Crate**；支持 100% 无头集成测试 |
 | `wingman-ui-kit` | lib | 基于 `gpui-material` 的设计系统薄层：动态主题投影、分段容器与主控胶囊复合件、虚拟列表/网格辅助、原生 2D DDS/图片缩略图解码预览、原生 GPUI Canvas 炮镜准星渲染器 | 隔离上游 `gpui-material` API 演进；**不含任何业务领域状态** |
 | `wingman-app` | bin | 桌面组合根与垂直功能切片 UI（`shell/` + `features/{overview,skins,sounds,sights,localization,hangars,missions,settings}/`）、Tokio ↔ GPUI 桥接与全局拖放导入流 | 各 `feature` 模块**禁止互相 import 内部实现**，统一经由 `AppCommand` / `UiStore` / `ShellHandle` 通信 |
@@ -176,7 +176,7 @@ crates/wingman-app/src/
     ├── skins/               # 虚拟化涂装网格/列表、筛选、SkinDetailSheet（2D 纹理预览）
     ├── sounds/              # 音效（语音包/VWS/武器/引擎/击杀/音乐）优先级列表、冲突横幅、生效映射抽屉
     ├── sights/              # 作用域筛选列表、SightDetailSheet（Canvas 准星预览 + .blk）
-    ├── localization/        # 覆写包管理、击杀提示快捷表单、全部词条虚拟表、重编译
+    ├── localization/        # 左侧文件导航（含收藏文本）+ 虚拟化 CSV 直编表、后台跨文件模糊搜索、来源撤回、全宽 Diff 审查与应用
     ├── hangars/             # 自定义机库互斥单选列表、入口 .blk 与自定义 content/ 资产信息
     ├── missions/            # 自定义任务与试车场多选列表、.blk / usr_*.csv / content/ 资产信息
     └── settings/            # 游戏目录探测与选择、备份/资源库目录、部署策略、界面语言
@@ -189,7 +189,7 @@ crates/wingman-app/src/
    - `skins: Arc<SkinsSlice>`（涂装索引、载具 ID、缺失纹理告警、计数）
    - `sounds: Arc<SoundsSlice>`（当前播放集按优先级排序的音效包——覆盖语音包、VWS、武器/引擎/击杀音效与音乐，`.bank` 域标签、冲突图、最终生效文件映射）
    - `sights: Arc<SightsSlice>`（炮镜索引、目标作用域、检测到的 UID / 旧版 `UserSights` 路径）
-   - `localization: Arc<LocalizationSlice>`（`lang/` 与 `localization.blk` 健康度、有序覆写包列表、范式与编译/Rebase 诊断）
+   - `localization: Arc<LocalizationSlice>`（`lang/` 与 `localization.blk` 健康度、官方 CSV 文件及修改统计、来源批次摘要与当前播放集已修改词条计数）
    - `hangars: Arc<HangarsSlice>`（机库索引、入口 `<hangar>.blk`、可选伴生任务 `.blk`、自定义 `content/pkg_local/` 标记、单播放集互斥单选激活态）
    - `missions: Arc<MissionsSlice>`（自定义任务与试车场索引、任务 `.blk` 清单、`usr_*.csv` 与自定义 `content/` 标记、单播放集多选启用态）
    - `settings: Arc<SettingsSlice>`（游戏目录列表、备份/资源库目录、部署策略、语言与启动恢复 `StoreNotice`）
@@ -237,27 +237,27 @@ crates/wingman-app/src/
   - **机库（单选互斥）**：每个播放集仅允许激活 **1 个机库**（受《战争雷霆》单一 `hangarBlk` 约束）；部署时将 `<hangar>.blk`、可选伴生任务 `.blk` 与 `content/pkg_local/` 资产按部署账本落盘至 `<WT_ROOT>/` 并无损写入 `config.blk` 顶层 `hangarBlk:t="<hangar>.blk"`；停用或回滚至纯净模式时，完整清理账本登记的机库文件并移除 `config.blk` 中的 `hangarBlk`；
   - **任务 / 试车场（多选启用）**：单个播放集可同时启用多个自定义任务/试车场，按部署账本部署至 `<WT_ROOT>/UserMissions/`（`*.blk` + `usr_*.csv`）及可选 `<WT_ROOT>/content/`，停用或切换纯净模式时精准清理账本记录，绝不触碰玩家自建私有任务。
 
-### 5.3 双范式自定义文本引擎（`wingman-loc`）
+### 5.3 CSV 直编工作区与范式 A 无损文本引擎（`wingman-loc`）
 
-直接手改游戏 `lang/*.csv` 在大版本更新后必然导致新载具、新 UI 词条回退为原始键名。`wingman-loc` 同时支持**范式 A 原生 `localization.blk` 模块化挂载**与**全量 CSV 差分/编译管线**：
+直接修改游戏目录 `lang/*.csv` 在大版本更新后容易导致新载具、新 UI 词条回退为原始键名。`wingman-loc` 采用「**界面直编 CSV + 底层按播放集存增量工作区 + 范式 A `localization.blk` 无损挂载**」架构：
 
 ```mermaid
 flowchart LR
-    Src["社区/自定义文本包 (范式 A/B/C/D)"] --> Detect["语义识别与任务 usr_*.csv 过滤"]
-    Detect -- "范式 A: 原生模块化挂载 (优先)" --> Mount["写入 lang/wt_wingman/*.csv 并无损追加 localization.blk locTable"]
-    Detect -- "范式 B/C/D: 差分提取与声明式编译" --> Base["官方基底 lang/*.csv (只读快照)"]
-    Base --> Compile["有序 Overlay 编译 + 编码/字符保真校验"]
-    Compile -- "通过" --> Commit["原子写入或模块化挂载至 <WT_ROOT>/lang/"]
-    Compile -- "诊断" --> Report["输出结构化 Rebase / 孤儿键 / 冲突报告"]
+    Base["官方 <WT_ROOT>/lang/*.csv (只读基准)"] --> Editor["CSV 直编工作台 + 跨文件模糊搜索"]
+    Pack["导入文本包 (范式 A/B/C/D / 单 CSV)"] --> Diff["三方 Diff (基底 vs 当前工作区 vs 导入包)"]
+    Diff -- "用户选择冲突胜出方并应用" --> Ws["播放集增量工作区 (<data_root>/loc_workspaces/<playset_id>.json)"]
+    Editor -- "行内直编 / 收藏 / 单条还原 / 按来源撤回 / 全局还原" --> Ws
+    Ws -- "仅提取纯净键值对编译为标准分号 CSV" --> Mount["写入 lang/wt_wingman/<playset_id>/ 并无损挂载至 localization.blk"]
 ```
 
-- **范式 A（`localization.blk` 原生模块化挂载）**：解析并维护 `<WT_ROOT>/lang/localization.blk` 中的 `locTable` 自定义 CSV 条目（如 `file:t="%lang/wt_wingman/..."`），在不修改或覆盖官方 `lang/*.csv` 的前提下直接叠加自定义文本；停用或切换至纯净模式时仅卸载本工具挂载的条目，天然免疫大版本新增词条丢失。
-- **全量 CSV 差分、多变体与重编译（范式 B / C / D）**：支持将社区全量 `menu.csv` / `units.csv` 与官方基底做差转为声明式覆写包，识别多变体非标准 CSV 并根据键名模式（`*_shop`、`*_0`、`*_1`）推断目标域，兼容 `pack.json` 文本包，同时隔离归属自定义任务的 `usr_*.csv`（任务文本由 `wingman-mods` 随任务部署至 `UserMissions/`，不混入全局 `lang/`）；游戏更新后一键刷新基底并重编译，结构化列出上游变更或孤儿键。
+- **按播放集隔离的增量工作区、收藏与来源追踪（零游戏污染）**：每个播放集在数据根目录独占 `<data_root>/loc_workspaces/<playset_id>.json`（不再在 `library/` 下建立自定义文本子目录），存储修改过的 `(target_csv, key, language) -> (value, source_id)`、来源批次元数据（`手动编辑` 或导入包批次）以及用户收藏的 `(target_csv, key)` 词条集合，支持单条还原默认、按来源整批撤回与全局还原默认（全局还原保留收藏清单）。**来源与收藏元数据仅留在受管数据根目录，绝不写入任何游戏 CSV 或 `localization.blk`**；老版本 `library/loc_overlays/` 与 `library/loc_workspaces/` 会在加载时自动无损迁移并清理空目录。
+- **范式 A（`localization.blk` 原生模块化挂载）**：部署时将当前播放集工作区导出为标准纯净战雷分号 CSV（`<ID|readonly|noverify>;<Language>...`）写入 `<WT_ROOT>/lang/wt_wingman/<playset_id>/`，并在 `<WT_ROOT>/lang/localization.blk` 的 `locTable` 末尾无损登记；官方 `lang/*.csv` 全程只读不受改写，切回纯净模式或全局还原时完整卸载挂载项并清理生成文件。
+- **零卡顿跨文件模糊搜索与导入三方 Diff 引擎**：基于不可变 `Arc<LocBaseCatalog>` 与轻量句柄索引在后台线程执行零分配模糊匹配，UI 仅按视口惰性物化可见行；导入社区包（范式 A / B / C / D）时自动跳过任务专用 `usr_*.csv`，并与官方基底及当前播放集做三方差分，将结果清晰划分为新增覆写、冲突项与新增键，供用户审查决策后原子合入（大包 Diff 退出时在后台线程释放内存，保持零卡顿）。
 - **严格字符与编码保真**：流式支持 UTF-8、UTF-8 BOM、GB18030 回退、`\r\n` / `\n` / 独立 `\r` 与含分号/换行的双引号字段，并**严格原样保留制表符 `\t` 与零宽空格 `U+200B`**，确保中文社区文本包的防折行与排版控制不被破坏。
 
 ### 5.4 双域持久化、默认资源库路径与启动自愈（`wingman-config`）
 
-- **默认落盘于程序安装目录**：受管备份/资源库目录默认位于程序安装目录下（如 `<exe_dir>/WT-Wingman-Data` 或 `<exe_dir>/data`，内部组织 `library/{skins,sounds,sights,loc_overlays,loc_base,hangars,missions}` 与 `backups/`），可在设置页自定义或通过 `--data-dir` / `WT_WINGMAN_DATA_DIR` 覆盖；若安装目录不可写则自动安全回退至用户本地数据目录，Debug 构建使用隔离目录避免污染正式数据。
+- **默认落盘于程序安装目录**：受管备份/资源库目录默认位于程序安装目录下（如 `<exe_dir>/WT-Wingman-Data` 或 `<exe_dir>/data`，内部组织 `library/{skins,sounds,sights,hangars,missions}`、`loc_workspaces/` 与 `backups/`），可在设置页自定义或通过 `--data-dir` / `WT_WINGMAN_DATA_DIR` 覆盖；若安装目录不可写则自动安全回退至用户本地数据目录，Debug 构建使用隔离目录避免污染正式数据。
 - **可同步域（`SyncableConfig`, `settings.toml`）**：界面语言、部署策略（`AutoHardlink` / `AlwaysCopy`）、播放集（Playset）定义（含单选机库、多选任务与其余受管资源启停）、音效优先级与文本覆写排序。
 - **本机环境域（`LocalMachineConfig`, `local.toml`）**：已探测与选定的《战争雷霆》安装路径、备份/资源库目录、窗口几何尺寸与本机环境状态。
 - **资源库索引与部署账本**：仅持久化可从真实文件提取的元数据（Mod 清单、载具 ID、`.bank` 清单、炮镜作用域、本地化范式、机库入口 `.blk`/伴生任务与自定义 `content/` 标记、任务 `.blk`/`usr_*.csv`/自定义 `content/` 标记及部署账本），经由 `.tmp -> sync_all -> rename` 原子写入；配置文件损坏时自动隔离为 `.broken-<unix>` 并从 `.bak` 恢复，通过 `StoreNotice` 清晰提示。
