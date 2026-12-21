@@ -9,6 +9,7 @@ members = [
     "crates/wingman-loc",
     "crates/wingman-mods",
     "crates/wingman-core",
+    "crates/wingman-editor",
 ]
 
 [workspace.package]
@@ -31,6 +32,9 @@ gpui-material-symbols = { version = "0.3.0", default-features = false, features 
 gpui_platform = { version = "=0.3.0", default-features = false, features = ["font-kit", "x11", "wayland", "runtime_shaders"] }
 rust-i18n = "4.2"
 encoding_rs = "0.8"
+lsp-types = "0.97"
+regex = "1"
+ropey = "2.0.0-beta.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
@@ -39,6 +43,7 @@ toml = "0.8"
 wingman-blk = { path = "crates/wingman-blk" }
 wingman-config = { path = "crates/wingman-config" }
 wingman-core = { path = "crates/wingman-core" }
+wingman-editor = { path = "crates/wingman-editor" }
 wingman-game = { path = "crates/wingman-game" }
 wingman-loc = { path = "crates/wingman-loc" }
 wingman-mods = { path = "crates/wingman-mods" }

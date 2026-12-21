@@ -124,12 +124,47 @@ impl DataPaths {
         self.library_dir().join("sights")
     }
 
-    /// Managed declarative localization overlays (`<root>/library/loc_overlays`).
+    /// Legacy declarative localization overlays path (`<root>/library/loc_overlays`).
+    ///
+    /// No longer created by [`Self::ensure_dirs`]; retained only for one-time migration and cleanup.
     pub fn loc_overlays_dir(&self) -> PathBuf {
         self.library_dir().join("loc_overlays")
     }
 
-    /// Immutable snapshots of official `lang/*.csv` base files (`<root>/library/loc_base`).
+    /// Legacy per-playset localization workspaces path under `library/` (`<root>/library/loc_workspaces`).
+    ///
+    /// Retained only for one-time migration to [`Self::loc_workspaces_dir`].
+    pub fn legacy_loc_workspaces_dir(&self) -> PathBuf {
+        self.library_dir().join("loc_workspaces")
+    }
+
+    /// Per-playset direct CSV localization workspaces (`<root>/loc_workspaces`), stored at the
+    /// data root rather than inside `library/`.
+    pub fn loc_workspaces_dir(&self) -> PathBuf {
+        self.root.join("loc_workspaces")
+    }
+
+    /// JSON workspace file for a specific playset (`<root>/loc_workspaces/<safe_id>.json`).
+    pub fn loc_workspace_file(&self, playset_id: &str) -> PathBuf {
+        let safe_id: String = playset_id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let stem = if safe_id.is_empty() {
+            "playset".to_string()
+        } else {
+            safe_id
+        };
+        self.loc_workspaces_dir().join(format!("{stem}.json"))
+    }
+
+    /// Legacy unused base snapshots path (`<root>/library/loc_base`), retained only for cleanup.
     pub fn loc_base_dir(&self) -> PathBuf {
         self.library_dir().join("loc_base")
     }
@@ -149,7 +184,8 @@ impl DataPaths {
         self.root.join("backups")
     }
 
-    /// Ensures the root, `library/*`, and `backups/` directories exist on disk.
+    /// Ensures the root, `library/{skins,sounds,sights,hangars,missions}`, and `backups/`
+    /// directories exist on disk. Does NOT create legacy `library/loc_*` directories.
     pub fn ensure_dirs(&self) -> Result<(), crate::ConfigError> {
         for dir in [
             self.root.clone(),
@@ -157,8 +193,6 @@ impl DataPaths {
             self.skins_dir(),
             self.sounds_dir(),
             self.sights_dir(),
-            self.loc_overlays_dir(),
-            self.loc_base_dir(),
             self.hangars_dir(),
             self.missions_dir(),
             self.backups_dir(),

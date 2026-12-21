@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -7,26 +7,31 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use wingman_config::{
     ConfigStore, DataPaths, DeployStrategy, DetectedGameDirRecord, GameDirSource, Language,
-    Playset, SightScope, SkinRecord, StoreNotice, ThemeMode, UiDensity, WindowGeometry,
-    backups_dir_for, library_dir_for,
+    LocParadigm, Playset, SightScope, SkinRecord, StoreNotice, ThemeMode, UiDensity,
+    WindowGeometry, backups_dir_for, library_dir_for,
 };
 use wingman_game::{
-    ConfigBlkManager, ConfigBlkStatus, DetectedInstallation, GamePaths, InstallSource,
-    UserSightsLocation, discover_installations, discover_user_sights_dirs, read_game_version,
-    validate_game_root,
+    ConfigBlkManager, ConfigBlkStatus, ConfigPatchRequest, DetectedInstallation, GamePaths,
+    InstallSource, UserSightsLocation, discover_installations, discover_user_sights_dirs,
+    read_game_version, validate_game_root,
+};
+use wingman_loc::{
+    LocBaseCatalog, LocDiffApplyItem, LocDiffPlan, LocOverlay, LocQueryParams, LocRowView,
+    LocSourceKind, LocSourceRecord, LocWorkspace, MANUAL_SOURCE_ID, apply_diff_items_to_workspace,
+    compile_overlays_onto_table, compute_pack_diff, query_workspace_rows,
 };
 use wingman_mods::{
-    ImportOptions, ImportReport, ModKind, ReconcileOptions, ReconcileReport, SniffResult,
-    compute_sound_conflicts, import_from_path, reconcile_playset, scan_and_adopt_user_skins,
-    sniff_path,
+    ImportOptions, ImportReport, ImportVariant, ModKind, ReconcileOptions, ReconcileReport,
+    SniffResult, SniffWarning, compute_sound_conflicts, extract_loc_pack_for_diff,
+    import_from_path, reconcile_playset, scan_and_adopt_user_skins, sniff_path,
 };
 use wingman_sys::{ProcessChecker, SystemProcessChecker, open_path, reveal_in_file_explorer};
 
 use crate::error::CoreError;
 use crate::snapshot::{
-    AppSnapshot, HangarItem, HangarsSlice, LocSlice, LocViewItem, MissionItem, MissionsSlice,
-    OverviewSlice, PlaysetSummary, SettingsSlice, SightViewItem, SightsSlice, SkinViewItem,
-    SkinsSlice, SoundViewItem, SoundsSlice,
+    AppSnapshot, HangarItem, HangarsSlice, LocFileSummary, LocSlice, LocViewItem, MissionItem,
+    MissionsSlice, OverviewSlice, PlaysetSummary, SettingsSlice, SightViewItem, SightsSlice,
+    SkinViewItem, SkinsSlice, SoundViewItem, SoundsSlice,
 };
 
 /// Options passed to [`WingmanCore::commit_import`].
@@ -58,6 +63,39 @@ pub struct CommitImportReport {
     pub reconcile_report: Option<ReconcileReport>,
 }
 
+/// Per-language detail row for a single `(target_csv, key)` entry shown in the localization
+/// detail `SideSheet`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocCellDetail {
+    pub language: String,
+    pub base_value: String,
+    pub current_value: String,
+    pub is_modified: bool,
+    pub source_id: Option<String>,
+    pub source_label: Option<String>,
+}
+
+/// Complete preview payload for the full-width localization pack Diff Review workspace.
+#[derive(Debug, Clone)]
+pub struct LocPackDiffPreview {
+    /// Original archive, folder, or `.csv` path on disk (for re-extracting on variant switch).
+    pub source_path: PathBuf,
+    /// Selectable variants discovered inside the package (multi-variant Paradigm C packs).
+    pub variants: Vec<ImportVariant>,
+    /// Currently selected variant ID.
+    pub selected_variant_id: String,
+    /// Whether variants are mutually exclusive.
+    pub mutually_exclusive: bool,
+    /// Sniff warnings (stripped executables, unreferenced CSVs, etc.).
+    pub warnings: Vec<SniffWarning>,
+    /// Active language filter applied to `plan` (`None` = all languages).
+    pub language_filter: Option<String>,
+    /// Whether unreferenced Paradigm A CSVs were included.
+    pub include_unreferenced: bool,
+    /// Computed 3-way diff plan against official base & viewed playset workspace.
+    pub plan: LocDiffPlan,
+}
+
 /// Ergonomic headless coordinator managing WT-Wingman's configuration, discovery, mod library,
 /// playsets, deployment ledger, and domain-sliced snapshots.
 ///
@@ -73,6 +111,8 @@ pub struct WingmanCore<P: ProcessChecker = SystemProcessChecker> {
     cached_config_blk: Option<ConfigBlkStatus>,
     cached_game_version: Option<String>,
     cached_running_processes: Vec<String>,
+    loc_base_catalog: Arc<LocBaseCatalog>,
+    loc_workspace_cache: HashMap<String, Arc<LocWorkspace>>,
     revision: u64,
     snapshot: AppSnapshot,
 }
@@ -104,7 +144,21 @@ impl<P: ProcessChecker> WingmanCore<P> {
         let lib_paths = DataPaths::from_root(store.local.backup_dir.clone());
         lib_paths.ensure_dirs()?;
 
-        let placeholder_snapshot = build_snapshot(1, &store, &[], &[], None, None, None, &[], None);
+        let empty_catalog = Arc::new(LocBaseCatalog::default());
+        let empty_ws_cache = HashMap::new();
+        let placeholder_snapshot = build_snapshot(
+            1,
+            &store,
+            &[],
+            &[],
+            None,
+            None,
+            None,
+            &[],
+            &empty_catalog,
+            &empty_ws_cache,
+            None,
+        );
 
         let mut core = Self {
             store,
@@ -115,9 +169,12 @@ impl<P: ProcessChecker> WingmanCore<P> {
             cached_config_blk: None,
             cached_game_version: None,
             cached_running_processes: Vec::new(),
+            loc_base_catalog: empty_catalog,
+            loc_workspace_cache: HashMap::new(),
             revision: 0,
             snapshot: placeholder_snapshot,
         };
+        core.migrate_legacy_loc_playsets();
         core.refresh_environment();
         Ok(core)
     }
@@ -154,6 +211,8 @@ impl<P: ProcessChecker> WingmanCore<P> {
             self.cached_config_blk.clone(),
             self.cached_game_version.clone(),
             &self.cached_running_processes,
+            &self.loc_base_catalog,
+            &self.loc_workspace_cache,
             viewed_playset_id,
         )
     }
@@ -201,10 +260,14 @@ impl<P: ProcessChecker> WingmanCore<P> {
             );
             self.cached_config_blk = mgr.inspect().ok();
             self.discovered_user_sights = discover_user_sights_dirs(Some(game_dir));
+            let lang_dir = GamePaths::new(game_dir.clone()).lang_dir();
+            self.loc_base_catalog =
+                Arc::new(LocBaseCatalog::load_from_lang_dir(&lang_dir).unwrap_or_default());
         } else {
             self.cached_game_version = None;
             self.cached_config_blk = None;
             self.discovered_user_sights = discover_user_sights_dirs(None);
+            self.loc_base_catalog = Arc::new(LocBaseCatalog::default());
         }
 
         self.rebuild_snapshot();
@@ -286,12 +349,18 @@ impl<P: ProcessChecker> WingmanCore<P> {
             if old_lib.is_dir() {
                 copy_dir_recursive(&old_lib, &new_lib)?;
             }
+            let old_ws = DataPaths::from_root(old_backup_dir.clone()).loc_workspaces_dir();
+            let new_ws = new_paths.loc_workspaces_dir();
+            if old_ws.is_dir() {
+                copy_dir_recursive(&old_ws, &new_ws)?;
+            }
             remap_library_paths(&mut self.store.library, &old_lib, &new_lib);
             self.store.save_library()?;
         }
 
         self.store.local.backup_dir = new_backup_dir;
         self.store.save_local()?;
+        self.loc_workspace_cache.clear();
 
         // If a non-vanilla playset is active and game dir is set, re-reconcile so junctions point
         // to the updated library location.
@@ -504,6 +573,17 @@ impl<P: ProcessChecker> WingmanCore<P> {
             .syncable
             .clone_playset(source_id, new_name)?
             .clone();
+        // Clone the source playset's CSV localization workspace alongside its mod lists.
+        let lib_paths = self.library_data_paths();
+        let src_ws_path = lib_paths.loc_workspace_file(source_id);
+        if src_ws_path.is_file()
+            && let Ok(mut ws) = LocWorkspace::load_or_default(&src_ws_path, source_id)
+        {
+            ws.playset_id = cloned.id.clone();
+            let _ = ws.save_json(&lib_paths.loc_workspace_file(&cloned.id));
+            self.loc_workspace_cache
+                .insert(cloned.id.clone(), Arc::new(ws));
+        }
         self.store.save_settings()?;
         self.rebuild_snapshot();
         Ok(cloned)
@@ -519,6 +599,14 @@ impl<P: ProcessChecker> WingmanCore<P> {
         }
 
         self.store.syncable.delete_playset(id)?;
+        // Remove the deleted playset's localization workspace file outside <WT_ROOT>.
+        let lib_paths = self.library_data_paths();
+        let ws_path = lib_paths.loc_workspace_file(id);
+        let _ = fs::remove_file(&ws_path);
+        let mut bak = ws_path.as_os_str().to_os_string();
+        bak.push(".bak");
+        let _ = fs::remove_file(PathBuf::from(bak));
+        self.loc_workspace_cache.remove(id);
         self.store.save_settings()?;
 
         let report = if was_active && self.store.local.game_dir.is_some() {
@@ -925,6 +1013,7 @@ impl<P: ProcessChecker> WingmanCore<P> {
             strategy: self.store.syncable.deploy_strategy,
             user_sights_dir: effective_sights,
             sync_config_blk: true,
+            loc_workspaces_dir: Some(self.library_data_paths().loc_workspaces_dir()),
         };
 
         let active_playset = self.store.syncable.active_playset().cloned();
@@ -956,6 +1045,527 @@ impl<P: ProcessChecker> WingmanCore<P> {
         }
         self.rebuild_snapshot();
         Ok(report)
+    }
+
+    /// Enables `debug { testLocalization:b=yes }` in `<WT_ROOT>/config.blk` so War Thunder
+    /// generates the official `<WT_ROOT>/lang/` CSV base files on next launch.
+    pub fn enable_test_localization(&mut self) -> Result<(), CoreError> {
+        let game_dir = self
+            .store
+            .local
+            .game_dir
+            .clone()
+            .ok_or(CoreError::NoGameDirConfigured)?;
+        self.ensure_game_not_running()?;
+        let mgr = ConfigBlkManager::with_process_checker(
+            &game_dir,
+            BorrowedProcessChecker(&self.process_checker),
+        );
+        mgr.apply_patch(&ConfigPatchRequest {
+            enable_sound_mod: None,
+            test_localization: Some(true),
+            hangar_blk: None,
+        })?;
+        self.refresh_environment();
+        Ok(())
+    }
+
+    /// Reloads the read-only official `<WT_ROOT>/lang/*.csv` base catalog from disk.
+    pub fn refresh_loc_base(&mut self) -> AppSnapshot {
+        if let Some(game_dir) = &self.store.local.game_dir {
+            let lang_dir = GamePaths::new(game_dir.clone()).lang_dir();
+            self.loc_base_catalog =
+                Arc::new(LocBaseCatalog::load_from_lang_dir(&lang_dir).unwrap_or_default());
+        } else {
+            self.loc_base_catalog = Arc::new(LocBaseCatalog::default());
+        }
+        self.rebuild_snapshot();
+        self.snapshot.clone()
+    }
+
+    /// Loads the localization workspace for `playset_id` (or an empty workspace for Vanilla),
+    /// reusing the in-memory cache when available.
+    pub fn load_loc_workspace(&self, playset_id: Option<&str>) -> LocWorkspace {
+        let Some(id) = playset_id else {
+            return LocWorkspace::new("vanilla");
+        };
+        if let Some(cached) = self.loc_workspace_cache.get(id) {
+            return (**cached).clone();
+        }
+        let path = self.library_data_paths().loc_workspace_file(id);
+        LocWorkspace::load_or_default(&path, id).unwrap_or_else(|_| LocWorkspace::new(id))
+    }
+
+    /// Returns immutable `Arc` snapshots of the official CSV base catalog and the requested
+    /// playset's [`LocWorkspace`] so UI background threads can execute fuzzy search and lazy row
+    /// materialization with zero mutex contention.
+    pub fn loc_query_context(
+        &mut self,
+        playset_id: Option<&str>,
+    ) -> (Arc<LocBaseCatalog>, Arc<LocWorkspace>) {
+        let ws = match playset_id {
+            None => Arc::new(LocWorkspace::new("vanilla")),
+            Some(id) => {
+                if let Some(cached) = self.loc_workspace_cache.get(id) {
+                    Arc::clone(cached)
+                } else {
+                    let path = self.library_data_paths().loc_workspace_file(id);
+                    let loaded = Arc::new(
+                        LocWorkspace::load_or_default(&path, id)
+                            .unwrap_or_else(|_| LocWorkspace::new(id)),
+                    );
+                    self.loc_workspace_cache
+                        .insert(id.to_string(), Arc::clone(&loaded));
+                    loaded
+                }
+            }
+        };
+        (Arc::clone(&self.loc_base_catalog), ws)
+    }
+
+    /// Queries and fuzzy-searches localization CSV rows for `playset_id` (`None` = Vanilla).
+    pub fn query_loc_rows(
+        &self,
+        playset_id: Option<&str>,
+        params: &LocQueryParams,
+    ) -> (Vec<LocRowView>, usize) {
+        let ws = self.load_loc_workspace(playset_id);
+        query_workspace_rows(&self.loc_base_catalog, &ws, params)
+    }
+
+    /// Toggles the favorite bookmark for `(target_csv, key)` inside `playset_id`'s workspace.
+    ///
+    /// Favorites are stored exclusively in `<data_root>/loc_workspaces/<playset_id>.json` and
+    /// never written into `<WT_ROOT>/lang/`, so this operation never triggers game deployment and
+    /// remains available even while War Thunder is running.
+    pub fn toggle_loc_favorite(
+        &mut self,
+        playset_id: &str,
+        target_csv: &str,
+        key: &str,
+    ) -> Result<bool, CoreError> {
+        if self.store.syncable.get_playset(playset_id).is_none() {
+            return Err(
+                wingman_config::ConfigError::PlaysetNotFound(playset_id.to_string()).into(),
+            );
+        }
+        let lib_paths = self.library_data_paths();
+        let ws_path = lib_paths.loc_workspace_file(playset_id);
+        let mut ws = self.load_loc_workspace(Some(playset_id));
+        let is_fav = ws.toggle_favorite(target_csv, key);
+        ws.save_json(&ws_path)?;
+        self.loc_workspace_cache
+            .insert(playset_id.to_string(), Arc::new(ws));
+        self.rebuild_snapshot();
+        Ok(is_fav)
+    }
+
+    /// Returns all language column values (base + current override + source) for `(target_csv, key)`.
+    pub fn get_loc_entry_languages(
+        &self,
+        playset_id: Option<&str>,
+        target_csv: &str,
+        key: &str,
+    ) -> Vec<LocCellDetail> {
+        let ws = self.load_loc_workspace(playset_id);
+        let mut langs: BTreeSet<String> = BTreeSet::new();
+        let base_map = self
+            .loc_base_catalog
+            .files
+            .get(target_csv)
+            .map(|f| f.all_language_values(key))
+            .unwrap_or_default();
+        for lang in base_map.keys() {
+            langs.insert(lang.clone());
+        }
+        if let Some(ws_langs) = ws.overrides.get(target_csv).and_then(|k| k.get(key)) {
+            for lang in ws_langs.keys() {
+                langs.insert(lang.clone());
+            }
+        }
+        for lang in &self.loc_base_catalog.languages {
+            langs.insert(lang.clone());
+        }
+
+        let mut ordered: Vec<String> = langs.into_iter().collect();
+        ordered.sort_by(|a, b| {
+            let rank = |s: &str| match s.to_ascii_lowercase().as_str() {
+                "chinese" => 0,
+                "english" => 1,
+                "tchinese" => 2,
+                "russian" => 3,
+                _ => 10,
+            };
+            rank(a).cmp(&rank(b)).then_with(|| a.cmp(b))
+        });
+
+        ordered
+            .into_iter()
+            .map(|language| {
+                let base_value = base_map.get(&language).cloned().unwrap_or_default();
+                let ov = ws.get_override(target_csv, key, &language);
+                let current_value = ov
+                    .map(|o| o.value.clone())
+                    .unwrap_or_else(|| base_value.clone());
+                LocCellDetail {
+                    language,
+                    base_value,
+                    current_value,
+                    is_modified: ov.is_some(),
+                    source_id: ov.map(|o| o.source_id.clone()),
+                    source_label: ov.map(|o| ws.source_label(&o.source_id)),
+                }
+            })
+            .collect()
+    }
+
+    /// Compiles `target_csv` overlaid with `playset_id`'s workspace overrides into a standard
+    /// War Thunder semicolon CSV string for read-only/source preview in `wingman-editor`.
+    pub fn render_effective_csv_preview(
+        &self,
+        playset_id: Option<&str>,
+        target_csv: &str,
+    ) -> Option<String> {
+        let base_file = self.loc_base_catalog.files.get(target_csv)?;
+        let ws = self.load_loc_workspace(playset_id);
+        if ws.is_empty() {
+            return Some(base_file.table.to_csv_string());
+        }
+        let pure = ws.to_pure_overlay();
+        let (compiled, _) =
+            compile_overlays_onto_table(&base_file.table, target_csv, &[pure], true);
+        Some(compiled.to_csv_string())
+    }
+
+    /// Directly edits a single CSV cell inside `playset_id`'s localization workspace with instant
+    /// atomic auto-save.
+    ///
+    /// - When `value` equals the official base text, removes the override cleanly.
+    /// - When `playset_id` is the active playset, enforces War Thunder is not running and deploys
+    ///   clean Paradigm A CSVs (zero source metadata in `<WT_ROOT>/lang/`).
+    /// - When `playset_id` is an inactive playset, mutates ONLY `library/loc_workspaces/` even
+    ///   while War Thunder is running.
+    pub fn set_loc_entry(
+        &mut self,
+        playset_id: &str,
+        target_csv: &str,
+        key: &str,
+        language: &str,
+        value: String,
+        manual_source_label: &str,
+    ) -> Result<Option<ReconcileReport>, CoreError> {
+        if self.store.syncable.get_playset(playset_id).is_none() {
+            return Err(
+                wingman_config::ConfigError::PlaysetNotFound(playset_id.to_string()).into(),
+            );
+        }
+        let is_active = self.store.syncable.active_playset_id.as_deref() == Some(playset_id);
+        if is_active {
+            self.ensure_game_not_running()?;
+        }
+
+        let lib_paths = self.library_data_paths();
+        let ws_path = lib_paths.loc_workspace_file(playset_id);
+        let mut ws = self.load_loc_workspace(Some(playset_id));
+
+        let base_val = self
+            .loc_base_catalog
+            .get_base_value(target_csv, key, language)
+            .map(str::to_string);
+        let source = LocSourceRecord {
+            id: MANUAL_SOURCE_ID.to_string(),
+            label: manual_source_label.to_string(),
+            kind: LocSourceKind::Manual,
+            created_at: unix_timestamp_secs(),
+            paradigm: None,
+        };
+        let changed = ws.set_override(
+            target_csv,
+            key,
+            language,
+            value,
+            base_val.as_deref(),
+            source,
+        );
+        if !changed {
+            return Ok(None);
+        }
+
+        ws.save_json(&ws_path)?;
+        self.loc_workspace_cache
+            .insert(playset_id.to_string(), Arc::new(ws));
+        if is_active {
+            self.reconcile_if_game_configured()
+        } else {
+            self.rebuild_snapshot();
+            Ok(None)
+        }
+    }
+
+    /// Reverts a single overridden CSV cell back to the official default inside `playset_id`.
+    pub fn revert_loc_entry(
+        &mut self,
+        playset_id: &str,
+        target_csv: &str,
+        key: &str,
+        language: &str,
+    ) -> Result<Option<ReconcileReport>, CoreError> {
+        if self.store.syncable.get_playset(playset_id).is_none() {
+            return Err(
+                wingman_config::ConfigError::PlaysetNotFound(playset_id.to_string()).into(),
+            );
+        }
+        let is_active = self.store.syncable.active_playset_id.as_deref() == Some(playset_id);
+        if is_active {
+            self.ensure_game_not_running()?;
+        }
+
+        let ws_path = self.library_data_paths().loc_workspace_file(playset_id);
+        let mut ws = self.load_loc_workspace(Some(playset_id));
+        if !ws.revert_entry(target_csv, key, language) {
+            return Ok(None);
+        }
+        ws.save_json(&ws_path)?;
+        self.loc_workspace_cache
+            .insert(playset_id.to_string(), Arc::new(ws));
+        if is_active {
+            self.reconcile_if_game_configured()
+        } else {
+            self.rebuild_snapshot();
+            Ok(None)
+        }
+    }
+
+    /// Reverts all overrides originating from `source_id` (e.g. an imported pack batch or all
+    /// manual edits) inside `playset_id`.
+    pub fn revert_loc_source(
+        &mut self,
+        playset_id: &str,
+        source_id: &str,
+    ) -> Result<(usize, Option<ReconcileReport>), CoreError> {
+        if self.store.syncable.get_playset(playset_id).is_none() {
+            return Err(
+                wingman_config::ConfigError::PlaysetNotFound(playset_id.to_string()).into(),
+            );
+        }
+        let is_active = self.store.syncable.active_playset_id.as_deref() == Some(playset_id);
+        if is_active {
+            self.ensure_game_not_running()?;
+        }
+
+        let ws_path = self.library_data_paths().loc_workspace_file(playset_id);
+        let mut ws = self.load_loc_workspace(Some(playset_id));
+        let removed = ws.revert_source(source_id);
+        if removed == 0 {
+            return Ok((0, None));
+        }
+        ws.save_json(&ws_path)?;
+        self.loc_workspace_cache
+            .insert(playset_id.to_string(), Arc::new(ws));
+        let report = if is_active {
+            self.reconcile_if_game_configured()?
+        } else {
+            self.rebuild_snapshot();
+            None
+        };
+        Ok((removed, report))
+    }
+
+    /// Global reset to default: clears ALL custom localization overrides in `playset_id`
+    /// (preserving favorites) and cleanly unmounts `localization.blk` entries when active.
+    pub fn revert_all_loc_entries(
+        &mut self,
+        playset_id: &str,
+    ) -> Result<(usize, Option<ReconcileReport>), CoreError> {
+        if self.store.syncable.get_playset(playset_id).is_none() {
+            return Err(
+                wingman_config::ConfigError::PlaysetNotFound(playset_id.to_string()).into(),
+            );
+        }
+        let is_active = self.store.syncable.active_playset_id.as_deref() == Some(playset_id);
+        if is_active {
+            self.ensure_game_not_running()?;
+        }
+
+        let ws_path = self.library_data_paths().loc_workspace_file(playset_id);
+        let mut ws = self.load_loc_workspace(Some(playset_id));
+        let removed = ws.revert_all();
+        if removed == 0 {
+            return Ok((0, None));
+        }
+        ws.save_json(&ws_path)?;
+        self.loc_workspace_cache
+            .insert(playset_id.to_string(), Arc::new(ws));
+        let report = if is_active {
+            self.reconcile_if_game_configured()?
+        } else {
+            self.rebuild_snapshot();
+            None
+        };
+        Ok((removed, report))
+    }
+
+    /// Extracts an imported localization archive, folder, or `.csv` and computes a 3-way diff
+    /// preview against the official base catalog and `playset_id`'s workspace.
+    pub fn preview_loc_pack_diff(
+        &self,
+        playset_id: Option<&str>,
+        source_path: &Path,
+        selected_variant_id: Option<&str>,
+        language_filter: Option<&str>,
+        include_unreferenced: bool,
+    ) -> Result<LocPackDiffPreview, CoreError> {
+        let extracted =
+            extract_loc_pack_for_diff(source_path, selected_variant_id, include_unreferenced)?;
+        let ws = self.load_loc_workspace(playset_id);
+        let base_opt = (!self.loc_base_catalog.files.is_empty()).then_some(&*self.loc_base_catalog);
+        let plan = compute_pack_diff(
+            extracted.pack_name,
+            extracted.paradigm,
+            &extracted.patches,
+            base_opt,
+            &ws,
+            language_filter,
+        );
+
+        Ok(LocPackDiffPreview {
+            source_path: source_path.to_path_buf(),
+            variants: extracted.variants,
+            selected_variant_id: extracted.selected_variant_id,
+            mutually_exclusive: extracted.mutually_exclusive,
+            warnings: extracted.warnings,
+            language_filter: language_filter.map(str::to_owned),
+            include_unreferenced,
+            plan,
+        })
+    }
+
+    /// Merges selected diff items from an imported localization pack into `playset_id`'s
+    /// workspace under a new origin batch and deploys clean Paradigm A CSVs when active & idle.
+    pub fn apply_loc_pack_diff(
+        &mut self,
+        playset_id: &str,
+        pack_name: &str,
+        paradigm: LocParadigm,
+        items: &[LocDiffApplyItem],
+    ) -> Result<(String, usize, Option<ReconcileReport>), CoreError> {
+        if self.store.syncable.get_playset(playset_id).is_none() {
+            return Err(
+                wingman_config::ConfigError::PlaysetNotFound(playset_id.to_string()).into(),
+            );
+        }
+        let is_active = self.store.syncable.active_playset_id.as_deref() == Some(playset_id);
+        if is_active {
+            self.ensure_game_not_running()?;
+        }
+
+        let lib_paths = self.library_data_paths();
+        let ws_path = lib_paths.loc_workspace_file(playset_id);
+        let mut ws = self.load_loc_workspace(Some(playset_id));
+
+        let (source_id, applied) = apply_diff_items_to_workspace(
+            &mut ws,
+            pack_name,
+            paradigm,
+            items,
+            unix_timestamp_secs(),
+        );
+        if applied == 0 {
+            return Ok((source_id, 0, None));
+        }
+
+        ws.save_json(&ws_path)?;
+        self.loc_workspace_cache
+            .insert(playset_id.to_string(), Arc::new(ws));
+        let report = if is_active {
+            self.reconcile_if_game_configured()?
+        } else {
+            self.rebuild_snapshot();
+            None
+        };
+        Ok((source_id, applied, report))
+    }
+
+    /// One-time lossless migration:
+    /// 1. Moves any legacy `library/loc_workspaces/*.json` files to `<data_root>/loc_workspaces/`.
+    /// 2. Folds legacy `Playset.enabled_locs` overlays into per-playset `LocWorkspace` JSONs.
+    /// 3. Removes empty legacy `library/loc_workspaces`, `library/loc_overlays`, and
+    ///    `library/loc_base` directories so `library/` stays strictly for asset mods.
+    fn migrate_legacy_loc_playsets(&mut self) {
+        let lib_paths = self.library_data_paths();
+
+        // 1. Move any legacy workspace JSONs from `library/loc_workspaces/` to `<root>/loc_workspaces/`
+        let legacy_ws_dir = lib_paths.legacy_loc_workspaces_dir();
+        if legacy_ws_dir.is_dir()
+            && let Ok(entries) = fs::read_dir(&legacy_ws_dir)
+        {
+            let target_dir = lib_paths.loc_workspaces_dir();
+            for entry in entries.filter_map(Result::ok) {
+                let src = entry.path();
+                if src.is_file()
+                    && let Some(name) = src.file_name()
+                {
+                    let dst = target_dir.join(name);
+                    if !dst.exists() {
+                        let _ = fs::create_dir_all(&target_dir);
+                        if fs::rename(&src, &dst).is_err() && fs::copy(&src, &dst).is_ok() {
+                            let _ = fs::remove_file(&src);
+                        }
+                    } else {
+                        let _ = fs::remove_file(&src);
+                    }
+                }
+            }
+        }
+
+        // 2. Fold legacy `Playset.enabled_locs` overlays into workspaces
+        for ps in &self.store.syncable.playsets {
+            if ps.enabled_locs.is_empty() {
+                continue;
+            }
+            let ws_path = lib_paths.loc_workspace_file(&ps.id);
+            if ws_path.is_file() {
+                continue;
+            }
+            let mut ws = LocWorkspace::new(&ps.id);
+            let mut migrated_any = false;
+            for loc_id in &ps.enabled_locs {
+                let Some(rec) = self.store.library.get_loc(loc_id) else {
+                    continue;
+                };
+                let overlay_json = if rec.stored_path.is_dir() {
+                    rec.stored_path.join("overlay.json")
+                } else {
+                    rec.stored_path.clone()
+                };
+                if let Ok(ov) = LocOverlay::load_json(&overlay_json) {
+                    let source = LocSourceRecord {
+                        id: format!("legacy-{}", rec.id),
+                        label: rec.display_name.clone(),
+                        kind: LocSourceKind::ImportedPack,
+                        created_at: rec.imported_at,
+                        paradigm: Some(rec.paradigm),
+                    };
+                    if ws.merge_legacy_overlay(&ov, source) > 0 {
+                        migrated_any = true;
+                    }
+                }
+            }
+            if migrated_any && ws.save_json(&ws_path).is_ok() {
+                self.loc_workspace_cache.insert(ps.id.clone(), Arc::new(ws));
+            }
+        }
+
+        // 3. Remove empty legacy localization directories from `library/`
+        for legacy_dir in [
+            lib_paths.legacy_loc_workspaces_dir(),
+            lib_paths.loc_overlays_dir(),
+            lib_paths.loc_base_dir(),
+        ] {
+            if legacy_dir.is_dir() {
+                let _ = fs::remove_dir(&legacy_dir);
+            }
+        }
     }
 
     /// Opens the configured War Thunder game directory in the OS file manager.
@@ -1069,6 +1679,8 @@ impl<P: ProcessChecker> WingmanCore<P> {
             self.cached_config_blk.clone(),
             self.cached_game_version.clone(),
             &self.cached_running_processes,
+            &self.loc_base_catalog,
+            &self.loc_workspace_cache,
             self.store.syncable.active_playset_id.as_deref(),
         );
     }
@@ -1084,6 +1696,8 @@ fn build_snapshot(
     config_blk: Option<ConfigBlkStatus>,
     game_version: Option<String>,
     running_processes: &[String],
+    loc_base_catalog: &LocBaseCatalog,
+    loc_workspace_cache: &HashMap<String, Arc<LocWorkspace>>,
     viewed_playset_id: Option<&str>,
 ) -> AppSnapshot {
     let active_ps = store.syncable.active_playset();
@@ -1198,6 +1812,68 @@ fn build_snapshot(
         })
         .unwrap_or((false, false));
 
+    let lib_paths = DataPaths::from_root(store.local.backup_dir.clone());
+    let load_ws_stats = |ps_id: Option<&str>| -> (Arc<LocWorkspace>, u64) {
+        let Some(id) = ps_id else {
+            return (Arc::new(LocWorkspace::new("vanilla")), 0);
+        };
+        let path = lib_paths.loc_workspace_file(id);
+        let bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        if let Some(cached) = loc_workspace_cache.get(id) {
+            return (Arc::clone(cached), bytes);
+        }
+        let ws = Arc::new(
+            LocWorkspace::load_or_default(&path, id).unwrap_or_else(|_| LocWorkspace::new(id)),
+        );
+        (ws, bytes)
+    };
+    let (viewed_ws, viewed_ws_bytes) = load_ws_stats(viewed_playset_id);
+    let (ov_loc_modified_entries, ov_loc_modified_files) =
+        if viewed_playset_id == store.syncable.active_playset_id.as_deref() {
+            (viewed_ws.cell_count(), viewed_ws.modified_file_count())
+        } else {
+            let (active_ws, _) = load_ws_stats(store.syncable.active_playset_id.as_deref());
+            (active_ws.cell_count(), active_ws.modified_file_count())
+        };
+
+    let viewed_file_counts = viewed_ws.file_override_counts();
+    let mut csv_file_map: BTreeMap<String, LocFileSummary> = loc_base_catalog
+        .file_summaries()
+        .into_iter()
+        .map(|(file_name, base_entry_count)| {
+            let modified_count = viewed_file_counts.get(&file_name).copied().unwrap_or(0);
+            (
+                file_name.clone(),
+                LocFileSummary {
+                    file_name,
+                    base_entry_count,
+                    modified_count,
+                },
+            )
+        })
+        .collect();
+    for (file_name, modified_count) in &viewed_file_counts {
+        csv_file_map
+            .entry(file_name.clone())
+            .or_insert_with(|| LocFileSummary {
+                file_name: file_name.clone(),
+                base_entry_count: 0,
+                modified_count: *modified_count,
+            });
+    }
+    let mut csv_files: Vec<LocFileSummary> = csv_file_map.into_values().collect();
+    // Modified files pinned to the top, then alphabetical.
+    csv_files.sort_by(|a, b| {
+        (b.modified_count > 0)
+            .cmp(&(a.modified_count > 0))
+            .then_with(|| b.modified_count.cmp(&a.modified_count))
+            .then_with(|| a.file_name.cmp(&b.file_name))
+    });
+    let viewed_sources = viewed_ws.source_summaries();
+    let viewed_modified_entries = viewed_ws.cell_count();
+    let viewed_modified_files = viewed_ws.modified_file_count();
+    let viewed_favorites = viewed_ws.favorite_count();
+
     // Hangars slice (mutually exclusive — at most one enabled in viewed_ps)
     let hangar_items: Vec<HangarItem> = store
         .library
@@ -1297,6 +1973,8 @@ fn build_snapshot(
         enabled_sights: ov_enabled_sights,
         total_locs: loc_items.len(),
         enabled_locs: ov_enabled_locs,
+        loc_modified_entries: ov_loc_modified_entries,
+        loc_modified_files: ov_loc_modified_files,
         hangars_total: hangar_items.len(),
         hangars_enabled: ov_hangars_enabled,
         missions_total: mission_items.len(),
@@ -1335,6 +2013,13 @@ fn build_snapshot(
         has_lang_dir,
         has_localization_blk,
         mounted_blk_entries: store.ledger.managed_blk_entries.clone(),
+        csv_files,
+        languages: loc_base_catalog.languages.clone(),
+        sources: viewed_sources,
+        modified_entry_count: viewed_modified_entries,
+        modified_file_count: viewed_modified_files,
+        favorite_entry_count: viewed_favorites,
+        workspace_byte_size: viewed_ws_bytes,
     });
 
     let hangars = Arc::new(HangarsSlice {

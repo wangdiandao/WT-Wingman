@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -363,6 +363,119 @@ pub fn import_from_path_with_budget(
     }
 
     Ok(ImportReport { imported, warnings })
+}
+
+/// Extracted localization pack payload ready for 3-way diff preview against base & workspace.
+#[derive(Debug, Clone)]
+pub struct ExtractedLocPackForDiff {
+    /// Human-readable pack display name.
+    pub pack_name: String,
+    /// Detected localization packaging paradigm (A / B / C / D).
+    pub paradigm: LocParadigm,
+    /// All selectable localization variants discovered inside the pack.
+    pub variants: Vec<ImportVariant>,
+    /// Variant ID currently extracted into `patches`.
+    pub selected_variant_id: String,
+    /// Whether variants are mutually exclusive.
+    pub mutually_exclusive: bool,
+    /// Security / structural warnings from sniffing (e.g. stripped executables, unreferenced CSVs).
+    pub warnings: Vec<SniffWarning>,
+    /// Raw extracted patches (`target_csv -> key -> language -> value`) preserving `\t` and `U+200B`.
+    pub patches: BTreeMap<String, BTreeMap<String, BTreeMap<String, String>>>,
+}
+
+/// Safely extracts and parses a localization archive, folder, or standalone `.csv` file for
+/// 3-way diff review without mutating the library or `<WT_ROOT>`.
+pub fn extract_loc_pack_for_diff(
+    source_path: &Path,
+    selected_variant_id: Option<&str>,
+    include_unreferenced_loc_csvs: bool,
+) -> Result<ExtractedLocPackForDiff, ModsError> {
+    let extracted = extract_source(source_path, ExtractBudget::default())?;
+    let sniffed = sniff_extracted(&extracted);
+
+    let (variants, mutually_exclusive, warnings) = match sniffed.outcome {
+        SniffOutcome::Ready {
+            kind: ModKind::Localization,
+            variants,
+            mutually_exclusive,
+        } => (variants, mutually_exclusive, sniffed.warnings),
+        SniffOutcome::Ready { kind, .. } => {
+            return Err(ModsError::InvalidImport(format!(
+                "expected localization pack, detected {kind:?}"
+            )));
+        }
+        SniffOutcome::Incomplete(reason) => {
+            return Err(ModsError::InvalidImport(format!(
+                "incomplete mod package: {reason:?}"
+            )));
+        }
+        SniffOutcome::Unsupported { kind, detail } => {
+            return Err(ModsError::InvalidImport(format!(
+                "unsupported content ({kind:?}): {detail}"
+            )));
+        }
+        SniffOutcome::Rejected(reason) => {
+            return Err(ModsError::InvalidImport(format!(
+                "rejected package: {reason:?}"
+            )));
+        }
+        SniffOutcome::Unrecognized => {
+            return Err(ModsError::InvalidImport(
+                "no recognized War Thunder localization content found".to_string(),
+            ));
+        }
+    };
+
+    let chosen = selected_variant_id
+        .and_then(|wanted| variants.iter().find(|v| v.id == wanted))
+        .or_else(|| variants.iter().find(|v| v.selected_by_default))
+        .or_else(|| variants.first())
+        .ok_or_else(|| ModsError::InvalidImport("no localization variant found".to_string()))?;
+
+    let (paradigm, selected_csv_rel_path) = match &chosen.metadata {
+        VariantMetadata::Localization {
+            paradigm,
+            selected_csv_rel_path,
+            ..
+        } => (*paradigm, selected_csv_rel_path.as_deref()),
+        _ => {
+            return Err(ModsError::InvalidImport(
+                "selected variant is not localization metadata".to_string(),
+            ));
+        }
+    };
+
+    let opts = ImportOptions {
+        include_unreferenced_loc_csvs,
+        ..ImportOptions::default()
+    };
+    let overlay = build_loc_overlay(
+        "diff-preview",
+        &chosen.label,
+        paradigm,
+        selected_csv_rel_path,
+        &extracted,
+        &opts,
+    )?;
+
+    let pack_name = if variants.len() > 1 {
+        format!("{} ({})", sniffed.display_name, chosen.label)
+    } else if !overlay.name.trim().is_empty() {
+        overlay.name.clone()
+    } else {
+        sniffed.display_name.clone()
+    };
+
+    Ok(ExtractedLocPackForDiff {
+        pack_name,
+        paradigm,
+        variants: variants.clone(),
+        selected_variant_id: chosen.id.clone(),
+        mutually_exclusive,
+        warnings,
+        patches: overlay.patches,
+    })
 }
 
 /// Scans `<WT_ROOT>/UserSkins/` for pre-existing player skin folders that are NOT yet tracked in

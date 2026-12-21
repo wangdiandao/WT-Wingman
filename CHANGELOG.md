@@ -17,10 +17,13 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 ### Localization & Overlays
 
+- Added direct CSV localization workspaces (`<data_root>/loc_workspaces/<playset_id>.json`, removing legacy `library/loc_*` subdirectories) with read-only base loading from `<WT_ROOT>/lang/*.csv`, zero-allocation async cross-file fuzzy search, per-entry favorite bookmarks (`收藏文本` / `Favorites`), origin source tracking (`Manual Edit` vs imported packs) with batch revert, instant auto-save, single-entry & global reset, and 3-way pack Diff Review & selective apply. All source and favorite metadata stays outside `<WT_ROOT>` and is stripped before compiling clean War Thunder CSVs mounted via Paradigm A `localization.blk`.
 - Added localization overlay extraction and compilation for Modular BLK overlays (Paradigm A) and CSV/pack-JSON overlays with encoding detection, stable ordering, and clean restoration.
 
 ### UI & UX
 
+- Added `wingman-editor` crate (adapted from `verve-editor`) providing Material 3 syntax-highlighted editing (`CSV`, `BLK`, and localization text with `{placeholder}`, `<color=...>`, `\t`, and `U+200B` highlighting), Find & Replace, and diagnostic markers.
+- Redesigned `Manage → Text` (`自定义文本`) into a collapsible file-tree + virtualized 3-column CSV editor with direct inline auto-save, `Favorites` quick view & star bookmarking, read-only `Raw CSV` preview, unified `1120px` Manage top-bar & container alignment, and Import Pack Diff Review with off-thread cleanup and zero-clone indexed scrolling.
 - Aligned the Home bottom status cards (`config.blk` and Library) to equal height so their bottom edges stay flush.
 - Removed redundant `.bank` / `.blk` file counts, Sound domain tags, Hangar custom-assets tags, and Sight target-scope / vehicle badges from Manage resource cards and Import Sheet variant summaries.
 - Wired `wingman-app` to `wingman-core` and removed all mock data, adding the sniffing Import Sheet, 6-category Manage workspace (`Skins`, `Sounds`, `Sights`, `Localization`, `Hangars`, `Missions`), and Playset management menu.

@@ -29,6 +29,7 @@ fn main() {
                 ),
                 cx,
             );
+            wingman_editor::init(cx);
             apply_locale(initial_locale, cx);
 
             let store = cx.new(|_| initial_store);

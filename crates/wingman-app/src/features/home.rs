@@ -168,12 +168,6 @@ impl Render for HomeView {
         let skins_bytes: u64 = snap.skins.items.iter().map(|i| i.record.byte_size).sum();
         let sounds_bytes: u64 = snap.sounds.items.iter().map(|i| i.record.byte_size).sum();
         let sights_bytes: u64 = snap.sights.items.iter().map(|i| i.record.byte_size).sum();
-        let loc_bytes: u64 = snap
-            .localization
-            .items
-            .iter()
-            .map(|i| i.record.byte_size)
-            .sum();
         let hangars_bytes: u64 = snap.hangars.items.iter().map(|i| i.record.byte_size).sum();
         let missions_bytes: u64 = snap.missions.items.iter().map(|i| i.record.byte_size).sum();
 
@@ -397,19 +391,33 @@ impl Render for HomeView {
                         .w_full()
                         .flex()
                         .gap(px(12.))
-                        .child(div().flex_1().min_w_0().child(self.render_category_card(
-                            CategoryCardSpec {
-                                id: "home-cat-loc",
-                                category: ManageCategory::Localization,
-                                symbol: Symbol::TRANSLATE,
-                                title: rust_i18n::t!("home.stats.loc_title").into_owned(),
-                                dir_label: "lang/",
-                                ratio_text: format!("{} / {}", ov.enabled_locs, ov.total_locs),
-                                meta_text: (loc_bytes > 0).then(|| format_bytes(loc_bytes)),
-                            },
-                            window,
-                            cx,
-                        )))
+                        .child(
+                            div().flex_1().min_w_0().child(
+                                self.render_category_card(
+                                    CategoryCardSpec {
+                                        id: "home-cat-loc",
+                                        category: ManageCategory::Localization,
+                                        symbol: Symbol::TRANSLATE,
+                                        title: rust_i18n::t!("home.stats.loc_title").into_owned(),
+                                        dir_label: "lang/",
+                                        ratio_text: rust_i18n::t!(
+                                            "home.stats.loc_edits",
+                                            count = ov.loc_modified_entries
+                                        )
+                                        .into_owned(),
+                                        meta_text: (ov.loc_modified_files > 0).then(|| {
+                                            rust_i18n::t!(
+                                                "home.stats.loc_files",
+                                                count = ov.loc_modified_files
+                                            )
+                                            .into_owned()
+                                        }),
+                                    },
+                                    window,
+                                    cx,
+                                ),
+                            ),
+                        )
                         .child(div().flex_1().min_w_0().child(self.render_category_card(
                             CategoryCardSpec {
                                 id: "home-cat-hangars",

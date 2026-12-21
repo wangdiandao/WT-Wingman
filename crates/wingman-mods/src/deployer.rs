@@ -11,7 +11,7 @@ use wingman_config::{
     MissionRecord, ModLibrary, Playset, SightRecord, SightScope,
 };
 use wingman_game::{ConfigBlkManager, ConfigPatchRequest, GamePaths};
-use wingman_loc::{LocOverlay, deploy_modular_overlays, undeploy_modular_overlays};
+use wingman_loc::{LocOverlay, LocWorkspace, deploy_modular_overlays, undeploy_modular_overlays};
 use wingman_sys::{
     DeployedLinkMethod, LinkStrategy, ProcessChecker, RunningProcess,
     deploy_directory_with_volume_hint, deploy_file_in_existing_dir, is_directory_junction,
@@ -38,6 +38,12 @@ pub struct ReconcileOptions {
     /// Whether to automatically synchronize `sound.enable_mod`, `debug.testLocalization`, and
     /// `hangarBlk` in `<WT_ROOT>/config.blk`.
     pub sync_config_blk: bool,
+    /// Optional directory containing per-playset direct CSV localization workspaces
+    /// (`<data_root>/library/loc_workspaces`). When set and a playset workspace exists with
+    /// overrides, it is compiled to pure Paradigm A CSVs (stripping all origin metadata) and
+    /// mounted via `localization.blk`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loc_workspaces_dir: Option<PathBuf>,
 }
 
 impl Default for ReconcileOptions {
@@ -46,6 +52,7 @@ impl Default for ReconcileOptions {
             strategy: DeployStrategy::AutoHardlink,
             user_sights_dir: None,
             sync_config_blk: true,
+            loc_workspaces_dir: None,
         }
     }
 }
@@ -85,6 +92,7 @@ struct DesiredLocOverlay {
     mod_id: String,
     json_path: PathBuf,
     fingerprint: String,
+    is_workspace: bool,
 }
 
 /// Transactionally reconciles `<WT_ROOT>` (and optional modern per-UID `UserSights`) to match
@@ -274,38 +282,71 @@ pub fn reconcile_playset<P: ProcessChecker>(
             )?;
         }
 
-        // 3d. Localization overlays -> collect ordered valid overlay metadata
-        for loc_id in &ps.enabled_locs {
-            let Some(loc_rec) = library.get_loc(loc_id) else {
-                warnings.push(format!("Skipped missing loc mod in library: {loc_id}"));
-                continue;
-            };
-            let overlay_json = if loc_rec.stored_path.is_dir() {
-                loc_rec.stored_path.join("overlay.json")
-            } else {
-                loc_rec.stored_path.clone()
-            };
-            let Ok(meta) = fs::metadata(&overlay_json) else {
-                warnings.push(format!(
-                    "Localization overlay JSON missing: {}",
-                    overlay_json.display()
-                ));
-                continue;
-            };
-            if !meta.is_file() {
-                warnings.push(format!(
-                    "Localization overlay JSON missing: {}",
-                    overlay_json.display()
-                ));
-                continue;
+        // 3d. Localization workspace (preferred) and legacy overlays
+        let mut workspace_loaded = false;
+        if let Some(ws_dir) = &options.loc_workspaces_dir {
+            let ws_path = loc_workspace_path(ws_dir, &ps.id);
+            if let Ok(meta) = fs::metadata(&ws_path)
+                && meta.is_file()
+            {
+                match LocWorkspace::load_or_default(&ws_path, &ps.id) {
+                    Ok(ws) => {
+                        workspace_loaded = true;
+                        if !ws.is_empty() {
+                            let mtime = metadata_mtime_secs(&meta).unwrap_or(0);
+                            let fingerprint = format!("ws:{}:{}:{}", ps.id, meta.len(), mtime);
+                            desired_locs.push(DesiredLocOverlay {
+                                mod_id: format!("ws_{}", ps.id),
+                                json_path: ws_path,
+                                fingerprint,
+                                is_workspace: true,
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        warnings.push(format!(
+                            "Failed to read localization workspace {}: {err}",
+                            ws_path.display()
+                        ));
+                    }
+                }
             }
-            let mtime = metadata_mtime_secs(&meta).unwrap_or(0);
-            let fingerprint = format!("{}:{}:{}", loc_rec.id, meta.len(), mtime);
-            desired_locs.push(DesiredLocOverlay {
-                mod_id: loc_rec.id.clone(),
-                json_path: overlay_json,
-                fingerprint,
-            });
+        }
+
+        if !workspace_loaded {
+            for loc_id in &ps.enabled_locs {
+                let Some(loc_rec) = library.get_loc(loc_id) else {
+                    warnings.push(format!("Skipped missing loc mod in library: {loc_id}"));
+                    continue;
+                };
+                let overlay_json = if loc_rec.stored_path.is_dir() {
+                    loc_rec.stored_path.join("overlay.json")
+                } else {
+                    loc_rec.stored_path.clone()
+                };
+                let Ok(meta) = fs::metadata(&overlay_json) else {
+                    warnings.push(format!(
+                        "Localization overlay JSON missing: {}",
+                        overlay_json.display()
+                    ));
+                    continue;
+                };
+                if !meta.is_file() {
+                    warnings.push(format!(
+                        "Localization overlay JSON missing: {}",
+                        overlay_json.display()
+                    ));
+                    continue;
+                }
+                let mtime = metadata_mtime_secs(&meta).unwrap_or(0);
+                let fingerprint = format!("{}:{}:{}", loc_rec.id, meta.len(), mtime);
+                desired_locs.push(DesiredLocOverlay {
+                    mod_id: loc_rec.id.clone(),
+                    json_path: overlay_json,
+                    fingerprint,
+                    is_workspace: false,
+                });
+            }
         }
 
         // 3e. Custom Hangar (single-active)
@@ -522,7 +563,15 @@ pub fn reconcile_playset<P: ProcessChecker>(
         } else if game_paths.localization_blk().is_file() {
             let mut enabled_overlays = Vec::with_capacity(desired_locs.len());
             for loc in &desired_locs {
-                enabled_overlays.push(LocOverlay::load_json(&loc.json_path)?);
+                if loc.is_workspace {
+                    let ws = LocWorkspace::load_or_default(&loc.json_path, &loc.mod_id)?;
+                    let pure = ws.to_pure_overlay();
+                    if !pure.patches.is_empty() {
+                        enabled_overlays.push(pure);
+                    }
+                } else {
+                    enabled_overlays.push(LocOverlay::load_json(&loc.json_path)?);
+                }
             }
             // Single atomic update of localization.blk: unmounts previous entries & mounts new ones.
             let loc_report = deploy_modular_overlays(
@@ -1177,6 +1226,25 @@ fn prune_empty_parents_batch(
             }
         }
     }
+}
+
+fn loc_workspace_path(ws_dir: &Path, playset_id: &str) -> PathBuf {
+    let safe_id: String = playset_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let stem = if safe_id.is_empty() {
+        "playset".to_string()
+    } else {
+        safe_id
+    };
+    ws_dir.join(format!("{stem}.json"))
 }
 
 const fn map_deploy_method(method: DeployedLinkMethod) -> DeployMethod {
