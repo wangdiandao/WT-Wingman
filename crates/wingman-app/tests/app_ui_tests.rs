@@ -5003,12 +5003,12 @@ drawCircles {
             "Idle Home Hero must not render running status accent bar"
         );
 
-        // Settings: real same-volume hardlink pill
+        // Settings: Library row omits redundant same/cross-volume status pill
         window.click("sidebar-item-settings", cx);
         window.render_frame(cx);
         assert!(
-            window.try_find("settings-backup-volume-pill").is_some(),
-            "Settings Library row must display real same-volume status pill when game_dir is set"
+            window.try_find("settings-backup-volume-pill").is_none(),
+            "Settings Library row must not render same/cross-volume status pill"
         );
 
         // Manage -> Audio: conflict dot + WCAG 2.2 AA Move Up button reorders snd2 above snd1
