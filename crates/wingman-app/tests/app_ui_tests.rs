@@ -765,7 +765,19 @@ fn home_hero_omits_path_shows_version_only_and_renders_3x2_grid(cx: &mut TestApp
         assert_eq!(hangars.origin.y, missions.origin.y);
         assert!(loc.origin.y > skins.origin.y);
 
-        // 4. config.blk card includes hangarBlk row (Default when unset, filename when set)
+        // 4. Bottom status cards (config.blk & Library) align top and bottom edges
+        let flags_card = window.find("home-flags-card").bounds();
+        let library_card = window.find("home-library-card").bounds();
+        assert_eq!(
+            flags_card.origin.y, library_card.origin.y,
+            "bottom Home summary cards must align at the top"
+        );
+        assert_eq!(
+            flags_card.size.height, library_card.size.height,
+            "bottom Home summary cards must stretch to identical height so bottom edges align"
+        );
+
+        // 5. config.blk card includes hangarBlk row (Default when unset, filename when set)
         assert_eq!(
             window.find("home-flag-hangar-label").value(),
             Some("hangarBlk")
@@ -792,7 +804,7 @@ fn home_hero_omits_path_shows_version_only_and_renders_3x2_grid(cx: &mut TestApp
             Some("island_block_v2.blk")
         );
 
-        // 5. Clicking Hangars card navigates to Manage on Hangars tab
+        // 6. Clicking Hangars card navigates to Manage on Hangars tab
         window.click("home-cat-hangars", cx);
         window.render_frame(cx);
         let hangar_tab = window.find((ElementId::from("manage-category-group"), "hangars"));

@@ -6,9 +6,11 @@ use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render, ScrollHandle,
-    StatefulInteractiveElement, Styled, Window, div, px,
+    App, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render, Role,
+    ScrollHandle, StatefulInteractiveElement, Styled, Window, div, px,
 };
+use gpui_base::TestSupportExt as _;
+use gpui_material::foundation::{apply_corner_shape, current_material_theme};
 use gpui_material::theme::{ColorRole, CornerRole, LogicalEdges};
 use gpui_material::{
     Banner, Button, Card, CardColors, ControlSize, Divider, Scrollbar, SemanticTone, Text,
@@ -444,7 +446,10 @@ impl Render for HomeView {
                 ),
         );
 
-        // Bottom row: real config.blk flags + real library & deployment summary
+        // Bottom row: real config.blk flags + real library & deployment summary.
+        // Rendered as stretched Material filled surface containers (matching Card::filled
+        // SurfaceContainerLow / CornerRole::Large tokens) so both cards always share equal
+        // height and aligned bottom edges under flex `items_stretch()`.
         col = col.child(
             div()
                 .w_full()
@@ -452,126 +457,102 @@ impl Render for HomeView {
                 .items_stretch()
                 .gap(px(14.))
                 .child(
-                    div().flex_1().min_w_0().child(
-                        Card::filled("home-flags-card")
-                            .shape(CornerRole::Large.shape())
-                            .content_padding(LogicalEdges::all(18.))
-                            .gap(px(12.))
-                            .colors(CardColors {
-                                container: Some(role_color(
-                                    ColorRole::SurfaceContainerLow,
-                                    window,
-                                    cx,
-                                )),
-                                ..CardColors::default()
-                            })
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(8.))
-                                    .child(
-                                        Text::title_small(
-                                            rust_i18n::t!("home.flags_title").into_owned(),
-                                        )
-                                        .monospace(true)
-                                        .color(ColorRole::OnSurface),
+                    summary_surface_card("home-flags-card", window, cx)
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.))
+                                .child(
+                                    Text::title_small(
+                                        rust_i18n::t!("home.flags_title").into_owned(),
                                     )
-                                    .when(blk_readonly, |row| {
-                                        row.child(tonal_pill(
-                                            &rust_i18n::t!("home.flag_readonly"),
-                                            ColorRole::ErrorContainer,
-                                            ColorRole::OnErrorContainer,
-                                            false,
-                                            window,
-                                            cx,
-                                        ))
-                                    }),
-                            )
-                            .child(flag_row(
-                                rust_i18n::t!("home.flag_sound").into_owned(),
-                                blk_exists,
-                                sound_flag,
-                                window,
-                                cx,
-                            ))
-                            .child(flag_row(
-                                rust_i18n::t!("home.flag_loc").into_owned(),
-                                blk_exists,
-                                loc_flag,
-                                window,
-                                cx,
-                            ))
-                            .child(flag_hangar_row(
-                                rust_i18n::t!("home.flag_hangar").into_owned(),
-                                blk_exists,
-                                hangar_blk_value,
-                                window,
-                                cx,
-                            )),
-                    ),
+                                    .monospace(true)
+                                    .color(ColorRole::OnSurface),
+                                )
+                                .when(blk_readonly, |row| {
+                                    row.child(tonal_pill(
+                                        &rust_i18n::t!("home.flag_readonly"),
+                                        ColorRole::ErrorContainer,
+                                        ColorRole::OnErrorContainer,
+                                        false,
+                                        window,
+                                        cx,
+                                    ))
+                                }),
+                        )
+                        .child(flag_row(
+                            rust_i18n::t!("home.flag_sound").into_owned(),
+                            blk_exists,
+                            sound_flag,
+                            window,
+                            cx,
+                        ))
+                        .child(flag_row(
+                            rust_i18n::t!("home.flag_loc").into_owned(),
+                            blk_exists,
+                            loc_flag,
+                            window,
+                            cx,
+                        ))
+                        .child(flag_hangar_row(
+                            rust_i18n::t!("home.flag_hangar").into_owned(),
+                            blk_exists,
+                            hangar_blk_value,
+                            window,
+                            cx,
+                        ))
+                        .test_support(),
                 )
                 .child(
-                    div().flex_1().min_w_0().child(
-                        Card::filled("home-library-card")
-                            .shape(CornerRole::Large.shape())
-                            .content_padding(LogicalEdges::all(18.))
-                            .gap(px(12.))
-                            .colors(CardColors {
-                                container: Some(role_color(
-                                    ColorRole::SurfaceContainerLow,
+                    summary_surface_card("home-library-card", window, cx)
+                        .child(
+                            Text::title_small(rust_i18n::t!("home.library_title").into_owned())
+                                .color(ColorRole::OnSurface),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    Text::body_medium(
+                                        rust_i18n::t!("home.library_size").into_owned(),
+                                    )
+                                    .color(ColorRole::OnSurfaceVariant),
+                                )
+                                .child(tonal_pill(
+                                    &format_bytes(ov.library_total_bytes),
+                                    ColorRole::SurfaceContainerHigh,
+                                    ColorRole::OnSurface,
+                                    true,
                                     window,
                                     cx,
                                 )),
-                                ..CardColors::default()
-                            })
-                            .child(
-                                Text::title_small(rust_i18n::t!("home.library_title").into_owned())
-                                    .color(ColorRole::OnSurface),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        Text::body_medium(
-                                            rust_i18n::t!("home.library_size").into_owned(),
-                                        )
-                                        .color(ColorRole::OnSurfaceVariant),
+                        )
+                        .child(Divider::horizontal())
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    Text::body_medium(
+                                        rust_i18n::t!("home.deployed_entries").into_owned(),
                                     )
-                                    .child(tonal_pill(
-                                        &format_bytes(ov.library_total_bytes),
-                                        ColorRole::SurfaceContainerHigh,
-                                        ColorRole::OnSurface,
-                                        true,
-                                        window,
-                                        cx,
-                                    )),
-                            )
-                            .child(Divider::horizontal())
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        Text::body_medium(
-                                            rust_i18n::t!("home.deployed_entries").into_owned(),
-                                        )
-                                        .color(ColorRole::OnSurfaceVariant),
-                                    )
-                                    .child(tonal_pill(
-                                        &ov.deployed_entry_count.to_string(),
-                                        ColorRole::SurfaceContainerHigh,
-                                        ColorRole::OnSurface,
-                                        true,
-                                        window,
-                                        cx,
-                                    )),
-                            ),
-                    ),
+                                    .color(ColorRole::OnSurfaceVariant),
+                                )
+                                .child(tonal_pill(
+                                    &ov.deployed_entry_count.to_string(),
+                                    ColorRole::SurfaceContainerHigh,
+                                    ColorRole::OnSurface,
+                                    true,
+                                    window,
+                                    cx,
+                                )),
+                        )
+                        .test_support(),
                 ),
         );
 
@@ -590,6 +571,27 @@ impl Render for HomeView {
             .child(content)
             .child(Scrollbar::vertical("home-scrollbar", &self.scroll))
     }
+}
+
+fn summary_surface_card(id: &'static str, window: &Window, cx: &App) -> gpui::Stateful<gpui::Div> {
+    let theme = current_material_theme(window, cx);
+    apply_corner_shape(
+        div()
+            .id(id)
+            .role(Role::Group)
+            .accessibility_id(id)
+            .flex_1()
+            .min_w_0()
+            .bg(role_color(ColorRole::SurfaceContainerLow, window, cx))
+            .text_color(role_color(ColorRole::OnSurface, window, cx))
+            .overflow_hidden()
+            .p(px(19.))
+            .flex()
+            .flex_col()
+            .gap(px(12.)),
+        CornerRole::Large.shape(),
+        theme.layout.direction,
+    )
 }
 
 fn snap_revision(snap: &AppSnapshot) -> u64 {
