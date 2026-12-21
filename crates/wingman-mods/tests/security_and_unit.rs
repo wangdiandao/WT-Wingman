@@ -339,6 +339,7 @@ fn sound_domain_classification_and_conflict_resolution_and_process_guard() {
         imported_at: 1,
         bank_files: vec!["aircraft_gui.bank".into(), "music.bank".into()],
         domain_tags: vec![SoundDomainTag::Ui, SoundDomainTag::Music],
+        verified_game_version: None,
     });
     lib.upsert_sound(SoundModRecord {
         id: "snd-b".into(),
@@ -351,6 +352,7 @@ fn sound_domain_classification_and_conflict_resolution_and_process_guard() {
             "_crew_dialogs_ground_zh.bank".into(),
         ],
         domain_tags: vec![SoundDomainTag::Ui, SoundDomainTag::Crew],
+        verified_game_version: None,
     });
 
     let graph = compute_sound_conflicts(&["snd-a".into(), "snd-b".into()], &lib, &BTreeMap::new());
@@ -490,6 +492,7 @@ fn diff_reconcile_keeps_unchanged_mods_and_skips_unchanged_config_and_loc() {
         stored_path: skin1_dir.clone(),
         byte_size: 5,
         imported_at: 1,
+        deploy_folder_name: None,
         vehicle_ids: vec!["a".into()],
         blk_files: vec!["a.blk".into()],
         missing_textures: vec![],
@@ -500,6 +503,7 @@ fn diff_reconcile_keeps_unchanged_mods_and_skips_unchanged_config_and_loc() {
         stored_path: skin2_dir.clone(),
         byte_size: 5,
         imported_at: 2,
+        deploy_folder_name: None,
         vehicle_ids: vec!["b".into()],
         blk_files: vec!["b.blk".into()],
         missing_textures: vec![],
@@ -512,6 +516,7 @@ fn diff_reconcile_keeps_unchanged_mods_and_skips_unchanged_config_and_loc() {
         imported_at: 3,
         bank_files: vec!["crew.bank".into()],
         domain_tags: vec![SoundDomainTag::Crew],
+        verified_game_version: None,
     });
     library.upsert_sight(SightRecord {
         id: "sight1".into(),

@@ -45,6 +45,10 @@ pub type SelectPlaysetFn = Rc<dyn Fn(Option<String>, &mut Window, &mut App)>;
 pub type CreatePlaysetFn = Rc<dyn Fn(&mut Window, &mut App)>;
 /// Callback to request deletion of a playset (`id`, `name`).
 pub type DeletePlaysetFn = Rc<dyn Fn(String, String, &mut Window, &mut App)>;
+/// Callback to open the rename-playset dialog (`id`, `name`).
+pub type RenamePlaysetFn = Rc<dyn Fn(String, String, &mut Window, &mut App)>;
+/// Callback to clone a playset (`id`, `name`).
+pub type ClonePlaysetFn = Rc<dyn Fn(String, String, &mut Window, &mut App)>;
 
 /// Callbacks wired into the shared playset dropdown menu.
 #[derive(Clone)]
@@ -53,6 +57,10 @@ pub struct PlaysetMenuActions {
     pub on_select: SelectPlaysetFn,
     /// Open the create-playset modal dialog.
     pub on_create: CreatePlaysetFn,
+    /// Open the rename-playset modal dialog (`id`, `name`).
+    pub on_rename: RenamePlaysetFn,
+    /// Clone an existing playset (`id`, `name`).
+    pub on_clone: ClonePlaysetFn,
     /// Open the delete-playset confirmation dialog (`id`, `name`).
     pub on_delete: DeletePlaysetFn,
 }
@@ -308,11 +316,84 @@ pub fn render_playset_menu(
         items.push(item);
     }
 
-    // 3. Divider + New Playset button at bottom (inline `+` via `.content()` so playset rows
-    //    never allocate a blank leading gutter).
+    // 3. Divider + contextual Rename/Clone for selected user playset + New Playset action
+    //    (inline icons via `.content()` so playset rows never allocate a blank leading gutter).
     items.push(MenuItem::divider(SharedString::from(format!(
         "{menu_id}-divider"
     ))));
+
+    if let Some(selected_ps) = options
+        .selected_playset_id
+        .and_then(|id| overview.playsets.iter().find(|p| p.id == id))
+    {
+        let rename_id = selected_ps.id.clone();
+        let rename_name = selected_ps.name.clone();
+        let rename_cb = Rc::clone(&actions.on_rename);
+        let rename_label: SharedString = rust_i18n::t!("playset.rename_action").into_owned().into();
+        let rename_label_for_content = rename_label.clone();
+        items.push(
+            MenuItem::new(
+                SharedString::from(format!("{menu_id}-rename")),
+                rename_label,
+            )
+            .content(move || {
+                div()
+                    .max_w(px(MENU_SIMPLE_ROW_MAX_LABEL_PX))
+                    .overflow_hidden()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .flex_none()
+                            .child(symbol_icon(Symbol::EDIT).size(px(16.))),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(rename_label_for_content.clone()),
+                    )
+            })
+            .on_activate(move |window, cx| {
+                rename_cb(rename_id.clone(), rename_name.clone(), window, cx);
+            }),
+        );
+
+        let clone_id = selected_ps.id.clone();
+        let clone_name = selected_ps.name.clone();
+        let clone_cb = Rc::clone(&actions.on_clone);
+        let clone_label: SharedString = rust_i18n::t!("playset.clone_action").into_owned().into();
+        let clone_label_for_content = clone_label.clone();
+        items.push(
+            MenuItem::new(SharedString::from(format!("{menu_id}-clone")), clone_label)
+                .content(move || {
+                    div()
+                        .max_w(px(MENU_SIMPLE_ROW_MAX_LABEL_PX))
+                        .overflow_hidden()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .flex_none()
+                                .child(symbol_icon(Symbol::CONTENT_COPY).size(px(16.))),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .child(clone_label_for_content.clone()),
+                        )
+                })
+                .on_activate(move |window, cx| {
+                    clone_cb(clone_id.clone(), clone_name.clone(), window, cx);
+                }),
+        );
+    }
+
     let create_cb = Rc::clone(&actions.on_create);
     let new_label: SharedString = rust_i18n::t!("playset.new_action").into_owned().into();
     let new_label_for_content = new_label.clone();

@@ -26,6 +26,10 @@ pub struct SkinRecord {
     pub stored_path: PathBuf,
     pub byte_size: u64,
     pub imported_at: u64,
+    /// Human-readable folder name deployed inside `<WT_ROOT>/UserSkins/` (shown in War Thunder's
+    /// in-game camouflage dropdown). Falls back to `id` for legacy records when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deploy_folder_name: Option<String>,
     /// Vehicle IDs derived from `.blk` filenames (e.g. `j_35d`, `yak_3`).
     #[serde(default)]
     pub vehicle_ids: Vec<String>,
@@ -35,6 +39,17 @@ pub struct SkinRecord {
     /// Texture filenames referenced by `.blk` `replace_tex` entries that are missing on disk.
     #[serde(default)]
     pub missing_textures: Vec<String>,
+}
+
+impl SkinRecord {
+    /// Returns the folder name used when deploying this skin into `<WT_ROOT>/UserSkins/`.
+    #[must_use]
+    pub fn effective_deploy_folder(&self) -> &str {
+        self.deploy_folder_name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.id)
+    }
 }
 
 /// Real audio domain category inferred from FMOD `.bank` filenames.
@@ -66,6 +81,10 @@ pub struct SoundModRecord {
     /// Audio domain tags inferred from `bank_files`.
     #[serde(default)]
     pub domain_tags: Vec<SoundDomainTag>,
+    /// War Thunder version recorded when this sound pack was imported or last verified compatible
+    /// (e.g. `"2.63.0.21"`). Used to surface calm FMOD compatibility reminders after major updates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_game_version: Option<String>,
 }
 
 /// Deployment scope for a custom tank sight (`UserSights/`).
@@ -238,6 +257,11 @@ impl ModLibrary {
         self.skins.iter().find(|r| r.id == id)
     }
 
+    /// Gets a mutable skin record by `id`.
+    pub fn get_skin_mut(&mut self, id: &str) -> Option<&mut SkinRecord> {
+        self.skins.iter_mut().find(|r| r.id == id)
+    }
+
     /// Inserts or updates a sound mod record by `id`.
     pub fn upsert_sound(&mut self, record: SoundModRecord) {
         if let Some(slot) = self.sounds.iter_mut().find(|r| r.id == record.id) {
@@ -256,6 +280,11 @@ impl ModLibrary {
     /// Gets a sound mod record by `id`.
     pub fn get_sound(&self, id: &str) -> Option<&SoundModRecord> {
         self.sounds.iter().find(|r| r.id == id)
+    }
+
+    /// Gets a mutable sound mod record by `id`.
+    pub fn get_sound_mut(&mut self, id: &str) -> Option<&mut SoundModRecord> {
+        self.sounds.iter_mut().find(|r| r.id == id)
     }
 
     /// Inserts or updates a sight record by `id`.
@@ -303,6 +332,11 @@ impl ModLibrary {
         self.locs.iter().find(|r| r.id == id)
     }
 
+    /// Gets a mutable localization mod record by `id`.
+    pub fn get_loc_mut(&mut self, id: &str) -> Option<&mut LocModRecord> {
+        self.locs.iter_mut().find(|r| r.id == id)
+    }
+
     /// Inserts or updates a hangar record by `id`.
     pub fn upsert_hangar(&mut self, record: HangarRecord) {
         if let Some(slot) = self.hangars.iter_mut().find(|r| r.id == record.id) {
@@ -323,6 +357,11 @@ impl ModLibrary {
         self.hangars.iter().find(|r| r.id == id)
     }
 
+    /// Gets a mutable hangar record by `id`.
+    pub fn get_hangar_mut(&mut self, id: &str) -> Option<&mut HangarRecord> {
+        self.hangars.iter_mut().find(|r| r.id == id)
+    }
+
     /// Inserts or updates a mission record by `id`.
     pub fn upsert_mission(&mut self, record: MissionRecord) {
         if let Some(slot) = self.missions.iter_mut().find(|r| r.id == record.id) {
@@ -341,6 +380,11 @@ impl ModLibrary {
     /// Gets a mission record by `id`.
     pub fn get_mission(&self, id: &str) -> Option<&MissionRecord> {
         self.missions.iter().find(|r| r.id == id)
+    }
+
+    /// Gets a mutable mission record by `id`.
+    pub fn get_mission_mut(&mut self, id: &str) -> Option<&mut MissionRecord> {
+        self.missions.iter_mut().find(|r| r.id == id)
     }
 
     /// Returns total managed byte size across all registered mods.

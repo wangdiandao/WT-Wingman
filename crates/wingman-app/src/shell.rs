@@ -39,8 +39,9 @@ use crate::features::settings::{SettingsCallbacks, SettingsView};
 use crate::i18n::apply_locale;
 use crate::icons::{symbol_icon, symbol_icon_filled};
 use crate::store::{
-    AppStore, ManageCategory, SidebarRoute, adopt_skins_on_core, commit_import_on_core,
-    format_core_error, lock_and_run, sniff_on_core,
+    AppStore, ManageCategory, SidebarRoute, adopt_missions_on_core, adopt_sights_on_core,
+    adopt_skins_on_core, adopt_sounds_on_core, commit_import_on_core, format_core_error,
+    lock_and_run, sniff_on_core,
 };
 use crate::theme::{build_theme_with, role_color};
 
@@ -101,6 +102,12 @@ pub struct AppShell {
     create_playset_activate: bool,
     create_playset_error: Option<SharedString>,
 
+    // Rename Playset dialog state
+    rename_playset_dialog: Entity<DialogState>,
+    rename_playset_input: Entity<TextFieldState>,
+    pending_rename_playset: Option<(String, String)>,
+    rename_playset_error: Option<SharedString>,
+
     // Delete Playset confirmation dialog state
     delete_playset_dialog: Entity<DialogState>,
     pending_delete_playset: Option<(String, String)>,
@@ -154,6 +161,8 @@ impl AppShell {
         let snackbar = cx.new(|_| SnackbarHost::default());
         let create_playset_dialog = cx.new(DialogState::new);
         let create_playset_input = cx.new(|cx| TextFieldState::new(window, cx));
+        let rename_playset_dialog = cx.new(DialogState::new);
+        let rename_playset_input = cx.new(|cx| TextFieldState::new(window, cx));
         let delete_playset_dialog = cx.new(DialogState::new);
         let delete_mod_dialog = cx.new(DialogState::new);
         let import_sheet_state = cx.new(DialogState::new);
@@ -188,6 +197,22 @@ impl AppShell {
                     });
                 })
             },
+            on_rename: {
+                let weak = weak_shell.clone();
+                Rc::new(move |id, name, window, cx| {
+                    let _ = weak.update(cx, |shell, cx| {
+                        shell.open_rename_playset_dialog(id, name, window, cx);
+                    });
+                })
+            },
+            on_clone: {
+                let weak = weak_shell.clone();
+                Rc::new(move |id, name, window, cx| {
+                    let _ = weak.update(cx, |shell, cx| {
+                        shell.clone_playset(id, name, CreatePlaysetOrigin::Home, window, cx);
+                    });
+                })
+            },
             on_delete: {
                 let weak = weak_shell.clone();
                 Rc::new(move |id, name, window, cx| {
@@ -211,6 +236,15 @@ impl AppShell {
                 Rc::new(move |window, cx| {
                     let _ = weak.update(cx, |shell, cx| {
                         shell.open_create_playset_dialog(CreatePlaysetOrigin::Manage, window, cx);
+                    });
+                })
+            },
+            on_rename: Rc::clone(&home_playset_actions.on_rename),
+            on_clone: {
+                let weak = weak_shell.clone();
+                Rc::new(move |id, name, window, cx| {
+                    let _ = weak.update(cx, |shell, cx| {
+                        shell.clone_playset(id, name, CreatePlaysetOrigin::Manage, window, cx);
                     });
                 })
             },
@@ -264,6 +298,24 @@ impl AppShell {
                 let weak = weak_shell.clone();
                 Rc::new(move |window, cx| {
                     let _ = weak.update(cx, |shell, cx| shell.run_adopt_skins(window, cx));
+                })
+            },
+            on_adopt_sights: {
+                let weak = weak_shell.clone();
+                Rc::new(move |window, cx| {
+                    let _ = weak.update(cx, |shell, cx| shell.run_adopt_sights(window, cx));
+                })
+            },
+            on_adopt_sounds: {
+                let weak = weak_shell.clone();
+                Rc::new(move |window, cx| {
+                    let _ = weak.update(cx, |shell, cx| shell.run_adopt_sounds(window, cx));
+                })
+            },
+            on_adopt_missions: {
+                let weak = weak_shell.clone();
+                Rc::new(move |window, cx| {
+                    let _ = weak.update(cx, |shell, cx| shell.run_adopt_missions(window, cx));
                 })
             },
             on_toggle_mod: {
@@ -378,6 +430,21 @@ impl AppShell {
                 _ => {}
             },
         ));
+        subscriptions.push(cx.subscribe_in(
+            &rename_playset_input,
+            window,
+            |this, _, event: &TextFieldEvent, window, cx| match event {
+                TextFieldEvent::Change if this.rename_playset_error.is_some() => {
+                    this.rename_playset_error = None;
+                    cx.notify();
+                }
+                TextFieldEvent::PressEnter { .. } if this.submit_rename_playset(window, cx) => {
+                    this.rename_playset_dialog
+                        .update(cx, |d, cx| d.close(window, cx));
+                }
+                _ => {}
+            },
+        ));
 
         let poll_store = store.clone();
         let game_status_poll_task = cx.spawn_in(window, async move |_, cx| {
@@ -404,6 +471,10 @@ impl AppShell {
             create_playset_origin: CreatePlaysetOrigin::Home,
             create_playset_activate: true,
             create_playset_error: None,
+            rename_playset_dialog,
+            rename_playset_input,
+            pending_rename_playset: None,
+            rename_playset_error: None,
             delete_playset_dialog,
             pending_delete_playset: None,
             delete_mod_dialog,
@@ -535,6 +606,100 @@ impl AppShell {
                 self.create_playset_error = Some(format_core_error(&err).into());
                 cx.notify();
                 false
+            }
+        }
+    }
+
+    fn open_rename_playset_dialog(
+        &mut self,
+        id: String,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.rename_playset_error = None;
+        self.pending_rename_playset = Some((id, name.clone()));
+        self.rename_playset_input.update(cx, |input, cx| {
+            input.set_value(name, window, cx);
+        });
+        self.rename_playset_dialog
+            .update(cx, |d, cx| d.open(window, cx));
+        cx.notify();
+    }
+
+    fn submit_rename_playset(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some((id, _)) = self.pending_rename_playset.clone() else {
+            return true;
+        };
+        let raw_name = self.rename_playset_input.read(cx).value().to_string();
+        let trimmed = raw_name.trim();
+        if trimmed.is_empty() {
+            self.rename_playset_error =
+                Some(rust_i18n::t!("playset.empty_name_err").into_owned().into());
+            cx.notify();
+            return false;
+        }
+        match self
+            .store
+            .update(cx, |s, cx| s.rename_playset(&id, trimmed, cx))
+        {
+            Ok(updated) => {
+                self.pending_rename_playset = None;
+                self.rename_playset_error = None;
+                let msg = rust_i18n::t!("playset.renamed_toast", name = updated.name).into_owned();
+                self.show_toast(msg, window, cx);
+                true
+            }
+            Err(err) => {
+                self.rename_playset_error = Some(format_core_error(&err).into());
+                cx.notify();
+                false
+            }
+        }
+    }
+
+    fn clone_playset(
+        &mut self,
+        source_id: String,
+        source_name: String,
+        origin: CreatePlaysetOrigin,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let suffix = rust_i18n::t!("playset.clone_suffix").into_owned();
+        let existing_names: Vec<String> = self
+            .store
+            .read(cx)
+            .snapshot()
+            .overview
+            .playsets
+            .iter()
+            .map(|p| p.name.clone())
+            .collect();
+        let mut candidate = format!("{source_name} ({suffix})");
+        let mut n = 2usize;
+        while existing_names
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(&candidate))
+        {
+            candidate = format!("{source_name} ({suffix} {n})");
+            n += 1;
+        }
+
+        match self
+            .store
+            .update(cx, |s, cx| s.clone_playset(&source_id, &candidate, cx))
+        {
+            Ok(cloned) => {
+                let msg = rust_i18n::t!("playset.cloned_toast", name = cloned.name).into_owned();
+                self.show_toast(msg, window, cx);
+                if origin == CreatePlaysetOrigin::Manage {
+                    self.store
+                        .update(cx, |s, cx| s.set_manage_playset_id(Some(cloned.id), cx));
+                }
+            }
+            Err(err) => {
+                self.show_toast(format_core_error(&err), window, cx);
             }
         }
     }
@@ -954,6 +1119,93 @@ impl AppShell {
                         rust_i18n::t!("manage.adopt_skins_done", count = adopted.len()).into_owned()
                     }
                     Ok(_) => rust_i18n::t!("manage.adopt_skins_none").into_owned(),
+                    Err(err) => format_core_error(&err),
+                };
+                snackbar.update(cx, |host, cx| {
+                    host.replace(Snackbar::new(msg), window, cx);
+                });
+            });
+        })
+        .detach();
+    }
+
+    fn run_adopt_sights(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let core = self.store.read(cx).core_handle();
+        let store = self.store.clone();
+        let snackbar = self.snackbar.clone();
+
+        cx.spawn_in(window, async move |_, cx| {
+            let (res, snap) = cx
+                .background_executor()
+                .spawn(async move { adopt_sights_on_core(&core) })
+                .await;
+
+            let _ = cx.update(|window, cx| {
+                store.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+                let msg = match res {
+                    Ok(adopted) if !adopted.is_empty() => {
+                        rust_i18n::t!("manage.adopt_sights_done", count = adopted.len())
+                            .into_owned()
+                    }
+                    Ok(_) => rust_i18n::t!("manage.adopt_sights_none").into_owned(),
+                    Err(err) => format_core_error(&err),
+                };
+                snackbar.update(cx, |host, cx| {
+                    host.replace(Snackbar::new(msg), window, cx);
+                });
+            });
+        })
+        .detach();
+    }
+
+    fn run_adopt_sounds(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let core = self.store.read(cx).core_handle();
+        let store = self.store.clone();
+        let snackbar = self.snackbar.clone();
+
+        cx.spawn_in(window, async move |_, cx| {
+            let (res, snap) = cx
+                .background_executor()
+                .spawn(async move { adopt_sounds_on_core(&core) })
+                .await;
+
+            let _ = cx.update(|window, cx| {
+                store.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+                let msg = match res {
+                    Ok(adopted) if !adopted.is_empty() => {
+                        rust_i18n::t!("manage.adopt_sounds_done", count = adopted.len())
+                            .into_owned()
+                    }
+                    Ok(_) => rust_i18n::t!("manage.adopt_sounds_none").into_owned(),
+                    Err(err) => format_core_error(&err),
+                };
+                snackbar.update(cx, |host, cx| {
+                    host.replace(Snackbar::new(msg), window, cx);
+                });
+            });
+        })
+        .detach();
+    }
+
+    fn run_adopt_missions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let core = self.store.read(cx).core_handle();
+        let store = self.store.clone();
+        let snackbar = self.snackbar.clone();
+
+        cx.spawn_in(window, async move |_, cx| {
+            let (res, snap) = cx
+                .background_executor()
+                .spawn(async move { adopt_missions_on_core(&core) })
+                .await;
+
+            let _ = cx.update(|window, cx| {
+                store.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+                let msg = match res {
+                    Ok(adopted) if !adopted.is_empty() => {
+                        rust_i18n::t!("manage.adopt_missions_done", count = adopted.len())
+                            .into_owned()
+                    }
+                    Ok(_) => rust_i18n::t!("manage.adopt_missions_none").into_owned(),
                     Err(err) => format_core_error(&err),
                 };
                 snackbar.update(cx, |host, cx| {
@@ -1478,6 +1730,36 @@ impl AppShell {
         )
     }
 
+    fn render_rename_playset_dialog(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let weak_submit = cx.entity().downgrade();
+        let mut field = TextField::outlined(
+            "rename-playset-name-field",
+            rust_i18n::t!("playset.name_label").into_owned(),
+            &self.rename_playset_input,
+        )
+        .placeholder(rust_i18n::t!("playset.name_placeholder").into_owned())
+        .clearable(true);
+        if let Some(err) = &self.rename_playset_error {
+            field = field.error(err.clone());
+        }
+
+        Dialog::new(
+            "rename-playset-dialog",
+            &self.rename_playset_dialog,
+            rust_i18n::t!("playset.rename_title").into_owned(),
+        )
+        .icon(symbol_icon(Symbol::EDIT).size(px(24.)))
+        .body(div().w_full().pt(px(4.)).child(field))
+        .confirm(
+            rust_i18n::t!("playset.rename_confirm").into_owned(),
+            move |window, cx| {
+                weak_submit
+                    .update(cx, |shell, cx| shell.submit_rename_playset(window, cx))
+                    .unwrap_or(true)
+            },
+        )
+    }
+
     fn render_delete_playset_dialog(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let name = self
             .pending_delete_playset
@@ -1771,6 +2053,7 @@ impl Render for AppShell {
                     }),
             )
             .child(self.render_create_playset_dialog(cx))
+            .child(self.render_rename_playset_dialog(cx))
             .child(self.render_delete_playset_dialog(cx))
             .child(self.render_delete_mod_dialog(cx))
             .child(self.render_import_error_dialog(cx))

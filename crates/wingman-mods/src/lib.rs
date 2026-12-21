@@ -10,7 +10,9 @@ pub mod archive;
 pub mod deployer;
 pub mod error;
 pub mod importer;
+pub mod inspect;
 pub mod sight;
+pub mod skin;
 pub mod sniff;
 pub mod sound;
 
@@ -24,11 +26,21 @@ pub use deployer::{ReconcileOptions, ReconcileReport, reconcile_playset};
 pub use error::{ModsError, SecurityViolation};
 pub use importer::{
     ImportOptions, ImportReport, ImportedMod, import_from_path, import_from_path_with_budget,
+    scan_and_adopt_sound_mods, scan_and_adopt_user_missions, scan_and_adopt_user_sights,
     scan_and_adopt_user_skins,
+};
+pub use inspect::{
+    ContentOverlap, HangarDetails, MissionDetails, inspect_hangar_record, inspect_mission_record,
+    is_sound_version_stale, major_minor_version,
 };
 pub use sight::{
     SightDetails, SightPatchReport, inspect_sight_record, normalize_sight_scope,
     patch_sight_dir_match_exp_class,
+};
+pub use skin::{
+    DdsTextureInfo, SkinDetails, SkinExtensionMismatch, SkinFixReport,
+    fix_skin_extension_mismatches, inspect_skin_record, read_dds_header,
+    sanitize_deploy_folder_name, set_skin_preview_image, unique_skin_deploy_folder_name,
 };
 pub use sniff::{
     ImportPlan, ImportVariant, IncompleteReason, ModKind, RejectedReason, SniffOutcome,

@@ -10,8 +10,9 @@ use std::sync::{Arc, Mutex};
 use gpui::Context;
 use wingman_core::{
     AppSnapshot, CommitImportOptions, CommitImportReport, CoreError, DataPaths, DeployStrategy,
-    DetectedInstallation, Language, ModKind, Playset, ReconcileReport, SightDetails,
-    SightPatchReport, SightScope, SkinRecord, SniffResult, StoreNotice, ThemeMode, UiDensity,
+    DetectedInstallation, HangarDetails, Language, MissionDetails, MissionRecord, ModKind, Playset,
+    ReconcileReport, SightDetails, SightPatchReport, SightRecord, SightScope, SkinDetails,
+    SkinFixReport, SkinRecord, SniffResult, SoundModRecord, StoreNotice, ThemeMode, UiDensity,
     WingmanCore,
 };
 use wingman_sys::{ProcessChecker, SystemProcessChecker};
@@ -369,6 +370,38 @@ impl AppStore {
         Ok(created)
     }
 
+    /// Renames an existing playset synchronously and notifies observers.
+    pub fn rename_playset(
+        &mut self,
+        id: &str,
+        new_name: &str,
+        cx: &mut Context<Self>,
+    ) -> StoreResult<Playset> {
+        let (updated, snap) = {
+            let mut guard = self.core.lock().expect("WingmanCore mutex poisoned");
+            let ps = guard.rename_playset(id, new_name).map_err(Box::new)?;
+            (ps, guard.snapshot())
+        };
+        self.apply_snapshot(snap, cx);
+        Ok(updated)
+    }
+
+    /// Clones an existing playset under `new_name` synchronously and notifies observers.
+    pub fn clone_playset(
+        &mut self,
+        source_id: &str,
+        new_name: &str,
+        cx: &mut Context<Self>,
+    ) -> StoreResult<Playset> {
+        let (cloned, snap) = {
+            let mut guard = self.core.lock().expect("WingmanCore mutex poisoned");
+            let ps = guard.clone_playset(source_id, new_name).map_err(Box::new)?;
+            (ps, guard.snapshot())
+        };
+        self.apply_snapshot(snap, cx);
+        Ok(cloned)
+    }
+
     /// Persists the UI language preference synchronously and notifies observers.
     pub fn set_language(&mut self, language: Language, cx: &mut Context<Self>) -> StoreResult<()> {
         let snap = {
@@ -582,6 +615,120 @@ pub fn adopt_skins_on_core(
     core: &Arc<Mutex<AppCore>>,
 ) -> (StoreResult<Vec<SkinRecord>>, AppSnapshot) {
     lock_and_run(core, |c| c.adopt_existing_user_skins().map_err(Box::new))
+}
+
+/// Runs [`WingmanCore::adopt_existing_user_sights`] against a shared core handle.
+pub fn adopt_sights_on_core(
+    core: &Arc<Mutex<AppCore>>,
+) -> (StoreResult<Vec<SightRecord>>, AppSnapshot) {
+    lock_and_run(core, |c| c.adopt_existing_user_sights().map_err(Box::new))
+}
+
+/// Runs [`WingmanCore::adopt_existing_sound_mods`] against a shared core handle.
+pub fn adopt_sounds_on_core(
+    core: &Arc<Mutex<AppCore>>,
+) -> (StoreResult<Vec<SoundModRecord>>, AppSnapshot) {
+    lock_and_run(core, |c| c.adopt_existing_sound_mods().map_err(Box::new))
+}
+
+/// Runs [`WingmanCore::adopt_existing_user_missions`] against a shared core handle.
+pub fn adopt_missions_on_core(
+    core: &Arc<Mutex<AppCore>>,
+) -> (StoreResult<Vec<MissionRecord>>, AppSnapshot) {
+    lock_and_run(core, |c| c.adopt_existing_user_missions().map_err(Box::new))
+}
+
+/// Renames a managed mod via [`WingmanCore::rename_mod`] on a background thread.
+pub fn rename_mod_on_core(
+    core: &Arc<Mutex<AppCore>>,
+    kind: ModKind,
+    mod_id: &str,
+    new_name: &str,
+) -> (StoreResult<Option<ReconcileReport>>, AppSnapshot) {
+    lock_and_run(core, |c| {
+        c.rename_mod(kind, mod_id, new_name).map_err(Box::new)
+    })
+}
+
+/// Inspects a managed skin on disk via [`WingmanCore::inspect_skin`].
+pub fn inspect_skin_on_core(core: &Arc<Mutex<AppCore>>, skin_id: &str) -> StoreResult<SkinDetails> {
+    let guard = core.lock().expect("WingmanCore mutex poisoned");
+    guard.inspect_skin(skin_id).map_err(Box::new)
+}
+
+/// Losslessly repairs `.tga` ↔ `.dds` extension mismatches in a managed skin via
+/// [`WingmanCore::fix_skin_texture_extensions`].
+pub fn fix_skin_extensions_on_core(
+    core: &Arc<Mutex<AppCore>>,
+    skin_id: &str,
+) -> (
+    StoreResult<(SkinFixReport, Option<ReconcileReport>)>,
+    AppSnapshot,
+) {
+    lock_and_run(core, |c| {
+        c.fix_skin_texture_extensions(skin_id).map_err(Box::new)
+    })
+}
+
+/// Sets a custom cover preview image for a managed skin via
+/// [`WingmanCore::set_skin_preview_image`].
+pub fn set_skin_preview_on_core(
+    core: &Arc<Mutex<AppCore>>,
+    skin_id: &str,
+    image_path: &Path,
+) -> (StoreResult<PathBuf>, AppSnapshot) {
+    lock_and_run(core, |c| {
+        c.set_skin_preview_image(skin_id, image_path)
+            .map_err(Box::new)
+    })
+}
+
+/// Enables or disables a single `.bank` file for a sound mod inside `playset_id` via
+/// [`WingmanCore::set_sound_bank_disabled_in_playset`].
+pub fn set_sound_bank_disabled_on_core(
+    core: &Arc<Mutex<AppCore>>,
+    playset_id: &str,
+    sound_mod_id: &str,
+    bank_name: &str,
+    disabled: bool,
+) -> (StoreResult<Option<ReconcileReport>>, AppSnapshot) {
+    lock_and_run(core, |c| {
+        c.set_sound_bank_disabled_in_playset(playset_id, sound_mod_id, bank_name, disabled)
+            .map_err(Box::new)
+    })
+}
+
+/// Marks a sound mod as compatible with the current detected War Thunder client version via
+/// [`WingmanCore::mark_sound_verified`].
+pub fn mark_sound_verified_on_core(
+    core: &Arc<Mutex<AppCore>>,
+    sound_id: &str,
+) -> (StoreResult<()>, AppSnapshot) {
+    lock_and_run(core, |c| c.mark_sound_verified(sound_id).map_err(Box::new))
+}
+
+/// Inspects a managed hangar on disk via [`WingmanCore::inspect_hangar`].
+pub fn inspect_hangar_on_core(
+    core: &Arc<Mutex<AppCore>>,
+    hangar_id: &str,
+    playset_id: Option<&str>,
+) -> StoreResult<HangarDetails> {
+    let guard = core.lock().expect("WingmanCore mutex poisoned");
+    guard
+        .inspect_hangar(hangar_id, playset_id)
+        .map_err(Box::new)
+}
+
+/// Inspects a managed mission on disk via [`WingmanCore::inspect_mission`].
+pub fn inspect_mission_on_core(
+    core: &Arc<Mutex<AppCore>>,
+    mission_id: &str,
+    playset_id: Option<&str>,
+) -> StoreResult<MissionDetails> {
+    let guard = core.lock().expect("WingmanCore mutex poisoned");
+    guard
+        .inspect_mission(mission_id, playset_id)
+        .map_err(Box::new)
 }
 
 /// Inspects a managed sight on disk via [`WingmanCore::inspect_sight`] (safe for background threads).

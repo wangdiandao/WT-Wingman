@@ -326,6 +326,49 @@ pub fn ensure_sight_match_exp_class(source: &str) -> Result<(String, bool), BlkE
     Ok((current, true))
 }
 
+/// Losslessly rewrites matching `to:t="..."` values inside `replace_tex` / `set_tex` blocks of a
+/// UserSkin `.blk` (for example fixing `.tga` ↔ `.dds` extension mismatches) while preserving all
+/// comments, formatting, and line endings.
+///
+/// Returns `(patched_source, replaced_count)`.
+pub fn patch_skin_texture_targets(
+    source: &str,
+    replacements: &[(String, String)],
+) -> Result<(String, usize), BlkError> {
+    if replacements.is_empty() {
+        return Ok((source.to_owned(), 0));
+    }
+
+    let doc = parse_blk(source)?;
+    let mut edits: Vec<(Span, String)> = Vec::new();
+
+    for block in doc.blocks() {
+        if !block.name.eq_ignore_ascii_case("replace_tex")
+            && !block.name.eq_ignore_ascii_case("set_tex")
+        {
+            continue;
+        }
+        for prop in block.all_properties_ci("to") {
+            let Some(current_val) = prop.value.as_str() else {
+                continue;
+            };
+            if let Some((_, next_val)) = replacements
+                .iter()
+                .find(|(old, _)| old.eq_ignore_ascii_case(current_val))
+            {
+                let escaped = escape_blk_string(next_val);
+                edits.push((prop.value_span, format!("\"{escaped}\"")));
+            }
+        }
+    }
+
+    let count = edits.len();
+    if count == 0 {
+        return Ok((source.to_owned(), 0));
+    }
+    Ok((apply_span_replacements(source, edits), count))
+}
+
 fn normalize_lang_entry(raw: &str) -> String {
     let normalized = raw.trim().replace('\\', "/");
     let stripped = normalized

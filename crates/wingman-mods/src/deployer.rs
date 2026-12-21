@@ -189,7 +189,7 @@ pub fn reconcile_playset<P: ProcessChecker>(
                 continue;
             }
 
-            let rel = PathBuf::from("UserSkins").join(&skin.id);
+            let rel = PathBuf::from("UserSkins").join(skin.effective_deploy_folder());
             let dst = game_paths.root().join(&rel);
             ensure_allowed_game_path(game_paths, &dst)?;
             let key = normalize_rel_key(&rel);

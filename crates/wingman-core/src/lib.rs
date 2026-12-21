@@ -25,8 +25,9 @@ pub use wingman_config::{
 };
 pub use wingman_game::{ConfigBlkStatus, DetectedInstallation, UserSightsLocation};
 pub use wingman_mods::{
-    ArchiveFormat, BankConflict, EffectiveBankEntry, ImportPlan, ImportReport, ImportVariant,
-    ImportedMod, IncompleteReason, ModKind, ReconcileReport, RejectedReason, SightDetails,
-    SightPatchReport, SniffOutcome, SniffResult, SniffWarning, UnsupportedKind, VariantMetadata,
-    normalize_sight_scope,
+    ArchiveFormat, BankConflict, ContentOverlap, DdsTextureInfo, EffectiveBankEntry, HangarDetails,
+    ImportPlan, ImportReport, ImportVariant, ImportedMod, IncompleteReason, MissionDetails,
+    ModKind, ReconcileReport, RejectedReason, SightDetails, SightPatchReport, SkinDetails,
+    SkinExtensionMismatch, SkinFixReport, SniffOutcome, SniffResult, SniffWarning, UnsupportedKind,
+    VariantMetadata, is_sound_version_stale, major_minor_version, normalize_sight_scope,
 };

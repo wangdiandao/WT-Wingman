@@ -109,6 +109,8 @@ pub type DetailClosedFn = Rc<dyn Fn(DialogCloseReason, &mut Window, &mut App)>;
 /// Callbacks wired from `ManageView` into the Sight Detail `SideSheet`.
 #[derive(Clone)]
 pub struct SightDetailCallbacks {
+    /// Commits the edited display name for the sight.
+    pub on_rename: DetailActionFn,
     /// Switches bare-sight scope mode (`true` = `all_tanks`, `false` = custom vehicle IDs).
     pub on_set_all_tanks: DetailBoolFn,
     /// Toggles automatic `matchExpClass` patching when saving to `all_tanks`.
@@ -131,6 +133,7 @@ pub fn render_sight_detail_sheet(
     sheet_state: &Entity<DialogState>,
     session: Option<&SightDetailSession>,
     is_locked: bool,
+    rename_input: &Entity<TextFieldState>,
     search_input: &Entity<TextFieldState>,
     vehicles_input: &Entity<TextFieldState>,
     scroll: &ScrollHandle,
@@ -142,6 +145,7 @@ pub fn render_sight_detail_sheet(
         render_body(
             sess,
             is_locked,
+            rename_input,
             search_input,
             vehicles_input,
             scroll,
@@ -231,6 +235,7 @@ pub fn render_sight_detail_sheet(
 fn render_body(
     sess: &SightDetailSession,
     is_locked: bool,
+    rename_input: &Entity<TextFieldState>,
     search_input: &Entity<TextFieldState>,
     vehicles_input: &Entity<TextFieldState>,
     scroll: &ScrollHandle,
@@ -246,6 +251,11 @@ fn render_body(
         rust_i18n::t!("import.sight_scope_custom").into_owned()
     };
 
+    let draft_name = rename_input.read(cx).value().trim().to_owned();
+    let can_rename =
+        !is_locked && !sess.saving && !draft_name.is_empty() && draft_name != sess.display_name;
+    let on_rename = Rc::clone(&callbacks.on_rename);
+
     let mut content = div()
         .w_full()
         .flex()
@@ -253,7 +263,7 @@ fn render_body(
         .gap(px(14.))
         .px(px(20.))
         .py(px(12.))
-        // Header summary card
+        // Header summary + inline rename card
         .child(
             div()
                 .w_full()
@@ -262,11 +272,33 @@ fn render_body(
                 .bg(role_color(ColorRole::SurfaceContainerLow, window, cx))
                 .flex()
                 .flex_col()
-                .gap(px(8.))
+                .gap(px(10.))
                 .child(
-                    Text::title_medium(sess.display_name.clone())
-                        .color(ColorRole::OnSurface)
-                        .wrap(),
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_end()
+                        .gap(px(8.))
+                        .child(
+                            div().flex_1().min_w_0().child(
+                                TextField::outlined(
+                                    "sight-detail-rename-input",
+                                    rust_i18n::t!("manage.rename_label").into_owned(),
+                                    rename_input,
+                                )
+                                .clearable(false),
+                            ),
+                        )
+                        .child(
+                            Button::tonal(
+                                "sight-detail-rename-save",
+                                rust_i18n::t!("manage.rename_save_btn").into_owned(),
+                            )
+                            .size(ControlSize::Small)
+                            .disabled(!can_rename)
+                            .loading(sess.saving)
+                            .on_activate(move |window, cx| on_rename(window, cx)),
+                        ),
                 )
                 .child(
                     div()

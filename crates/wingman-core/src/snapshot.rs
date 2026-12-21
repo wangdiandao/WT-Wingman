@@ -64,6 +64,9 @@ pub struct SkinViewItem {
     pub record: SkinRecord,
     pub enabled: bool,
     pub has_missing_textures: bool,
+    /// Real localized vehicle display names resolved from `<WT_ROOT>/lang/units.csv` when present.
+    #[serde(default)]
+    pub vehicle_display_names: Vec<String>,
 }
 
 /// Skins domain snapshot (`skins` page).
@@ -83,6 +86,10 @@ pub struct SoundViewItem {
     pub priority_index: Option<usize>,
     pub disabled_banks: Vec<String>,
     pub conflicting_banks: Vec<String>,
+    /// `true` when War Thunder has advanced to a newer major.minor release than
+    /// `record.verified_game_version`.
+    #[serde(default)]
+    pub is_version_stale: bool,
 }
 
 /// Sounds domain snapshot (`sounds` page).
@@ -93,6 +100,10 @@ pub struct SoundsSlice {
     pub effective_banks: Vec<EffectiveBankEntry>,
     pub total_count: usize,
     pub enabled_count: usize,
+    /// Number of enabled sound mods whose `verified_game_version` predates the current client
+    /// major.minor version.
+    #[serde(default)]
+    pub stale_count: usize,
 }
 
 /// Read projection of a single managed sight for the `sights` slice.

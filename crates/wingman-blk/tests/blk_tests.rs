@@ -6,8 +6,8 @@ use wingman_blk::{
     classify_blk_bytes, decode_blk_bytes, detect_binary_blk, ensure_sight_match_exp_class,
     extract_vehicle_id_from_skin_filename, parse_blk, parse_blk_bytes, parse_sight_geometry,
     parse_sight_geometry_from_bytes, patch_config_blk, patch_debug_test_localization,
-    patch_hangar_blk, patch_localization_blk_tables, patch_root_string, patch_sound_enable_mod,
-    read_config_switches, read_root_string, remove_root_key,
+    patch_hangar_blk, patch_localization_blk_tables, patch_root_string, patch_skin_texture_targets,
+    patch_sound_enable_mod, read_config_switches, read_root_string, remove_root_key,
 };
 
 #[test]
@@ -648,4 +648,15 @@ fn ensure_sight_match_exp_class_fills_empty_or_disabled_block_without_clobbering
         }
         other => panic!("expected Sight, got {other:?}"),
     }
+}
+
+#[test]
+fn patch_skin_texture_targets_rewrites_mismatched_extensions_losslessly() {
+    let raw = "// Skin manifest\r\nname:t=\"user\"\r\nreplace_tex{\r\n  from:t=\"j_35_c*\"\r\n  to:t=\"j_35_c.tga\"\r\n}\r\nset_tex{\r\n  from:t=\"j_35_n*\"\r\n  to:t=\"j_35_n.dds\"\r\n}\r\n";
+    let (patched, count) =
+        patch_skin_texture_targets(raw, &[("j_35_c.tga".into(), "j_35_c.dds".into())]).unwrap();
+    assert_eq!(count, 1);
+    assert!(patched.starts_with("// Skin manifest\r\n"));
+    assert!(patched.contains("to:t=\"j_35_c.dds\""));
+    assert!(patched.contains("to:t=\"j_35_n.dds\""));
 }

@@ -17,6 +17,7 @@ use wingman_loc::{
 use crate::archive::{ExtractBudget, ExtractedSource, extract_source};
 use crate::error::ModsError;
 use crate::sight::{normalize_sight_scope, patch_sight_dir_match_exp_class};
+use crate::skin::unique_skin_deploy_folder_name;
 use crate::sniff::{
     ImportVariant, ModKind, SniffOutcome, SniffWarning, VariantMetadata,
     collect_hangar_payload_files, collect_mission_payload_files, sniff_extracted,
@@ -51,6 +52,10 @@ pub struct ImportOptions {
     /// Whether to also include unreferenced CSVs found inside Paradigm A modular subdirs.
     #[serde(default)]
     pub include_unreferenced_loc_csvs: bool,
+    /// Optional current War Thunder client version recorded onto newly imported sound mods for
+    /// future FMOD major-version compatibility reminders.
+    #[serde(default)]
+    pub current_game_version: Option<String>,
 }
 
 /// Reference to a newly imported mod record registered in [`ModLibrary`].
@@ -211,6 +216,11 @@ pub fn import_from_path_with_budget(
                 ..
             } => {
                 let id = generate_unique_mod_id("skin", &display_name, existing_skin_ids(library));
+                let deploy_folder = unique_skin_deploy_folder_name(
+                    &display_name,
+                    &existing_skin_deploy_folders(library),
+                    &id,
+                );
                 let dest_dir = data_paths.skins_dir().join(&id);
                 let byte_size = copy_variant_tree(&extracted, &variant.relative_root, &dest_dir)?;
                 let rec = SkinRecord {
@@ -219,6 +229,7 @@ pub fn import_from_path_with_budget(
                     stored_path: dest_dir,
                     byte_size,
                     imported_at,
+                    deploy_folder_name: Some(deploy_folder),
                     vehicle_ids: vehicle_ids.clone(),
                     blk_files: blk_files.clone(),
                     missing_textures: missing_textures.clone(),
@@ -248,6 +259,7 @@ pub fn import_from_path_with_budget(
                     imported_at,
                     bank_files: bank_files.clone(),
                     domain_tags: domain_tags.clone(),
+                    verified_game_version: options.current_game_version.clone(),
                 };
                 library.upsert_sound(rec.clone());
                 ImportedMod::Sound(rec)
@@ -447,6 +459,246 @@ pub fn scan_and_adopt_user_skins(
         for item in report.imported {
             if let ImportedMod::Skin(rec) = item {
                 adopted.push(rec);
+            }
+        }
+    }
+
+    Ok(adopted)
+}
+
+/// Scans an effective `UserSights/` directory for pre-existing player sight folders or standalone
+/// `.blk` files not yet tracked in `ledger` and safely copies them into the managed library
+/// without deleting or modifying anything in `UserSights/`.
+pub fn scan_and_adopt_user_sights(
+    effective_sights_dir: &Path,
+    data_paths: &DataPaths,
+    library: &mut ModLibrary,
+    ledger: &DeploymentLedger,
+) -> Result<Vec<SightRecord>, ModsError> {
+    if !effective_sights_dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    data_paths.ensure_dirs()?;
+
+    let mut entries: Vec<PathBuf> = fs::read_dir(effective_sights_dir)
+        .map_err(|e| ModsError::io(effective_sights_dir, e))?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .collect();
+    entries.sort();
+
+    let mut adopted = Vec::new();
+    for entry in entries {
+        let Some(name) = entry.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if entry.is_dir() {
+            let mut blk_children: Vec<PathBuf> = fs::read_dir(&entry)
+                .ok()
+                .into_iter()
+                .flatten()
+                .filter_map(Result::ok)
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_file()
+                        && p.extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("blk"))
+                })
+                .collect();
+            blk_children.sort();
+
+            for blk in blk_children {
+                let Some(fname) = blk.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                let ledger_rel = PathBuf::from("UserSights").join(name).join(fname);
+                if ledger.is_managed_path(&ledger_rel) {
+                    continue;
+                }
+                let stem = blk.file_stem().and_then(|s| s.to_str()).unwrap_or(fname);
+                let label = if name.eq_ignore_ascii_case("all_tanks") {
+                    stem.to_owned()
+                } else {
+                    format!("{name} - {stem}")
+                };
+                if library
+                    .sights
+                    .iter()
+                    .any(|s| s.display_name.eq_ignore_ascii_case(&label))
+                {
+                    continue;
+                }
+                let scope = if name.eq_ignore_ascii_case("all_tanks") {
+                    SightScope::AllTanks
+                } else {
+                    SightScope::Vehicles(vec![name.to_owned()])
+                };
+                let opts = ImportOptions {
+                    display_name_override: Some(label),
+                    sight_scope_override: Some(scope),
+                    ..ImportOptions::default()
+                };
+                if let Ok(report) = import_from_path(&blk, data_paths, library, &opts) {
+                    for item in report.imported {
+                        if let ImportedMod::Sight(rec) = item {
+                            adopted.push(rec);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(adopted)
+}
+
+/// Scans `<WT_ROOT>/sound/mod/` for pre-existing `.bank` files not tracked in `ledger` and adopts
+/// them as a single clean managed sound pack without deleting or modifying `<WT_ROOT>`.
+pub fn scan_and_adopt_sound_mods(
+    game_paths: &GamePaths,
+    data_paths: &DataPaths,
+    library: &mut ModLibrary,
+    ledger: &DeploymentLedger,
+    current_game_version: Option<String>,
+) -> Result<Vec<SoundModRecord>, ModsError> {
+    let sound_mod_dir = game_paths.sound_mod_dir();
+    if !sound_mod_dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    data_paths.ensure_dirs()?;
+
+    let mut unmanaged_banks: Vec<(String, PathBuf)> = Vec::new();
+    let mut entries: Vec<PathBuf> = fs::read_dir(&sound_mod_dir)
+        .map_err(|e| ModsError::io(&sound_mod_dir, e))?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .collect();
+    entries.sort();
+
+    for entry in entries {
+        if !entry.is_file() {
+            continue;
+        }
+        let Some(fname) = entry.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !fname.to_ascii_lowercase().ends_with(".bank") {
+            continue;
+        }
+        let ledger_rel = PathBuf::from("sound").join("mod").join(fname);
+        if ledger.is_managed_path(&ledger_rel) {
+            continue;
+        }
+        unmanaged_banks.push((fname.to_owned(), entry));
+    }
+
+    if unmanaged_banks.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let display_name = "sound/mod (Adopted)".to_owned();
+    if library
+        .sounds
+        .iter()
+        .any(|s| s.display_name.eq_ignore_ascii_case(&display_name))
+    {
+        return Ok(Vec::new());
+    }
+
+    let id = generate_unique_mod_id("sound", &display_name, existing_sound_ids(library));
+    let dest_dir = data_paths.sounds_dir().join(&id);
+    fs::create_dir_all(&dest_dir).map_err(|e| ModsError::io(&dest_dir, e))?;
+
+    let mut bank_files = Vec::with_capacity(unmanaged_banks.len());
+    let mut total_bytes = 0u64;
+    for (fname, src) in unmanaged_banks {
+        let dst = dest_dir.join(&fname);
+        let copied = fs::copy(&src, &dst).map_err(|e| ModsError::io(&dst, e))?;
+        total_bytes = total_bytes.saturating_add(copied);
+        bank_files.push(fname);
+    }
+    bank_files.sort_by_key(|b| b.to_ascii_lowercase());
+    let domain_tags = crate::sound::classify_bank_domains(&bank_files);
+    let rec = SoundModRecord {
+        id,
+        display_name,
+        stored_path: dest_dir,
+        byte_size: total_bytes,
+        imported_at: unix_timestamp_secs(),
+        bank_files,
+        domain_tags,
+        verified_game_version: current_game_version,
+    };
+    library.upsert_sound(rec.clone());
+    Ok(vec![rec])
+}
+
+/// Scans `<WT_ROOT>/UserMissions/` for pre-existing player mission `.blk` files or folders not
+/// tracked in `ledger` and safely copies them into the managed library without touching `<WT_ROOT>`.
+pub fn scan_and_adopt_user_missions(
+    game_paths: &GamePaths,
+    data_paths: &DataPaths,
+    library: &mut ModLibrary,
+    ledger: &DeploymentLedger,
+) -> Result<Vec<MissionRecord>, ModsError> {
+    let missions_dir = game_paths.user_missions_dir();
+    if !missions_dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    data_paths.ensure_dirs()?;
+
+    let mut entries: Vec<PathBuf> = fs::read_dir(&missions_dir)
+        .map_err(|e| ModsError::io(&missions_dir, e))?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .collect();
+    entries.sort();
+
+    let mut adopted = Vec::new();
+    for entry in entries {
+        let Some(name) = entry.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let rel = PathBuf::from("UserMissions").join(name);
+        let rel_prefix = format!("usermissions/{}/", name.to_ascii_lowercase());
+        let has_managed_descendant = ledger.entries.iter().any(|e| {
+            let norm = e
+                .relative_path
+                .to_string_lossy()
+                .replace('\\', "/")
+                .to_ascii_lowercase();
+            norm.starts_with(&rel_prefix)
+        });
+        if ledger.is_managed_path(&rel) || has_managed_descendant {
+            continue;
+        }
+        let is_mission_file = entry.is_file()
+            && entry
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("blk"));
+        if !entry.is_dir() && !is_mission_file {
+            continue;
+        }
+        let display_stem = if entry.is_file() {
+            entry.file_stem().and_then(|s| s.to_str()).unwrap_or(name)
+        } else {
+            name
+        };
+        if library
+            .missions
+            .iter()
+            .any(|m| m.display_name.eq_ignore_ascii_case(display_stem))
+        {
+            continue;
+        }
+        if let Ok(report) = import_from_path(&entry, data_paths, library, &ImportOptions::default())
+        {
+            for item in report.imported {
+                if let ImportedMod::Mission(rec) = item {
+                    adopted.push(rec);
+                }
             }
         }
     }
@@ -707,6 +959,13 @@ fn copy_mapped_payload(
 
 fn existing_skin_ids(lib: &ModLibrary) -> BTreeSet<String> {
     lib.skins.iter().map(|r| r.id.clone()).collect()
+}
+
+fn existing_skin_deploy_folders(lib: &ModLibrary) -> BTreeSet<String> {
+    lib.skins
+        .iter()
+        .map(|r| r.effective_deploy_folder().to_ascii_lowercase())
+        .collect()
 }
 
 fn existing_sound_ids(lib: &ModLibrary) -> BTreeSet<String> {
