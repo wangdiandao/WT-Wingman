@@ -22,8 +22,8 @@ pub use archive::{
 pub use deployer::{ReconcileOptions, ReconcileReport, reconcile_playset};
 pub use error::{ModsError, SecurityViolation};
 pub use importer::{
-    ImportOptions, ImportReport, ImportedMod, import_from_path, import_from_path_with_budget,
-    scan_and_adopt_user_skins,
+    ExtractedLocPackForDiff, ImportOptions, ImportReport, ImportedMod, extract_loc_pack_for_diff,
+    import_from_path, import_from_path_with_budget, scan_and_adopt_user_skins,
 };
 pub use sniff::{
     ImportPlan, ImportVariant, IncompleteReason, ModKind, RejectedReason, SniffOutcome,

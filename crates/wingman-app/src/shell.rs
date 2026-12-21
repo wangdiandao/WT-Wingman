@@ -131,6 +131,7 @@ pub struct AppShell {
 impl AppShell {
     /// Constructs the desktop shell bound to an initialized [`AppStore`].
     pub fn new(store: Entity<AppStore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        wingman_editor::init(cx);
         let (initial_locale, initial_mode, initial_seed, initial_density) = {
             let s = store.read(cx);
             (s.locale(), s.theme_mode(), s.theme_seed(), s.ui_density())
@@ -300,12 +301,18 @@ impl AppShell {
                     });
                 })
             },
+            on_toast: Rc::new(make_toast()),
         };
 
-        let manage = cx.new({
-            let store = store.clone();
-            let ps_actions = manage_playset_actions;
-            move |_| ManageView::new(store, ManageCategory::Skins, ps_actions, manage_callbacks)
+        let manage = cx.new(|cx| {
+            ManageView::new(
+                store.clone(),
+                ManageCategory::Skins,
+                manage_playset_actions,
+                manage_callbacks,
+                window,
+                cx,
+            )
         });
 
         let settings_callbacks = SettingsCallbacks {
@@ -338,7 +345,10 @@ impl AppShell {
         let mut subscriptions = Vec::new();
         subscriptions.push(cx.observe(&store, |this, _, cx| {
             this.home.update(cx, |_, cx| cx.notify());
-            this.manage.update(cx, |_, cx| cx.notify());
+            this.manage.update(cx, |m, cx| {
+                m.notify_localization(cx);
+                cx.notify();
+            });
             this.settings.update(cx, |_, cx| cx.notify());
             cx.notify();
         }));
@@ -1011,6 +1021,10 @@ impl AppShell {
         match &plan.outcome {
             SniffOutcome::Ready { kind, variants, .. } => {
                 let kind = *kind;
+                if kind == ModKind::Localization {
+                    self.open_loc_diff_preview_async(plan.source_path.clone(), window, cx);
+                    return;
+                }
                 let (target_playset_id, can_enable_target) = {
                     let s = self.store.read(cx);
                     if s.is_manage_playset_locked() {
@@ -1083,6 +1097,66 @@ impl AppShell {
                 );
             }
         }
+    }
+
+    fn open_loc_diff_preview_async(
+        &mut self,
+        source_path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.import_in_flight = true;
+        self.store.update(cx, |s, cx| {
+            s.set_busy_message(Some(rust_i18n::t!("import.sniffing").into_owned()), cx);
+        });
+        let (core, playset_id, default_lang) = {
+            let s = self.store.read(cx);
+            let preferred = match s.locale() {
+                crate::i18n::AppLocale::ZhCn => "Chinese".to_string(),
+                crate::i18n::AppLocale::EnUs => "English".to_string(),
+            };
+            (
+                s.core_handle(),
+                s.manage_playset_id().map(str::to_owned),
+                preferred,
+            )
+        };
+
+        cx.spawn_in(window, async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let guard = core.lock().expect("WingmanCore mutex poisoned");
+                    guard
+                        .preview_loc_pack_diff(
+                            playset_id.as_deref(),
+                            &source_path,
+                            None,
+                            Some(&default_lang),
+                            false,
+                        )
+                        .map_err(Box::new)
+                })
+                .await;
+
+            let _ = weak.update_in(cx, |shell, window, cx| {
+                shell.import_in_flight = false;
+                shell.store.update(cx, |s, cx| s.set_busy_message(None, cx));
+                match res {
+                    Ok(preview) => {
+                        shell.route = SidebarRoute::Manage;
+                        shell.manage.update(cx, |m, cx| {
+                            m.open_loc_diff_preview(preview, window, cx);
+                        });
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        shell.open_import_error(format_core_error(&err), window, cx);
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     fn open_import_error(&mut self, message: String, window: &mut Window, cx: &mut Context<Self>) {
