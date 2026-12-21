@@ -720,11 +720,11 @@ impl ManageView {
         let Some(sess) = self.sight_detail_session.as_mut() else {
             return;
         };
-        if sess.saving || new_name == sess.display_name {
+        if sess.renaming || sess.saving || new_name == sess.display_name {
             return;
         }
         let sight_id = sess.sight_id.clone();
-        sess.saving = true;
+        sess.renaming = true;
         cx.notify();
 
         let core = self.store.read(cx).core_handle();
@@ -745,7 +745,7 @@ impl ManageView {
                 match res {
                     Ok(_) => {
                         if let Some(s) = view.sight_detail_session.as_mut() {
-                            s.saving = false;
+                            s.renaming = false;
                             s.display_name = new_name.clone();
                         }
                         on_toast(
@@ -758,7 +758,7 @@ impl ManageView {
                     }
                     Err(err) => {
                         if let Some(s) = view.sight_detail_session.as_mut() {
-                            s.saving = false;
+                            s.renaming = false;
                         }
                         on_toast(format_core_error(&err).into(), window, cx);
                     }
@@ -814,11 +814,11 @@ impl ManageView {
         let Some(sess) = self.skin_detail_session.as_mut() else {
             return;
         };
-        if sess.saving || new_name == sess.display_name {
+        if sess.renaming || sess.saving || new_name == sess.display_name {
             return;
         }
         let skin_id = sess.skin_id.clone();
-        sess.saving = true;
+        sess.renaming = true;
         cx.notify();
 
         let core = self.store.read(cx).core_handle();
@@ -847,7 +847,7 @@ impl ManageView {
                 match res {
                     Ok(_) => {
                         if let Some(s) = view.skin_detail_session.as_mut() {
-                            s.saving = false;
+                            s.renaming = false;
                             s.display_name = new_name.clone();
                             if let Some(det) = refreshed_details {
                                 s.details = det;
@@ -863,7 +863,7 @@ impl ManageView {
                     }
                     Err(err) => {
                         if let Some(s) = view.skin_detail_session.as_mut() {
-                            s.saving = false;
+                            s.renaming = false;
                         }
                         on_toast(format_core_error(&err).into(), window, cx);
                     }
@@ -1011,6 +1011,7 @@ impl ManageView {
         });
         self.sound_detail_session = Some(SoundDetailSession {
             sound_id: item.record.id.clone(),
+            renaming: false,
             saving: false,
         });
         self.sound_detail_sheet
@@ -1026,11 +1027,11 @@ impl ManageView {
         let Some(sess) = self.sound_detail_session.as_mut() else {
             return;
         };
-        if sess.saving {
+        if sess.renaming || sess.saving {
             return;
         }
         let sound_id = sess.sound_id.clone();
-        sess.saving = true;
+        sess.renaming = true;
         cx.notify();
 
         let core = self.store.read(cx).core_handle();
@@ -1049,7 +1050,7 @@ impl ManageView {
             let _ = weak.update_in(cx, |view, window, cx| {
                 store.update(cx, |s, cx| s.apply_snapshot(snap, cx));
                 if let Some(s) = view.sound_detail_session.as_mut() {
-                    s.saving = false;
+                    s.renaming = false;
                 }
                 match res {
                     Ok(_) => on_toast(
@@ -3135,7 +3136,7 @@ impl Render for ManageView {
                         if view
                             .sight_detail_session
                             .as_ref()
-                            .is_some_and(|s| !s.saving)
+                            .is_some_and(|s| !s.saving && !s.renaming)
                         {
                             view.sight_detail_session = None;
                             cx.notify();
@@ -3207,7 +3208,11 @@ impl Render for ManageView {
                 let weak = weak_detail.clone();
                 Rc::new(move |_, _, cx| {
                     let _ = weak.update(cx, |view, cx| {
-                        if view.skin_detail_session.as_ref().is_some_and(|s| !s.saving) {
+                        if view
+                            .skin_detail_session
+                            .as_ref()
+                            .is_some_and(|s| !s.saving && !s.renaming)
+                        {
                             view.skin_detail_session = None;
                             cx.notify();
                         }
@@ -3275,7 +3280,7 @@ impl Render for ManageView {
                         if view
                             .sound_detail_session
                             .as_ref()
-                            .is_some_and(|s| !s.saving)
+                            .is_some_and(|s| !s.saving && !s.renaming)
                         {
                             view.sound_detail_session = None;
                             cx.notify();

@@ -48,7 +48,9 @@ pub struct SightDetailSession {
     ///   are applied; `Some(list)` means only those subdirectories are applied.
     /// - For bare `.blk` sights: always `Some(list)` (e.g. `["all_tanks"]`, `["us_m4a3_75"]`, or `[]`).
     pub applied_targets: Option<Vec<String>>,
-    /// `true` while a rename, target update, or `matchExpClass` patch is running in the background.
+    /// `true` while a display-name rename is running in the background.
+    pub renaming: bool,
+    /// `true` while a target update or `matchExpClass` patch is running in the background.
     pub saving: bool,
 }
 
@@ -71,6 +73,7 @@ impl SightDetailSession {
             byte_size: record.byte_size,
             details,
             applied_targets,
+            renaming: false,
             saving: false,
         }
     }
@@ -146,7 +149,7 @@ pub fn render_sight_detail_sheet(
         div().into_any_element()
     };
 
-    let saving = session.is_some_and(|s| s.saving);
+    let saving = session.is_some_and(|s| s.saving || s.renaming);
     let on_reveal = Rc::clone(&callbacks.on_reveal);
     let on_close = Rc::clone(&callbacks.on_close);
     let on_closed = Rc::clone(&callbacks.on_closed);
@@ -205,8 +208,11 @@ fn render_body(
     cx: &App,
 ) -> impl IntoElement {
     let draft_name = rename_input.read(cx).value().trim().to_owned();
-    let can_rename =
-        !is_locked && !sess.saving && !draft_name.is_empty() && draft_name != sess.display_name;
+    let can_rename = !is_locked
+        && !sess.renaming
+        && !sess.saving
+        && !draft_name.is_empty()
+        && draft_name != sess.display_name;
     let on_rename = Rc::clone(&callbacks.on_rename);
 
     let mut content = div()
@@ -249,7 +255,7 @@ fn render_body(
                             )
                             .size(ControlSize::Small)
                             .disabled(!can_rename)
-                            .loading(sess.saving)
+                            .loading(sess.renaming)
                             .on_activate(move |window, cx| on_rename(window, cx)),
                         ),
                 )

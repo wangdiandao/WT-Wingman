@@ -34,7 +34,9 @@ use crate::theme::role_color;
 pub struct SoundDetailSession {
     /// Library ID of the inspected sound mod.
     pub sound_id: String,
-    /// `true` while a rename, bank toggle, or mark-verified mutation is in flight.
+    /// `true` while a rename mutation is in flight.
+    pub renaming: bool,
+    /// `true` while a bank toggle or mark-verified mutation is in flight.
     pub saving: bool,
 }
 
@@ -103,7 +105,7 @@ pub fn render_sound_detail_sheet(
         div().into_any_element()
     };
 
-    let saving = session.is_some_and(|s| s.saving);
+    let saving = session.is_some_and(|s| s.saving || s.renaming);
     let on_reveal = Rc::clone(&callbacks.on_reveal);
     let on_close = Rc::clone(&callbacks.on_close);
     let on_closed = Rc::clone(&callbacks.on_closed);
@@ -166,6 +168,7 @@ fn render_sound_detail_body(
     let rec = &item.record;
     let draft_name = rename_input.read(cx).value().trim().to_owned();
     let can_rename = !is_rename_locked
+        && !sess.renaming
         && !sess.saving
         && !draft_name.is_empty()
         && draft_name != rec.display_name;
@@ -216,7 +219,7 @@ fn render_sound_detail_body(
                             )
                             .size(ControlSize::Small)
                             .disabled(!can_rename)
-                            .loading(sess.saving)
+                            .loading(sess.renaming)
                             .on_activate(move |window, cx| on_rename(window, cx)),
                         ),
                 )
@@ -228,14 +231,6 @@ fn render_sound_detail_body(
                         .gap(px(8.))
                         .child(tonal_pill(
                             &format_bytes(rec.byte_size),
-                            ColorRole::SurfaceContainerHigh,
-                            ColorRole::OnSurfaceVariant,
-                            true,
-                            window,
-                            cx,
-                        ))
-                        .child(tonal_pill(
-                            &rust_i18n::t!("import.files_count", count = rec.bank_files.len()),
                             ColorRole::SurfaceContainerHigh,
                             ColorRole::OnSurfaceVariant,
                             true,

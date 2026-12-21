@@ -40,7 +40,9 @@ pub struct SkinDetailSession {
     pub vehicle_display_names: Vec<String>,
     /// Authoritative on-disk inspection details (DDS headers, cover, mismatches, missing textures).
     pub details: SkinDetails,
-    /// `true` while a rename, cover update, or `.blk` extension repair is in flight.
+    /// `true` while a display-name rename is in flight.
+    pub renaming: bool,
+    /// `true` while a cover update or `.blk` extension repair is in flight.
     pub saving: bool,
 }
 
@@ -53,6 +55,7 @@ impl SkinDetailSession {
             byte_size: item.record.byte_size,
             vehicle_display_names: item.vehicle_display_names.clone(),
             details,
+            renaming: false,
             saving: false,
         }
     }
@@ -107,7 +110,7 @@ pub fn render_skin_detail_sheet(
         div().into_any_element()
     };
 
-    let saving = session.is_some_and(|s| s.saving);
+    let saving = session.is_some_and(|s| s.saving || s.renaming);
     let on_reveal = Rc::clone(&callbacks.on_reveal);
     let on_close = Rc::clone(&callbacks.on_close);
     let on_closed = Rc::clone(&callbacks.on_closed);
@@ -164,8 +167,11 @@ fn render_body(
     cx: &App,
 ) -> impl IntoElement {
     let draft_name = rename_input.read(cx).value().trim().to_owned();
-    let can_rename =
-        !is_locked && !sess.saving && !draft_name.is_empty() && draft_name != sess.display_name;
+    let can_rename = !is_locked
+        && !sess.renaming
+        && !sess.saving
+        && !draft_name.is_empty()
+        && draft_name != sess.display_name;
 
     let on_rename = Rc::clone(&callbacks.on_rename);
     let on_pick_cover = Rc::clone(&callbacks.on_pick_cover);
@@ -277,7 +283,7 @@ fn render_body(
                         )
                         .size(ControlSize::Small)
                         .disabled(!can_rename)
-                        .loading(sess.saving)
+                        .loading(sess.renaming)
                         .on_activate(move |window, cx| on_rename(window, cx)),
                     ),
             )

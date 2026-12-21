@@ -3903,6 +3903,14 @@ fn sound_detail_sheet_per_bank_toggle_effective_map_and_staleness_verify(cx: &mu
         window.render_frame(cx);
         assert!(window.try_find("wingman-sound-detail-sheet").is_some());
         assert!(window.try_find("sound-detail-stale-banner").is_some());
+        for el in window.elements() {
+            for txt in [el.label(), el.value()].into_iter().flatten() {
+                assert!(
+                    !txt.contains(" 文件") && !txt.contains(" files"),
+                    "sound detail sheet must omit file count pill; found `{txt}`"
+                );
+            }
+        }
 
         // Mark compatible -> clears staleness for PackAlpha
         window.click("sound-detail-verify-btn", cx);
