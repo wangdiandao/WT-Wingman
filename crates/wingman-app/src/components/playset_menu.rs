@@ -16,7 +16,7 @@ use gpui_material::foundation::current_material_theme;
 use gpui_material::theme::{Appearance, ColorRole, LogicalEdges};
 use gpui_material::{
     Button, ButtonColors, ButtonVariant, ControlSize, Menu, MenuItem, MenuItemStyle,
-    MenuSurfaceStyle, Text,
+    MenuSurfaceStyle, Text, Tooltip,
 };
 use gpui_material_symbols::Symbol;
 use wingman_core::OverviewSlice;
@@ -32,12 +32,16 @@ use crate::theme::{
 pub const PLAYSET_MENU_WIDTH_PX: f32 = 196.0;
 
 // Menu rows use Material default 12dp horizontal padding (24px total) and 12px gap;
-// user playset rows add a 28px trailing delete button (+12px gap = 40px).
+// user playset rows add a 28px trailing delete button (+12px gap = 40px), or a pair of
+// duplicate + delete 28px buttons with 2px gap (+12px gap = 70px).
 const MENU_ROW_PAD_X_TOTAL_PX: f32 = 24.0;
-const MENU_ROW_TRAILING_RESERVE_PX: f32 = 40.0;
+const MENU_ROW_TRAILING_SINGLE_RESERVE_PX: f32 = 40.0;
+const MENU_ROW_TRAILING_PAIR_RESERVE_PX: f32 = 70.0;
 const MENU_SIMPLE_ROW_MAX_LABEL_PX: f32 = PLAYSET_MENU_WIDTH_PX - MENU_ROW_PAD_X_TOTAL_PX;
-const MENU_PLAYSET_ROW_MAX_LABEL_PX: f32 =
-    PLAYSET_MENU_WIDTH_PX - MENU_ROW_PAD_X_TOTAL_PX - MENU_ROW_TRAILING_RESERVE_PX;
+const MENU_PLAYSET_ROW_MAX_LABEL_SINGLE_PX: f32 =
+    PLAYSET_MENU_WIDTH_PX - MENU_ROW_PAD_X_TOTAL_PX - MENU_ROW_TRAILING_SINGLE_RESERVE_PX;
+const MENU_PLAYSET_ROW_MAX_LABEL_PAIR_PX: f32 =
+    PLAYSET_MENU_WIDTH_PX - MENU_ROW_PAD_X_TOTAL_PX - MENU_ROW_TRAILING_PAIR_RESERVE_PX;
 
 /// Callback to select a playset (`None` = Vanilla, `Some(id)` = named playset).
 pub type SelectPlaysetFn = Rc<dyn Fn(Option<String>, &mut Window, &mut App)>;
@@ -49,6 +53,8 @@ pub type DeletePlaysetFn = Rc<dyn Fn(String, String, &mut Window, &mut App)>;
 pub type RenamePlaysetFn = Rc<dyn Fn(String, String, &mut Window, &mut App)>;
 /// Callback to clone a playset (`id`, `name`).
 pub type ClonePlaysetFn = Rc<dyn Fn(String, String, &mut Window, &mut App)>;
+/// Callback to duplicate a playset (`id`, `name`) from its per-row trailing button.
+pub type DuplicatePlaysetFn = Rc<dyn Fn(String, String, &mut Window, &mut App)>;
 
 /// Callbacks wired into the shared playset dropdown menu.
 #[derive(Clone)]
@@ -61,6 +67,8 @@ pub struct PlaysetMenuActions {
     pub on_rename: RenamePlaysetFn,
     /// Clone an existing playset (`id`, `name`).
     pub on_clone: ClonePlaysetFn,
+    /// Optional per-row duplicate action (`id`, `name`) shown next to the trailing delete button.
+    pub on_duplicate: Option<DuplicatePlaysetFn>,
     /// Open the delete-playset confirmation dialog (`id`, `name`).
     pub on_delete: DeletePlaysetFn,
 }
@@ -240,21 +248,39 @@ pub fn render_playset_menu(
     }
     items.push(vanilla_item);
 
-    // 2. User playsets: name on left (no leading icon), pixel-aligned 28x28 delete button on right
+    // 2. User playsets: name on left (no leading icon), compact trailing duplicate & delete buttons
     let trash_color = role_color(ColorRole::OnSurfaceVariant, window, cx);
     let disabled_trash_color = role_color(ColorRole::OnSurface, window, cx).opacity(0.38);
+    let dup_hover_bg = role_color(ColorRole::SecondaryContainer, window, cx);
+    let dup_hover_fg = role_color(ColorRole::OnSecondaryContainer, window, cx);
     let trash_hover_bg = role_color(ColorRole::ErrorContainer, window, cx);
     let trash_hover_fg = role_color(ColorRole::OnErrorContainer, window, cx);
+    let dup_tooltip: SharedString = rust_i18n::t!("import_playset.duplicate_tooltip")
+        .into_owned()
+        .into();
+    let row_max_label_px = if actions.on_duplicate.is_some() {
+        MENU_PLAYSET_ROW_MAX_LABEL_PAIR_PX
+    } else {
+        MENU_PLAYSET_ROW_MAX_LABEL_SINGLE_PX
+    };
 
     for ps in &overview.playsets {
         let ps_id_select = ps.id.clone();
+        let ps_id_dup = ps.id.clone();
+        let ps_name_dup = ps.name.clone();
         let ps_id_delete = ps.id.clone();
         let ps_name_delete = ps.name.clone();
         let ps_name_for_content: SharedString = ps.name.clone().into();
+        let dup_a11y =
+            rust_i18n::t!("import_playset.duplicate_btn_label", name = ps.name).into_owned();
         let delete_a11y = rust_i18n::t!("playset.delete_btn_label", name = ps.name).into_owned();
         let select_cb = Rc::clone(&actions.on_select);
+        let duplicate_cb = actions.on_duplicate.clone();
         let delete_cb = Rc::clone(&actions.on_delete);
         let close_cb = Rc::clone(&close_for_delete);
+        let dup_btn_id = SharedString::from(format!("{menu_id}-dup-{}", ps.id));
+        let dup_tip_id = SharedString::from(format!("{menu_id}-dup-tip-{}", ps.id));
+        let dup_tip_text = dup_tooltip.clone();
         let delete_btn_id = SharedString::from(format!("{menu_id}-del-{}", ps.id));
         let is_selected = options.selected_playset_id == Some(ps.id.as_str());
         let is_locked_row = options.lock_active_playset && ps.is_active;
@@ -265,7 +291,7 @@ pub fn render_playset_menu(
         )
         .content(move || {
             div()
-                .max_w(px(MENU_PLAYSET_ROW_MAX_LABEL_PX))
+                .max_w(px(row_max_label_px))
                 .overflow_hidden()
                 .truncate()
                 .child(ps_name_for_content.clone())
@@ -278,7 +304,44 @@ pub fn render_playset_menu(
         }
 
         let item = item.trailing(move || {
-            let base = gpui_base::Button::new(delete_btn_id.clone())
+            let mut trailing = div().flex().items_center().gap(px(2.)).flex_none();
+
+            if let Some(dup_cb) = duplicate_cb.clone() {
+                let id_for_dup = ps_id_dup.clone();
+                let name_for_dup = ps_name_dup.clone();
+                let close_cb_dup = Rc::clone(&close_cb);
+
+                let dup_btn = gpui_base::Button::new(dup_btn_id.clone())
+                    .role(Role::Button)
+                    .accessibility_label(dup_a11y.clone())
+                    .w(px(28.))
+                    .h(px(28.))
+                    .flex_none()
+                    .rounded_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .text_color(trash_color)
+                    .hover(move |s| s.bg(dup_hover_bg).text_color(dup_hover_fg))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        close_cb_dup(false, window, cx);
+                        dup_cb(id_for_dup.clone(), name_for_dup.clone(), window, cx);
+                    })
+                    .child(symbol_icon(Symbol::CONTENT_COPY).size(px(15.)));
+
+                trailing = trailing.child(Tooltip::plain(
+                    dup_tip_id.clone(),
+                    dup_btn,
+                    dup_tip_text.clone(),
+                ));
+            }
+
+            let base_delete = gpui_base::Button::new(delete_btn_id.clone())
                 .role(Role::Button)
                 .accessibility_label(delete_a11y.clone())
                 .disabled(is_locked_row)
@@ -293,8 +356,8 @@ pub fn render_playset_menu(
                     cx.stop_propagation();
                 });
 
-            if is_locked_row {
-                base.cursor_default().child(
+            let delete_btn = if is_locked_row {
+                base_delete.cursor_default().child(
                     symbol_icon(Symbol::DELETE)
                         .size(px(16.))
                         .color_override(disabled_trash_color),
@@ -305,7 +368,8 @@ pub fn render_playset_menu(
                 let delete_cb_click = Rc::clone(&delete_cb);
                 let close_cb_click = Rc::clone(&close_cb);
 
-                base.cursor_pointer()
+                base_delete
+                    .cursor_pointer()
                     .text_color(trash_color)
                     .hover(move |s| s.bg(trash_hover_bg).text_color(trash_hover_fg))
                     .on_click(move |_, window, cx| {
@@ -314,7 +378,9 @@ pub fn render_playset_menu(
                         delete_cb_click(id_for_click.clone(), name_for_click.clone(), window, cx);
                     })
                     .child(symbol_icon(Symbol::DELETE).size(px(16.)))
-            }
+            };
+
+            trailing.child(delete_btn)
         });
 
         items.push(item);

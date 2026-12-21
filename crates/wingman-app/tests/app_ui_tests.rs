@@ -20,7 +20,8 @@ use gpui_material::theme::{Appearance, ColorRole, Density};
 use gpui_material_symbols::Symbol;
 use tempfile::TempDir;
 use wingman_app::components::import_sheet::{
-    ImportSession, mod_kind_label, needs_confirmation_sheet,
+    ImportPreviewMode, ImportSession, ImportSheetCallbacks, format_match_reason, mod_kind_label,
+    needs_confirmation_sheet, render_import_sheet,
 };
 use wingman_app::components::playset_menu::PLAYSET_MENU_WIDTH_PX;
 use wingman_app::features::home::format_version_badge;
@@ -41,9 +42,9 @@ use wingman_app::{
     build_theme_with, parse_cli_data_dir,
 };
 use wingman_core::{
-    ArchiveFormat, CommitImportOptions, DataPaths, DeployStrategy, ImportVariant, Language,
-    ModKind, SightScope, SniffOutcome, SniffResult, SniffWarning, SoundDomainTag, ThemeMode,
-    UiDensity, VariantMetadata,
+    ArchiveFormat, CommitImportOptions, DataPaths, DeployStrategy, DuplicateMatchReason,
+    ExistingModMatch, ImportVariant, Language, ModKind, SightGeometry, SightScope, SniffOutcome,
+    SniffResult, SniffWarning, SoundDomainTag, ThemeMode, UiDensity, VariantMetadata,
 };
 
 #[test]
@@ -155,6 +156,9 @@ fn import_session_handles_single_exclusive_multi_and_sight_scope() {
         warnings: vec![],
         total_files: 3,
         total_bytes: 4096,
+        preview_bytes: None,
+        preview_sight_geometry: None,
+        existing_matches: vec![],
     };
     assert!(!needs_confirmation_sheet(&single_skin));
 
@@ -200,6 +204,9 @@ fn import_session_handles_single_exclusive_multi_and_sight_scope() {
         warnings: vec![],
         total_files: 4,
         total_bytes: 2200,
+        preview_bytes: None,
+        preview_sight_geometry: None,
+        existing_matches: vec![],
     };
     assert!(needs_confirmation_sheet(&multi_sound));
     let mut sess = ImportSession::from_ready(multi_sound, true).unwrap();
@@ -237,6 +244,9 @@ fn import_session_handles_single_exclusive_multi_and_sight_scope() {
         }],
         total_files: 1,
         total_bytes: 800,
+        preview_bytes: None,
+        preview_sight_geometry: None,
+        existing_matches: vec![],
     };
     assert!(needs_confirmation_sheet(&bare_sight));
     let mut sight_sess = ImportSession::from_ready(bare_sight, false).unwrap();
@@ -293,6 +303,9 @@ fn import_session_handles_single_exclusive_multi_and_sight_scope() {
         }],
         total_files: 3,
         total_bytes: 2048,
+        preview_bytes: None,
+        preview_sight_geometry: None,
+        existing_matches: vec![],
     };
     assert!(needs_confirmation_sheet(&structured_sight));
     let struct_sess = ImportSession::from_ready(structured_sight, true).unwrap();
@@ -693,6 +706,9 @@ fn six_manage_tabs_roundtrip_icons_and_hangar_mission_import_sessions() {
         warnings: vec![],
         total_files: 5,
         total_bytes: 2048,
+        preview_bytes: None,
+        preview_sight_geometry: None,
+        existing_matches: vec![],
     };
     assert!(!needs_confirmation_sheet(&hangar_plan));
     let hangar_sess = ImportSession::from_ready(hangar_plan, true).unwrap();
@@ -725,6 +741,9 @@ fn six_manage_tabs_roundtrip_icons_and_hangar_mission_import_sessions() {
         warnings: vec![],
         total_files: 4,
         total_bytes: 8192,
+        preview_bytes: None,
+        preview_sight_geometry: None,
+        existing_matches: vec![],
     };
     assert!(!needs_confirmation_sheet(&mission_plan));
     let mission_sess = ImportSession::from_ready(mission_plan, true).unwrap();
@@ -5121,6 +5140,566 @@ drawCircles {
             window.try_find("sight-detail-rename-input").is_some(),
             "Sight Detail SideSheet must still render rename controls"
         );
+    })
+    .unwrap();
+}
+
+#[test]
+fn import_session_existing_matches_and_dual_preview_state() {
+    let _locale_guard = lock_locale();
+    let png_bytes = vec![
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D',
+        b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
+        0x77, 0x53, 0xDE,
+    ];
+
+    // 1. Clean single-variant skin with an existing match MUST trigger confirmation sheet.
+    let matching_skin = SniffResult {
+        source_path: PathBuf::from("tiger_v2.zip"),
+        display_name: "Tiger Skin".into(),
+        format: ArchiveFormat::Zip,
+        outcome: SniffOutcome::Ready {
+            kind: ModKind::Skin,
+            variants: vec![ImportVariant {
+                id: "v1".into(),
+                label: "tiger".into(),
+                kind: ModKind::Skin,
+                relative_root: PathBuf::new(),
+                byte_size: 2048,
+                file_count: 2,
+                selected_by_default: true,
+                metadata: VariantMetadata::Skin {
+                    vehicle_ids: vec!["germ_pzkpfw_VI_ausf_h1_tiger".into()],
+                    blk_files: vec!["tiger.blk".into()],
+                    texture_files: vec!["body.dds".into()],
+                    missing_textures: vec![],
+                    preview_image: None,
+                },
+            }],
+            mutually_exclusive: false,
+        },
+        warnings: vec![],
+        total_files: 2,
+        total_bytes: 2048,
+        preview_bytes: Some(png_bytes.clone()),
+        preview_sight_geometry: None,
+        existing_matches: vec![ExistingModMatch {
+            mod_id: "skin_existing_1".into(),
+            display_name: "Tiger Skin".into(),
+            reason: DuplicateMatchReason::SameDeployFolder,
+        }],
+    };
+    assert!(
+        needs_confirmation_sheet(&matching_skin),
+        "non-empty existing_matches must open confirmation sheet even for clean single variant"
+    );
+
+    let mut skin_sess = ImportSession::from_ready(matching_skin, true).unwrap();
+    assert_eq!(skin_sess.replace_existing_id, None);
+    assert!(skin_sess.preview_source().is_some());
+    assert!(!skin_sess.has_dual_preview());
+    skin_sess.set_replace_existing_id(Some("skin_existing_1".into()));
+    assert_eq!(
+        skin_sess.effective_replace_existing_id().as_deref(),
+        Some("skin_existing_1")
+    );
+
+    // 2. Multi-variant sight with BOTH reticle geometry & screenshot clears replacement when >1 selected.
+    let dual_sight = SniffResult {
+        source_path: PathBuf::from("dual_sight.zip"),
+        display_name: "Dual Sight".into(),
+        format: ArchiveFormat::Zip,
+        outcome: SniffOutcome::Ready {
+            kind: ModKind::Sight,
+            variants: vec![
+                ImportVariant {
+                    id: "s1".into(),
+                    label: "sight_a.blk".into(),
+                    kind: ModKind::Sight,
+                    relative_root: PathBuf::new(),
+                    byte_size: 600,
+                    file_count: 1,
+                    selected_by_default: true,
+                    metadata: VariantMetadata::Sight {
+                        blk_files: vec!["sight_a.blk".into()],
+                        suggested_scope: SightScope::AllTanks,
+                        has_usersights_structure: false,
+                        vehicle_targets: vec![],
+                        missing_match_exp_class: false,
+                    },
+                },
+                ImportVariant {
+                    id: "s2".into(),
+                    label: "sight_b.blk".into(),
+                    kind: ModKind::Sight,
+                    relative_root: PathBuf::new(),
+                    byte_size: 700,
+                    file_count: 1,
+                    selected_by_default: false,
+                    metadata: VariantMetadata::Sight {
+                        blk_files: vec!["sight_b.blk".into()],
+                        suggested_scope: SightScope::AllTanks,
+                        has_usersights_structure: false,
+                        vehicle_targets: vec![],
+                        missing_match_exp_class: false,
+                    },
+                },
+            ],
+            mutually_exclusive: false,
+        },
+        warnings: vec![],
+        total_files: 2,
+        total_bytes: 1300,
+        preview_bytes: Some(png_bytes),
+        preview_sight_geometry: Some(SightGeometry::default()),
+        existing_matches: vec![ExistingModMatch {
+            mod_id: "sight_old".into(),
+            display_name: "Dual Sight".into(),
+            reason: DuplicateMatchReason::SameSightBlk,
+        }],
+    };
+    let mut sight_sess = ImportSession::from_ready(dual_sight, false).unwrap();
+    assert!(sight_sess.has_dual_preview());
+    assert_eq!(sight_sess.preview_mode, ImportPreviewMode::Reticle);
+    sight_sess.set_replace_existing_id(Some("sight_old".into()));
+    assert_eq!(
+        sight_sess.effective_replace_existing_id().as_deref(),
+        Some("sight_old")
+    );
+    // Selecting a 2nd variant automatically clears replace_existing_id.
+    sight_sess.toggle_variant("s2");
+    assert_eq!(sight_sess.selected_ids.len(), 2);
+    assert_eq!(sight_sess.replace_existing_id, None);
+    assert_eq!(sight_sess.effective_replace_existing_id(), None);
+
+    // 3. All 7 DuplicateMatchReason variants produce concise non-empty localized labels.
+    let reasons = [
+        DuplicateMatchReason::SameDisplayName,
+        DuplicateMatchReason::SameDeployFolder,
+        DuplicateMatchReason::SameVehicleAndSimilarName,
+        DuplicateMatchReason::SameHangarEntryBlk,
+        DuplicateMatchReason::HighBankOverlap {
+            shared_banks: 3,
+            total_incoming_banks: 4,
+        },
+        DuplicateMatchReason::SameMissionBlk,
+        DuplicateMatchReason::SameSightBlk,
+    ];
+    for reason in &reasons {
+        let label = format_match_reason(reason);
+        assert!(
+            !label.trim().is_empty(),
+            "expected non-empty label for {reason:?}"
+        );
+    }
+    let overlap_label = format_match_reason(&DuplicateMatchReason::HighBankOverlap {
+        shared_banks: 3,
+        total_incoming_banks: 4,
+    });
+    assert!(
+        overlap_label.contains("3/4"),
+        "expected overlap ratio in label, got `{overlap_label}`"
+    );
+}
+
+#[gpui::test]
+fn playset_menu_per_row_duplicate_dialog_clones_and_selects_without_selecting_source(
+    cx: &mut TestAppContext,
+) {
+    let _locale_guard = lock_locale();
+    let temp = TempDir::new().unwrap();
+    let wt_dir = temp.path().join("War Thunder");
+    setup_mock_wt_dir(&wt_dir, Some("2.63.0.21"));
+
+    let skin_dir = temp.path().join("TigerSkin");
+    write_file(
+        &skin_dir.join("tiger.blk"),
+        b"name:t=\"user\"\nreplace_tex{\n from:t=\"a*\"\n to:t=\"a.dds\"\n}\n",
+    );
+    write_file(&skin_dir.join("a.dds"), b"DDS_DATA");
+
+    let paths = DataPaths::from_root(temp.path().join("WT-Wingman-Data"));
+    let initial_store = open_idle_store(paths);
+
+    let (store, ps1_id, ps2_id, skin_id) = cx.update(|cx| {
+        gpui_material::init(build_theme(WindowAppearance::Light), cx);
+        apply_locale(AppLocale::ZhCn, cx);
+        let entity = cx.new(|_| initial_store);
+        entity
+            .update(cx, |s, cx| s.set_game_dir(wt_dir.clone(), cx))
+            .unwrap();
+        let p1 = entity
+            .update(cx, |s, cx| s.create_playset("主方案", cx))
+            .unwrap();
+        let p2 = entity
+            .update(cx, |s, cx| s.create_playset("陆战测试", cx))
+            .unwrap();
+        entity
+            .update(cx, |s, cx| s.switch_playset_sync(Some(p1.id.clone()), cx))
+            .unwrap();
+        entity.update(cx, |s, cx| s.set_manage_playset_id(Some(p1.id.clone()), cx));
+
+        // Import and enable skin inside p2 only
+        let core = entity.read(cx).core_handle();
+        let plan = sniff_on_core(&core, &skin_dir).unwrap();
+        let (res, snap) = commit_import_on_core(
+            &core,
+            &plan,
+            vec![],
+            CommitImportOptions {
+                enable_in_active_playset: true,
+                target_playset_id: Some(p2.id.clone()),
+                ..Default::default()
+            },
+        );
+        let sid = res.unwrap().import_report.imported[0].id().to_owned();
+        entity.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+        (entity, p1.id, p2.id, sid)
+    });
+
+    let store_for_window = store.clone();
+    let (handle, _) = cx.open_material_window(WindowOptions::default(), move |window, cx| {
+        cx.new(|cx| AppShell::new(store_for_window, window, cx))
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("sidebar-item-manage", cx);
+        window.render_frame(cx);
+
+        // Open Manage playset dropdown
+        window.click("manage-playset-menu-trigger", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("manage-playset-menu-vanilla").is_some());
+        assert!(
+            window.try_find("manage-playset-menu-dup-vanilla").is_none(),
+            "Vanilla row must never render a duplicate button"
+        );
+
+        let dup_id = format!("manage-playset-menu-dup-{ps2_id}");
+        let dup_btn = window.find(SharedString::from(dup_id.clone()));
+        assert_eq!(dup_btn.role(), Some(Role::Button));
+
+        // Click per-row duplicate button on ps2 -> opens Duplicate Playset dialog WITHOUT selecting ps2!
+        window.click(SharedString::from(dup_id), cx);
+        window.render_frame(cx);
+
+        assert!(
+            window.try_find("duplicate-playset-dialog").is_some(),
+            "clicking per-row duplicate button must open Duplicate Playset dialog"
+        );
+        assert_eq!(
+            store.read(cx).manage_playset_id(),
+            Some(ps1_id.as_str()),
+            "clicking per-row duplicate button must stop propagation and NOT select source playset"
+        );
+        assert_eq!(
+            store
+                .read(cx)
+                .snapshot()
+                .overview
+                .active_playset_id
+                .as_deref(),
+            Some(ps1_id.as_str()),
+            "Home active playset must stay untouched"
+        );
+
+        // Confirm dialog with suggested pre-filled name ("陆战测试 (副本)")
+        window.click("confirm", cx);
+        window.render_frame(cx);
+
+        let ov = &store.read(cx).snapshot().overview;
+        assert_eq!(
+            ov.playsets.len(),
+            3,
+            "expected 3 playsets after duplication"
+        );
+        assert_eq!(
+            store.read(cx).manage_playset_name(),
+            Some("陆战测试 (副本)"),
+            "Manage must immediately select the duplicated playset"
+        );
+        assert_eq!(
+            ov.active_playset_id.as_deref(),
+            Some(ps1_id.as_str()),
+            "Manage duplication must leave Home active playset untouched"
+        );
+
+        // Verify duplicated playset inherited ps2's enabled skin!
+        let manage_snap = store.read(cx).manage_snapshot();
+        let dup_skin = manage_snap
+            .skins
+            .items
+            .iter()
+            .find(|item| item.record.id == skin_id)
+            .expect("skin should exist in duplicated playset snapshot");
+        assert!(
+            dup_skin.enabled,
+            "duplicated playset must inherit enabled mods from source playset"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui::test]
+fn import_sheet_renders_preview_sight_canvas_toggle_and_replaces_existing_mod(
+    cx: &mut TestAppContext,
+) {
+    use std::collections::BTreeMap;
+    use std::rc::Rc;
+
+    use gpui::{Context, IntoElement, ParentElement, Render, ScrollHandle, Styled, Window, div};
+    use gpui_material::{DialogState, TextFieldState};
+
+    let _locale_guard = lock_locale();
+
+    // Minimal valid 1x1 PNG bytes
+    let png_bytes = vec![
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D',
+        b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, b'I', b'D', b'A', b'T', 0x78, 0x9C, 0x63, 0xF8,
+        0xCF, 0xC0, 0xF0, 0x1F, 0x00, 0x05, 0x00, 0x01, 0xFF, 0x89, 0x99, 0x3D, 0x1D, 0x00, 0x00,
+        0x00, 0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+    ];
+
+    let plan = SniffResult {
+        source_path: PathBuf::from("leopard_sight_v2.zip"),
+        display_name: "Leopard 2A7 Sight".into(),
+        format: ArchiveFormat::Zip,
+        outcome: SniffOutcome::Ready {
+            kind: ModKind::Sight,
+            variants: vec![ImportVariant {
+                id: "v1".into(),
+                label: "leo2a7.blk".into(),
+                kind: ModKind::Sight,
+                relative_root: PathBuf::new(),
+                byte_size: 1024,
+                file_count: 1,
+                selected_by_default: true,
+                metadata: VariantMetadata::Sight {
+                    blk_files: vec!["leo2a7.blk".into()],
+                    suggested_scope: SightScope::AllTanks,
+                    has_usersights_structure: false,
+                    vehicle_targets: vec![],
+                    missing_match_exp_class: false,
+                },
+            }],
+            mutually_exclusive: false,
+        },
+        warnings: vec![],
+        total_files: 2,
+        total_bytes: 2048,
+        preview_bytes: Some(png_bytes),
+        preview_sight_geometry: Some(SightGeometry::default()),
+        existing_matches: vec![ExistingModMatch {
+            mod_id: "sight_existing_42".into(),
+            display_name: "Leopard 2A7 Sight".into(),
+            reason: DuplicateMatchReason::SameSightBlk,
+        }],
+    };
+
+    struct ImportSheetHost {
+        sheet_state: gpui::Entity<DialogState>,
+        sight_input: gpui::Entity<TextFieldState>,
+        scroll: ScrollHandle,
+        session: ImportSession,
+        confirmed_replace_id: Option<Option<String>>,
+        lightbox_opened: bool,
+    }
+
+    impl Render for ImportSheetHost {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let weak = cx.entity().downgrade();
+            let callbacks = ImportSheetCallbacks {
+                on_toggle_variant: Rc::new({
+                    let weak = weak.clone();
+                    move |id, _, cx| {
+                        let _ = weak.update(cx, |host, cx| {
+                            host.session.toggle_variant(&id);
+                            cx.notify();
+                        });
+                    }
+                }),
+                on_toggle_all: Rc::new(|_, _| {}),
+                on_toggle_enable: Rc::new(|_, _, _| {}),
+                on_toggle_unreferenced: Rc::new(|_, _, _| {}),
+                on_set_sight_scope_all: Rc::new(|_, _, _| {}),
+                on_toggle_auto_match_exp_class: Rc::new(|_, _, _| {}),
+                on_sight_canvas_state_change: Rc::new({
+                    let weak = weak.clone();
+                    move |state, _, cx| {
+                        let _ = weak.update(cx, |host, cx| {
+                            host.session.sight_canvas_state = state;
+                            cx.notify();
+                        });
+                    }
+                }),
+                on_set_preview_mode: Rc::new({
+                    let weak = weak.clone();
+                    move |mode, _, cx| {
+                        let _ = weak.update(cx, |host, cx| {
+                            host.session.preview_mode = mode;
+                            cx.notify();
+                        });
+                    }
+                }),
+                on_open_preview_lightbox: Some(Rc::new({
+                    let weak = weak.clone();
+                    move |_, cx| {
+                        let _ = weak.update(cx, |host, cx| {
+                            host.lightbox_opened = true;
+                            cx.notify();
+                        });
+                    }
+                })),
+                on_set_replace_existing: Rc::new({
+                    let weak = weak.clone();
+                    move |id, _, cx| {
+                        let _ = weak.update(cx, |host, cx| {
+                            host.session.set_replace_existing_id(id);
+                            cx.notify();
+                        });
+                    }
+                }),
+                on_confirm: Rc::new({
+                    let weak = weak.clone();
+                    move |_, cx| {
+                        let _ = weak.update(cx, |host, cx| {
+                            host.confirmed_replace_id =
+                                Some(host.session.effective_replace_existing_id());
+                            cx.notify();
+                        });
+                    }
+                }),
+                on_cancel: Rc::new(|_, _| {}),
+                on_closed: Rc::new(|_, _, _| {}),
+            };
+            let vehicles = BTreeMap::new();
+            div().size_full().child(render_import_sheet(
+                &self.sheet_state,
+                Some(&self.session),
+                Some("主方案"),
+                &vehicles,
+                &self.sight_input,
+                &self.scroll,
+                callbacks,
+                window,
+                cx,
+            ))
+        }
+    }
+
+    cx.update(|cx| {
+        gpui_material::init(build_theme(WindowAppearance::Dark), cx);
+        set_reduce_motion_preference(ReduceMotionPreference::Reduce, cx);
+        apply_locale(AppLocale::ZhCn, cx);
+    });
+
+    let session = ImportSession::from_ready(plan, true).unwrap();
+    let opts = WindowOptions {
+        window_bounds: Some(gpui::WindowBounds::Windowed(Bounds::new(
+            point(px(0.), px(0.)),
+            size(px(1120.), px(960.)),
+        ))),
+        ..WindowOptions::default()
+    };
+    let (handle, host) = cx.open_material_window(opts, move |window, cx| {
+        let sheet_state = cx.new(DialogState::new);
+        sheet_state.update(cx, |d, cx| d.open(window, cx));
+        let sight_input = cx.new(|cx| TextFieldState::new(window, cx));
+        cx.new(|_| ImportSheetHost {
+            sheet_state,
+            sight_input,
+            scroll: ScrollHandle::new(),
+            session,
+            confirmed_replace_id: None,
+            lightbox_opened: false,
+        })
+    });
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+
+        // 1. Dual preview renders toggle + live Sight Canvas initially
+        assert!(window.try_find("import-preview-section").is_some());
+        assert!(window.try_find("import-preview-mode-toggle").is_some());
+        assert!(
+            window
+                .try_find("import-sight-preview-canvas-frame")
+                .is_some()
+        );
+        assert!(window.try_find("import-cover-preview-frame").is_none());
+
+        // Toggle day/night + illumination controls on the pre-import sight canvas
+        window.click("import-sight-preview-toggle-bg", cx);
+        window.render_frame(cx);
+        window.click("import-sight-preview-toggle-illum", cx);
+        window.render_frame(cx);
+        let state = host.read(cx).session.sight_canvas_state;
+        assert!(
+            state.night_bg,
+            "expected night backdrop toggle to update session"
+        );
+        assert!(
+            state.illuminated,
+            "expected illumination toggle to update session"
+        );
+
+        // Switch segmented toggle to Screenshot -> renders read-only PreviewPane + Lightbox trigger
+        window.click(
+            (
+                ElementId::from("import-preview-mode-screenshot"),
+                "activate",
+            ),
+            cx,
+        );
+        window.render_frame(cx);
+        assert!(window.try_find("import-cover-preview-frame").is_some());
+        assert!(
+            window
+                .try_find("import-sight-preview-canvas-frame")
+                .is_none()
+        );
+        window.click("import-cover-preview-action-zoom", cx);
+        window.render_frame(cx);
+        assert!(host.read(cx).lightbox_opened);
+
+        // 2. Existing match replacement section renders & updates replace_existing_id + CTA label
+        assert!(window.try_find("import-existing-matches-section").is_some());
+        assert!(window.try_find("import-replace-none").is_some());
+        assert!(
+            window
+                .try_find("import-replace-row-sight_existing_42")
+                .is_some()
+        );
+        assert_eq!(host.read(cx).session.replace_existing_id, None);
+        assert_eq!(window.find("import-sheet-confirm").label(), Some("导入"));
+
+        window.click("import-replace-row-sight_existing_42", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            host.read(cx).session.replace_existing_id.as_deref(),
+            Some("sight_existing_42")
+        );
+        assert_eq!(
+            window.find("import-sheet-confirm").label(),
+            Some("覆盖更新")
+        );
+
+        // Confirm sends replace_existing_id = Some("sight_existing_42")
+        window.click("import-sheet-confirm", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            host.read(cx).confirmed_replace_id,
+            Some(Some("sight_existing_42".to_owned()))
+        );
+
+        // Switching back to "Import as new" clears replace_existing_id
+        window.click("import-replace-none", cx);
+        window.render_frame(cx);
+        assert_eq!(host.read(cx).session.replace_existing_id, None);
+        assert_eq!(window.find("import-sheet-confirm").label(), Some("导入"));
     })
     .unwrap();
 }
