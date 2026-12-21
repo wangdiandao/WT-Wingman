@@ -10,8 +10,9 @@ use std::sync::{Arc, Mutex};
 use gpui::Context;
 use wingman_core::{
     AppSnapshot, CommitImportOptions, CommitImportReport, CoreError, DataPaths, DeployStrategy,
-    DetectedInstallation, Language, ModKind, Playset, ReconcileReport, SkinRecord, SniffResult,
-    StoreNotice, ThemeMode, UiDensity, WingmanCore,
+    DetectedInstallation, Language, ModKind, Playset, ReconcileReport, SightDetails,
+    SightPatchReport, SightScope, SkinRecord, SniffResult, StoreNotice, ThemeMode, UiDensity,
+    WingmanCore,
 };
 use wingman_sys::{ProcessChecker, SystemProcessChecker};
 
@@ -581,6 +582,42 @@ pub fn adopt_skins_on_core(
     core: &Arc<Mutex<AppCore>>,
 ) -> (StoreResult<Vec<SkinRecord>>, AppSnapshot) {
     lock_and_run(core, |c| c.adopt_existing_user_skins().map_err(Box::new))
+}
+
+/// Inspects a managed sight on disk via [`WingmanCore::inspect_sight`] (safe for background threads).
+pub fn inspect_sight_on_core(
+    core: &Arc<Mutex<AppCore>>,
+    sight_id: &str,
+) -> StoreResult<SightDetails> {
+    let guard = core.lock().expect("WingmanCore mutex poisoned");
+    guard.inspect_sight(sight_id).map_err(Box::new)
+}
+
+/// Updates a bare sight's [`SightScope`] via [`WingmanCore::update_sight_scope`].
+pub fn update_sight_scope_on_core(
+    core: &Arc<Mutex<AppCore>>,
+    sight_id: &str,
+    scope: SightScope,
+    auto_add_match_exp_class: bool,
+) -> (StoreResult<Option<ReconcileReport>>, AppSnapshot) {
+    lock_and_run(core, |c| {
+        c.update_sight_scope(sight_id, scope, auto_add_match_exp_class)
+            .map_err(Box::new)
+    })
+}
+
+/// Patches missing `matchExpClass` entries on a bare sight via
+/// [`WingmanCore::patch_sight_match_exp_class`].
+pub fn patch_sight_match_exp_class_on_core(
+    core: &Arc<Mutex<AppCore>>,
+    sight_id: &str,
+) -> (
+    StoreResult<(SightPatchReport, Option<ReconcileReport>)>,
+    AppSnapshot,
+) {
+    lock_and_run(core, |c| {
+        c.patch_sight_match_exp_class(sight_id).map_err(Box::new)
+    })
 }
 
 /// Formats a real byte size into a compact human-readable string (`B` / `KB` / `MB` / `GB`).

@@ -10,6 +10,7 @@ pub mod archive;
 pub mod deployer;
 pub mod error;
 pub mod importer;
+pub mod sight;
 pub mod sniff;
 pub mod sound;
 
@@ -24,6 +25,10 @@ pub use error::{ModsError, SecurityViolation};
 pub use importer::{
     ImportOptions, ImportReport, ImportedMod, import_from_path, import_from_path_with_budget,
     scan_and_adopt_user_skins,
+};
+pub use sight::{
+    SightDetails, SightPatchReport, inspect_sight_record, normalize_sight_scope,
+    patch_sight_dir_match_exp_class,
 };
 pub use sniff::{
     ImportPlan, ImportVariant, IncompleteReason, ModKind, RejectedReason, SniffOutcome,

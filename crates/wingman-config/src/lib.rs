@@ -585,6 +585,7 @@ mod tests {
             imported_at: 1_700_000_000,
             blk_files: vec!["universal.blk".into()],
             scope: SightScope::AllTanks,
+            has_usersights_structure: false,
         });
         store.library.upsert_loc(LocModRecord {
             id: "loc-1".into(),

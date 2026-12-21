@@ -12,6 +12,7 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 ### Skins, Sounds & Sights
 
+- Added lossless `matchExpClass` auto-patching for bare UserSight `.blk` files targeting `all_tanks` and post-import sight scope / `matchExpClass` management without mutating `global.blk`.
 - Added 6-type content-based resource sniffing and archive ingestion (`.zip`, `.rar`, `.7z`, folders, and single files) for Skins, Sounds, Sights, Localization, Hangars, and User Missions / Test Drives, including multi-variant selection and diagnostics.
 - Added deterministic sound `.bank` conflict detection and priority layering, plus first-class Hangar and User Mission / Test Drive deployment.
 
@@ -21,6 +22,7 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 ### UI & UX
 
+- Upgraded UserSight import & management UX: structured `UserSights/<vehicle_id>/` packs now display a read-only target summary instead of ignored scope inputs, bare `.blk` sights offer default-on automatic `matchExpClass` patching, and clicking a Sight card opens a floating detail `SideSheet` to inspect real target directories / `.blk` files and adjust bare-sight scope.
 - Aligned the Home bottom status cards (`config.blk` and Library) to equal height so their bottom edges stay flush.
 - Removed redundant `.bank` / `.blk` file counts, Sound domain tags, Hangar custom-assets tags, and Sight target-scope / vehicle badges from Manage resource cards and Import Sheet variant summaries.
 - Wired `wingman-app` to `wingman-core` and removed all mock data, adding the sniffing Import Sheet, 6-category Manage workspace (`Skins`, `Sounds`, `Sights`, `Localization`, `Hangars`, `Missions`), and Playset management menu.

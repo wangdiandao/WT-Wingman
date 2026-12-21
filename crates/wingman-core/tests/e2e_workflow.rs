@@ -1311,3 +1311,152 @@ fn reorder_sound_in_playset_handles_active_inactive_disabled_and_running_lock() 
         b"BETA_BANK_LONGER"
     );
 }
+
+#[test]
+fn sight_auto_patch_scope_update_and_structured_pack_inspection() {
+    let tmp = TempDir::new().unwrap();
+    let wt_root = tmp.path().join("War Thunder");
+    setup_simulated_wt_dir(&wt_root);
+    let sights_root = tmp.path().join("ModernUserSights");
+    fs::create_dir_all(&sights_root).unwrap();
+
+    let data_paths = DataPaths::from_root(tmp.path().join("WT-Wingman-Data"));
+    let proc_checker = ToggleProcessChecker::default();
+    let mut core =
+        WingmanCore::open_with_process_checker(data_paths, proc_checker.clone()).unwrap();
+    core.set_game_dir(wt_root.clone()).unwrap();
+    core.set_user_sights_dir(Some(sights_root.clone()));
+    core.set_deploy_strategy(DeployStrategy::AlwaysCopy)
+        .unwrap();
+
+    let ps = core.create_playset("Ground RB").unwrap();
+    core.switch_playset(Some(ps.id.clone())).unwrap();
+
+    // 1. Bare sight `.blk` lacking `matchExpClass` with `auto_add_match_exp_class = true`
+    let bare_blk = tmp.path().join("universal_bare.blk");
+    let raw_bare = "thousandth:t=\"ussr\"\r\nlineSizeMult:r=1.2\r\n";
+    fs::write(&bare_blk, raw_bare).unwrap();
+
+    let plan_bare = core.sniff_path(&bare_blk).unwrap();
+    let rep_bare = core
+        .commit_import(
+            &plan_bare,
+            vec![],
+            CommitImportOptions {
+                sight_scope_override: Some(wingman_core::SightScope::AllTanks),
+                auto_add_match_exp_class: true,
+                enable_in_active_playset: true,
+                ..CommitImportOptions::default()
+            },
+        )
+        .unwrap();
+    let bare_id = rep_bare.import_report.imported[0].id().to_string();
+
+    // Original source file untouched; deployed file patched with matchExpClass in `all_tanks/`
+    assert_eq!(fs::read_to_string(&bare_blk).unwrap(), raw_bare);
+    let deployed_all = sights_root.join("all_tanks/universal_bare.blk");
+    assert!(deployed_all.is_file());
+    let deployed_text = fs::read_to_string(&deployed_all).unwrap();
+    assert!(deployed_text.contains("matchExpClass"));
+    assert!(deployed_text.contains("exp_tank:b=yes"));
+
+    let details_bare = core.inspect_sight(&bare_id).unwrap();
+    assert!(!details_bare.has_subdir_layout);
+    assert_eq!(details_bare.target_dirs, vec!["all_tanks"]);
+    assert_eq!(details_bare.missing_match_exp_class_count, 0);
+
+    // 2. Bare sight imported for specific vehicle WITHOUT patching, then switched to all_tanks
+    //    with auto-patch!
+    let spec_blk = tmp.path().join("short_75.blk");
+    fs::write(&spec_blk, "thousandth:t=\"nato\"\nlineSizeMult:r=1.0\n").unwrap();
+    let plan_spec = core.sniff_path(&spec_blk).unwrap();
+    let rep_spec = core
+        .commit_import(
+            &plan_spec,
+            vec![],
+            CommitImportOptions {
+                sight_scope_override: Some(wingman_core::SightScope::Vehicles(vec![
+                    " us_m4a3_75 ".into(),
+                    "us_m4a3_75".into(),
+                ])),
+                auto_add_match_exp_class: false,
+                enable_in_active_playset: true,
+                ..CommitImportOptions::default()
+            },
+        )
+        .unwrap();
+    let spec_id = rep_spec.import_report.imported[0].id().to_string();
+    let deployed_veh = sights_root.join("us_m4a3_75/short_75.blk");
+    assert!(deployed_veh.is_file());
+    assert!(
+        !fs::read_to_string(&deployed_veh)
+            .unwrap()
+            .contains("matchExpClass")
+    );
+
+    let details_spec = core.inspect_sight(&spec_id).unwrap();
+    assert!(!details_spec.has_subdir_layout);
+    assert_eq!(details_spec.target_dirs, vec!["us_m4a3_75"]);
+    assert_eq!(details_spec.missing_match_exp_class_count, 1);
+
+    // Update scope to AllTanks with auto-patch -> old vehicle dir removed, all_tanks patched!
+    core.update_sight_scope(&spec_id, wingman_core::SightScope::AllTanks, true)
+        .unwrap();
+    assert!(!deployed_veh.exists());
+    let deployed_spec_all = sights_root.join("all_tanks/short_75.blk");
+    assert!(deployed_spec_all.is_file());
+    assert!(
+        fs::read_to_string(&deployed_spec_all)
+            .unwrap()
+            .contains("exp_SPAA:b=yes")
+    );
+    let details_after = core.inspect_sight(&spec_id).unwrap();
+    assert_eq!(details_after.target_dirs, vec!["all_tanks"]);
+    assert_eq!(details_after.missing_match_exp_class_count, 0);
+
+    // 3. Structured `UserSights/<vehicle_id>/` pack preserves layout and rejects scope mutation
+    let pack_zip = tmp.path().join("StructuredSights.zip");
+    make_synthetic_zip(
+        &pack_zip,
+        &[
+            (
+                "UserSights/ussr_t_80u/t80.blk",
+                b"thousandth:t=\"ussr\"\nlineSizeMult:r=1.0\n",
+            ),
+            (
+                "UserSights/germ_leopard_2a7v/leo.blk",
+                b"thousandth:t=\"nato\"\nlineSizeMult:r=1.0\n",
+            ),
+        ],
+    );
+    let plan_pack = core.sniff_path(&pack_zip).unwrap();
+    let rep_pack = core
+        .commit_import(
+            &plan_pack,
+            vec![],
+            CommitImportOptions {
+                // Attempted override must be ignored for structured packs!
+                sight_scope_override: Some(wingman_core::SightScope::AllTanks),
+                auto_add_match_exp_class: true,
+                enable_in_active_playset: true,
+                ..CommitImportOptions::default()
+            },
+        )
+        .unwrap();
+    let pack_id = rep_pack.import_report.imported[0].id().to_string();
+    assert!(sights_root.join("ussr_t_80u/t80.blk").is_file());
+    assert!(sights_root.join("germ_leopard_2a7v/leo.blk").is_file());
+
+    let details_pack = core.inspect_sight(&pack_id).unwrap();
+    assert!(details_pack.has_subdir_layout);
+    assert_eq!(
+        details_pack.target_dirs,
+        vec!["germ_leopard_2a7v", "ussr_t_80u"]
+    );
+    assert_eq!(details_pack.missing_match_exp_class_count, 0);
+    assert!(
+        core.update_sight_scope(&pack_id, wingman_core::SightScope::AllTanks, false)
+            .is_err()
+    );
+    assert!(core.patch_sight_match_exp_class(&pack_id).is_err());
+}

@@ -16,9 +16,10 @@ use wingman_game::{
     validate_game_root,
 };
 use wingman_mods::{
-    ImportOptions, ImportReport, ModKind, ReconcileOptions, ReconcileReport, SniffResult,
-    compute_sound_conflicts, import_from_path, reconcile_playset, scan_and_adopt_user_skins,
-    sniff_path,
+    ImportOptions, ImportReport, ModKind, ReconcileOptions, ReconcileReport, SightDetails,
+    SightPatchReport, SniffResult, compute_sound_conflicts, import_from_path, inspect_sight_record,
+    normalize_sight_scope, patch_sight_dir_match_exp_class, reconcile_playset,
+    scan_and_adopt_user_skins, sniff_path,
 };
 use wingman_sys::{ProcessChecker, SystemProcessChecker, open_path, reveal_in_file_explorer};
 
@@ -36,6 +37,10 @@ pub struct CommitImportOptions {
     pub display_name_override: Option<String>,
     /// Optional sight scope override.
     pub sight_scope_override: Option<SightScope>,
+    /// Automatically inject standard ground `matchExpClass` entries when importing bare sight
+    /// `.blk` files targeting [`SightScope::AllTanks`].
+    #[serde(default)]
+    pub auto_add_match_exp_class: bool,
     /// Optional language column filter when importing Paradigm B/C/D localization packs.
     pub loc_languages: Option<Vec<String>>,
     /// Include unreferenced CSVs inside Paradigm A modular subdirectories.
@@ -393,6 +398,7 @@ impl<P: ProcessChecker> WingmanCore<P> {
             selected_variant_ids: selected_variants,
             display_name_override: options.display_name_override,
             sight_scope_override: options.sight_scope_override,
+            auto_add_match_exp_class: options.auto_add_match_exp_class,
             loc_base_lang_dir,
             loc_languages: options.loc_languages,
             include_unreferenced_loc_csvs: options.include_unreferenced_loc_csvs,
@@ -956,6 +962,127 @@ impl<P: ProcessChecker> WingmanCore<P> {
         }
         self.rebuild_snapshot();
         Ok(report)
+    }
+
+    /// Inspects a managed custom sight on disk to return its authoritative layout, target
+    /// directories, `.blk` files, and missing `matchExpClass` count.
+    pub fn inspect_sight(&self, sight_id: &str) -> Result<SightDetails, CoreError> {
+        let sight = self
+            .store
+            .library
+            .get_sight(sight_id)
+            .ok_or_else(|| CoreError::ModNotFound(sight_id.to_string()))?;
+        Ok(inspect_sight_record(sight)?)
+    }
+
+    /// Updates the deployment [`SightScope`] for a bare `.blk` custom sight (and optionally
+    /// auto-patches missing `matchExpClass` entries when switching to [`SightScope::AllTanks`]).
+    ///
+    /// Structured `UserSights/<target>/` packs deploy their original subdirectories verbatim and
+    /// cannot have their target directories overwritten. Reconciles `<WT_ROOT>` / `UserSights`
+    /// only if the sight is currently enabled in the active playset (refusing while War Thunder is
+    /// running).
+    pub fn update_sight_scope(
+        &mut self,
+        sight_id: &str,
+        scope: SightScope,
+        auto_add_match_exp_class: bool,
+    ) -> Result<Option<ReconcileReport>, CoreError> {
+        let (stored_path, is_structured) = {
+            let sight = self
+                .store
+                .library
+                .get_sight(sight_id)
+                .ok_or_else(|| CoreError::ModNotFound(sight_id.to_string()))?;
+            let details = inspect_sight_record(sight)?;
+            (sight.stored_path.clone(), details.has_subdir_layout)
+        };
+        if is_structured {
+            return Err(wingman_mods::ModsError::InvalidImport(
+                "cannot override target scope on a structured UserSights pack".to_owned(),
+            )
+            .into());
+        }
+
+        let enabled_in_active = self
+            .store
+            .syncable
+            .active_playset()
+            .is_some_and(|ps| ps.is_mod_enabled(ModKind::Sight, sight_id));
+        if enabled_in_active {
+            self.ensure_game_not_running()?;
+        }
+
+        let normalized = normalize_sight_scope(scope);
+        let updated_bytes = if normalized == SightScope::AllTanks && auto_add_match_exp_class {
+            Some(patch_sight_dir_match_exp_class(&stored_path)?.total_bytes)
+        } else {
+            None
+        };
+
+        let sight = self
+            .store
+            .library
+            .get_sight_mut(sight_id)
+            .ok_or_else(|| CoreError::ModNotFound(sight_id.to_string()))?;
+        sight.scope = normalized;
+        if let Some(bytes) = updated_bytes {
+            sight.byte_size = bytes;
+        }
+        self.store.save_library()?;
+
+        if enabled_in_active {
+            self.reconcile_if_game_configured()
+        } else {
+            self.rebuild_snapshot();
+            Ok(None)
+        }
+    }
+
+    /// Losslessly patches missing `matchExpClass` declarations on flat `.blk` files belonging to a
+    /// bare custom sight, updates its library metadata, and reconciles `UserSights` if active.
+    pub fn patch_sight_match_exp_class(
+        &mut self,
+        sight_id: &str,
+    ) -> Result<(SightPatchReport, Option<ReconcileReport>), CoreError> {
+        let (stored_path, is_structured) = {
+            let sight = self
+                .store
+                .library
+                .get_sight(sight_id)
+                .ok_or_else(|| CoreError::ModNotFound(sight_id.to_string()))?;
+            let details = inspect_sight_record(sight)?;
+            (sight.stored_path.clone(), details.has_subdir_layout)
+        };
+        if is_structured {
+            return Err(wingman_mods::ModsError::InvalidImport(
+                "cannot patch matchExpClass on a structured UserSights pack".to_owned(),
+            )
+            .into());
+        }
+
+        let enabled_in_active = self
+            .store
+            .syncable
+            .active_playset()
+            .is_some_and(|ps| ps.is_mod_enabled(ModKind::Sight, sight_id));
+        if enabled_in_active {
+            self.ensure_game_not_running()?;
+        }
+
+        let patch_report = patch_sight_dir_match_exp_class(&stored_path)?;
+        if let Some(sight) = self.store.library.get_sight_mut(sight_id) {
+            sight.byte_size = patch_report.total_bytes;
+        }
+        self.store.save_library()?;
+
+        let reconcile_report = if enabled_in_active {
+            self.reconcile_if_game_configured()?
+        } else {
+            self.rebuild_snapshot();
+            None
+        };
+        Ok((patch_report, reconcile_report))
     }
 
     /// Opens the configured War Thunder game directory in the OS file manager.

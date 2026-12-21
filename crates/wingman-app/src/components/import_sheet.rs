@@ -43,8 +43,17 @@ pub struct ImportSession {
     pub enable_in_playset: bool,
     /// Whether to include unreferenced extra CSVs inside Paradigm A modular packs.
     pub include_unreferenced_csvs: bool,
-    /// When importing sights: `true` = `all_tanks`, `false` = custom vehicle IDs from text field.
+    /// When importing bare sights: `true` = `all_tanks`, `false` = custom vehicle IDs from text field.
     pub sight_scope_all_tanks: bool,
+    /// `true` when importing a structured `UserSights/<target>/` pack whose directory layout is
+    /// preserved verbatim (read-only summary, no editable scope override).
+    pub sight_has_usersights_structure: bool,
+    /// `true` when bare sight `.blk` file(s) lack an enabled `matchExpClass` declaration.
+    pub sight_missing_match_exp_class: bool,
+    /// Real target directory names discovered inside a structured `UserSights/` package.
+    pub sight_vehicle_targets: Vec<String>,
+    /// When `true` and importing a bare sight to `all_tanks`, auto-inject standard `matchExpClass`.
+    pub auto_add_match_exp_class: bool,
     /// Initial custom vehicle IDs string derived from `suggested_scope`.
     pub initial_sight_vehicles: String,
     /// `true` while committing this import on a background thread.
@@ -82,24 +91,34 @@ impl ImportSession {
         }
 
         let mut sight_scope_all_tanks = true;
+        let mut sight_has_usersights_structure = false;
+        let mut sight_missing_match_exp_class = false;
+        let mut sight_vehicle_targets = Vec::new();
+        let mut auto_add_match_exp_class = false;
         let mut initial_sight_vehicles = String::new();
         if kind == ModKind::Sight
             && let Some(VariantMetadata::Sight {
                 suggested_scope,
+                has_usersights_structure,
                 vehicle_targets,
+                missing_match_exp_class,
                 ..
             }) = variants.first().map(|v| &v.metadata)
         {
-            match suggested_scope {
-                SightScope::AllTanks => {
-                    sight_scope_all_tanks = true;
-                    if !vehicle_targets.is_empty() {
-                        initial_sight_vehicles = vehicle_targets.join(", ");
+            sight_has_usersights_structure = *has_usersights_structure;
+            sight_missing_match_exp_class = *missing_match_exp_class;
+            sight_vehicle_targets = vehicle_targets.clone();
+            auto_add_match_exp_class = *missing_match_exp_class && !*has_usersights_structure;
+
+            if !*has_usersights_structure {
+                match suggested_scope {
+                    SightScope::AllTanks => {
+                        sight_scope_all_tanks = true;
                     }
-                }
-                SightScope::Vehicles(list) => {
-                    sight_scope_all_tanks = false;
-                    initial_sight_vehicles = list.join(", ");
+                    SightScope::Vehicles(list) => {
+                        sight_scope_all_tanks = false;
+                        initial_sight_vehicles = list.join(", ");
+                    }
                 }
             }
         }
@@ -113,6 +132,10 @@ impl ImportSession {
             enable_in_playset: has_active_playset,
             include_unreferenced_csvs: false,
             sight_scope_all_tanks,
+            sight_has_usersights_structure,
+            sight_missing_match_exp_class,
+            sight_vehicle_targets,
+            auto_add_match_exp_class,
             initial_sight_vehicles,
             committing: false,
         })
@@ -157,9 +180,10 @@ impl ImportSession {
             .any(|w| matches!(w, SniffWarning::UnreferencedLocCsvs { .. }))
     }
 
-    /// Computes optional [`SightScope`] override from UI state when importing sights.
+    /// Computes optional [`SightScope`] override from UI state when importing bare sights.
+    /// Returns `None` for structured `UserSights/<target>/` packages whose layout is preserved.
     pub fn resolve_sight_scope_override(&self, custom_vehicles_raw: &str) -> Option<SightScope> {
-        if self.kind != ModKind::Sight {
+        if self.kind != ModKind::Sight || self.sight_has_usersights_structure {
             return None;
         }
         if self.sight_scope_all_tanks {
@@ -177,6 +201,15 @@ impl ImportSession {
                 Some(SightScope::Vehicles(vehicles))
             }
         }
+    }
+
+    /// Returns whether bare sight `.blk` files should automatically receive standard ground
+    /// `matchExpClass` entries during import.
+    pub const fn should_auto_add_match_exp_class(&self) -> bool {
+        matches!(self.kind, ModKind::Sight)
+            && !self.sight_has_usersights_structure
+            && self.sight_scope_all_tanks
+            && self.auto_add_match_exp_class
     }
 }
 
@@ -226,6 +259,8 @@ pub struct ImportSheetCallbacks {
     pub on_toggle_unreferenced: SheetBoolFn,
     /// Switch sight scope mode (`true` = all_tanks, `false` = custom vehicles).
     pub on_set_sight_scope_all: SheetBoolFn,
+    /// Toggle automatic `matchExpClass` injection for bare sights targeting `all_tanks`.
+    pub on_toggle_auto_match_exp_class: SheetBoolFn,
     /// Confirm and start committing import.
     pub on_confirm: SheetActionFn,
     /// Cancel and close the sheet.
@@ -502,55 +537,116 @@ fn render_sheet_body(
 
     // Sight target scope controls (only for ModKind::Sight)
     if sess.kind == ModKind::Sight {
-        let on_all = Rc::clone(&callbacks.on_set_sight_scope_all);
-        let on_custom = Rc::clone(&callbacks.on_set_sight_scope_all);
-        content = content.child(Divider::horizontal()).child(
-            div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap(px(10.))
-                .child(
-                    Text::title_small(rust_i18n::t!("import.sight_scope_label").into_owned())
+        if sess.sight_has_usersights_structure {
+            const MAX_PREVIEW_TARGETS: usize = 8;
+            let mut pills = div().w_full().flex().items_center().flex_wrap().gap(px(6.));
+            for target in sess.sight_vehicle_targets.iter().take(MAX_PREVIEW_TARGETS) {
+                pills = pills.child(tonal_pill(
+                    target,
+                    ColorRole::SecondaryContainer,
+                    ColorRole::OnSecondaryContainer,
+                    true,
+                    window,
+                    cx,
+                ));
+            }
+            if sess.sight_vehicle_targets.len() > MAX_PREVIEW_TARGETS {
+                let extra = sess.sight_vehicle_targets.len() - MAX_PREVIEW_TARGETS;
+                pills = pills.child(tonal_pill(
+                    &format!("+{extra}"),
+                    ColorRole::SurfaceContainerHigh,
+                    ColorRole::OnSurfaceVariant,
+                    true,
+                    window,
+                    cx,
+                ));
+            }
+            content = content.child(Divider::horizontal()).child(
+                div()
+                    .id("import-sight-preserved-layout")
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(
+                        Text::title_small(
+                            rust_i18n::t!("import.sight_preserved_layout_label").into_owned(),
+                        )
                         .color(ColorRole::OnSurface),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .flex_wrap()
-                        .gap(px(8.))
-                        .child(
-                            Chip::filter(
-                                "import-sight-all",
-                                rust_i18n::t!("import.sight_scope_all").into_owned(),
-                            )
-                            .tonal(true)
-                            .selected(sess.sight_scope_all_tanks)
-                            .on_change(move |_, window, cx| on_all(true, window, cx)),
-                        )
-                        .child(
-                            Chip::filter(
-                                "import-sight-custom",
-                                rust_i18n::t!("import.sight_scope_custom").into_owned(),
-                            )
-                            .tonal(true)
-                            .selected(!sess.sight_scope_all_tanks)
-                            .on_change(move |_, window, cx| on_custom(false, window, cx)),
-                        ),
-                )
-                .when(!sess.sight_scope_all_tanks, |col| {
-                    col.child(
-                        TextField::outlined(
-                            "import-sight-vehicles-input",
-                            rust_i18n::t!("import.sight_scope_custom").into_owned(),
-                            sight_scope_input,
-                        )
-                        .placeholder(rust_i18n::t!("import.sight_scope_placeholder").into_owned())
-                        .clearable(true),
                     )
-                }),
-        );
+                    .child(pills),
+            );
+        } else {
+            let on_all = Rc::clone(&callbacks.on_set_sight_scope_all);
+            let on_custom = Rc::clone(&callbacks.on_set_sight_scope_all);
+            let on_auto_match = Rc::clone(&callbacks.on_toggle_auto_match_exp_class);
+            content = content.child(Divider::horizontal()).child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .child(
+                        Text::title_small(rust_i18n::t!("import.sight_scope_label").into_owned())
+                            .color(ColorRole::OnSurface),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap(px(8.))
+                            .child(
+                                Chip::filter(
+                                    "import-sight-all",
+                                    rust_i18n::t!("import.sight_scope_all").into_owned(),
+                                )
+                                .tonal(true)
+                                .selected(sess.sight_scope_all_tanks)
+                                .on_change(move |_, window, cx| on_all(true, window, cx)),
+                            )
+                            .child(
+                                Chip::filter(
+                                    "import-sight-custom",
+                                    rust_i18n::t!("import.sight_scope_custom").into_owned(),
+                                )
+                                .tonal(true)
+                                .selected(!sess.sight_scope_all_tanks)
+                                .on_change(move |_, window, cx| on_custom(false, window, cx)),
+                            ),
+                    )
+                    .when(
+                        sess.sight_scope_all_tanks && sess.sight_missing_match_exp_class,
+                        |col| {
+                            col.child(
+                                Checkbox::new(
+                                    "import-sight-auto-match",
+                                    rust_i18n::t!("import.sight_auto_add_match").into_owned(),
+                                    CheckboxState::from(sess.auto_add_match_exp_class),
+                                )
+                                .on_change(
+                                    move |state, window, cx| {
+                                        on_auto_match(state.is_checked(), window, cx);
+                                    },
+                                ),
+                            )
+                        },
+                    )
+                    .when(!sess.sight_scope_all_tanks, |col| {
+                        col.child(
+                            TextField::outlined(
+                                "import-sight-vehicles-input",
+                                rust_i18n::t!("import.sight_scope_custom").into_owned(),
+                                sight_scope_input,
+                            )
+                            .placeholder(
+                                rust_i18n::t!("import.sight_scope_placeholder").into_owned(),
+                            )
+                            .clearable(true),
+                        )
+                    }),
+            );
+        }
     }
 
     // Extra localization option for unreferenced CSVs

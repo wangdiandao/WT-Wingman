@@ -2,6 +2,7 @@
 
 pub mod import_sheet;
 pub mod playset_menu;
+pub mod sight_detail_sheet;
 
 use gpui::{App, IntoElement, ParentElement, Styled, Window, div, px};
 use gpui_material::Text;

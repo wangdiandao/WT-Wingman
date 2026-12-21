@@ -239,11 +239,15 @@ fn import_session_handles_single_exclusive_multi_and_sight_scope() {
     };
     assert!(needs_confirmation_sheet(&bare_sight));
     let mut sight_sess = ImportSession::from_ready(bare_sight, false).unwrap();
+    assert!(!sight_sess.sight_has_usersights_structure);
+    assert!(sight_sess.sight_missing_match_exp_class);
+    assert!(sight_sess.should_auto_add_match_exp_class());
     assert_eq!(
         sight_sess.resolve_sight_scope_override(""),
         Some(SightScope::AllTanks)
     );
     sight_sess.sight_scope_all_tanks = false;
+    assert!(!sight_sess.should_auto_add_match_exp_class());
     assert_eq!(
         sight_sess.resolve_sight_scope_override("germ_tiger_h1, ussr_t_34_85"),
         Some(SightScope::Vehicles(vec![
@@ -251,6 +255,53 @@ fn import_session_handles_single_exclusive_multi_and_sight_scope() {
             "ussr_t_34_85".into()
         ]))
     );
+
+    // 4. Structured `UserSights/<target>/` pack preserves its layout read-only and never overrides scope.
+    let structured_sight = SniffResult {
+        source_path: PathBuf::from("pack.zip"),
+        display_name: "Structured Sights".into(),
+        format: ArchiveFormat::Zip,
+        outcome: SniffOutcome::Ready {
+            kind: ModKind::Sight,
+            variants: vec![ImportVariant {
+                id: "s0".into(),
+                label: "Structured Sights".into(),
+                kind: ModKind::Sight,
+                relative_root: PathBuf::from("UserSights"),
+                byte_size: 2048,
+                file_count: 2,
+                selected_by_default: true,
+                metadata: VariantMetadata::Sight {
+                    blk_files: vec![
+                        "ussr_t_80u/t80.blk".into(),
+                        "germ_leopard_2a7v/leo.blk".into(),
+                    ],
+                    suggested_scope: SightScope::Vehicles(vec![
+                        "germ_leopard_2a7v".into(),
+                        "ussr_t_80u".into(),
+                    ]),
+                    has_usersights_structure: true,
+                    vehicle_targets: vec!["germ_leopard_2a7v".into(), "ussr_t_80u".into()],
+                    missing_match_exp_class: false,
+                },
+            }],
+            mutually_exclusive: false,
+        },
+        warnings: vec![SniffWarning::StrippedExecutables {
+            files: vec!["installer.exe".into()],
+        }],
+        total_files: 3,
+        total_bytes: 2048,
+    };
+    assert!(needs_confirmation_sheet(&structured_sight));
+    let struct_sess = ImportSession::from_ready(structured_sight, true).unwrap();
+    assert!(struct_sess.sight_has_usersights_structure);
+    assert_eq!(
+        struct_sess.sight_vehicle_targets,
+        vec!["germ_leopard_2a7v", "ussr_t_80u"]
+    );
+    assert_eq!(struct_sess.resolve_sight_scope_override("ignored"), None);
+    assert!(!struct_sess.should_auto_add_match_exp_class());
 }
 
 /// Serializes GPUI tests that read/write the process-global `rust_i18n` locale so concurrent
@@ -3338,4 +3389,169 @@ fn snackbar_anchors_bottom_right_without_shifting_sidebar_settings(cx: &mut Test
         );
     })
     .unwrap();
+}
+
+#[gpui::test]
+fn sight_detail_sheet_inspects_structured_pack_and_edits_bare_sight(cx: &mut TestAppContext) {
+    let _locale_guard = lock_locale();
+    let temp = TempDir::new().unwrap();
+    let wt_root = temp.path().join("War Thunder");
+    fs::create_dir_all(wt_root.join("UserSights")).unwrap();
+    fs::write(wt_root.join("config.blk"), "sound{\n  enable_mod:b=no\n}\n").unwrap();
+    fs::write(wt_root.join("aces.exe"), b"").unwrap();
+    let sights_root = wt_root.join("UserSights");
+
+    let paths = DataPaths::from_root(temp.path().join("WT-Wingman-Data"));
+    let initial_store = open_idle_store(paths);
+
+    // Prepare 1 structured UserSights pack and 1 bare `.blk` sight lacking `matchExpClass`.
+    let pack_dir = temp.path().join("PackSights");
+    fs::create_dir_all(pack_dir.join("UserSights/ussr_t_80u")).unwrap();
+    fs::create_dir_all(pack_dir.join("UserSights/germ_leopard_2a7v")).unwrap();
+    fs::write(
+        pack_dir.join("UserSights/ussr_t_80u/t80.blk"),
+        "thousandth:t=\"ussr\"\nlineSizeMult:r=1.0\n",
+    )
+    .unwrap();
+    fs::write(
+        pack_dir.join("UserSights/germ_leopard_2a7v/leo.blk"),
+        "thousandth:t=\"nato\"\nlineSizeMult:r=1.0\n",
+    )
+    .unwrap();
+
+    let bare_blk = temp.path().join("bare_reticle.blk");
+    fs::write(&bare_blk, "thousandth:t=\"real\"\nlineSizeMult:r=1.0\n").unwrap();
+
+    let store = cx.update(|cx| {
+        gpui_material::init(build_theme(WindowAppearance::Light), cx);
+        set_reduce_motion_preference(ReduceMotionPreference::Reduce, cx);
+        apply_locale(AppLocale::ZhCn, cx);
+        cx.new(|_| initial_store)
+    });
+
+    // Configure simulated game dir, create & activate playset, and import both sights.
+    let (pack_id, bare_id) = store.update(cx, |s, cx| {
+        s.set_game_dir(wt_root.clone(), cx).unwrap();
+        s.set_user_sights_dir(Some(sights_root.clone()), cx);
+        s.set_deploy_strategy(DeployStrategy::AlwaysCopy, cx)
+            .unwrap();
+        let ps = s.create_playset("Ground RB", cx).unwrap();
+        s.switch_playset_sync(Some(ps.id), cx).unwrap();
+
+        let core = s.core_handle();
+        let plan_pack = sniff_on_core(&core, &pack_dir).unwrap();
+        let (res_pack, snap1) = commit_import_on_core(
+            &core,
+            &plan_pack,
+            vec![],
+            CommitImportOptions {
+                enable_in_active_playset: true,
+                ..CommitImportOptions::default()
+            },
+        );
+        let pid = res_pack.unwrap().import_report.imported[0].id().to_string();
+        s.apply_snapshot(snap1, cx);
+
+        let plan_bare = sniff_on_core(&core, &bare_blk).unwrap();
+        let (res_bare, snap2) = commit_import_on_core(
+            &core,
+            &plan_bare,
+            vec![],
+            CommitImportOptions {
+                sight_scope_override: Some(SightScope::Vehicles(vec!["us_m4a3_75".into()])),
+                auto_add_match_exp_class: false,
+                enable_in_active_playset: true,
+                ..CommitImportOptions::default()
+            },
+        );
+        let bid = res_bare.unwrap().import_report.imported[0].id().to_string();
+        s.apply_snapshot(snap2, cx);
+        (pid, bid)
+    });
+    assert!(sights_root.join("us_m4a3_75/bare_reticle.blk").is_file());
+
+    let store_for_window = store.clone();
+    let (handle, _) = cx.open_material_window(WindowOptions::default(), move |window, cx| {
+        cx.new(|cx| AppShell::new(store_for_window, window, cx))
+    });
+
+    // Navigate to Manage -> Sights and open structured pack details.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("sidebar-item-manage", cx);
+        window.render_frame(cx);
+        window.click((ElementId::from("manage-category-group"), "sights"), cx);
+        window.render_frame(cx);
+
+        window.click(
+            SharedString::from(format!("sight-detail-btn-{pack_id}")),
+            cx,
+        );
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("wingman-sight-detail-sheet").is_some(),
+            "expected structured sight detail sheet to open"
+        );
+        assert!(
+            window.try_find("sight-detail-save").is_none(),
+            "structured pack detail sheet must be read-only without a Save Scope button"
+        );
+        window.click("sight-detail-close", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    // Open bare sight details, switch scope from `us_m4a3_75` to `All vehicles` (with default
+    // auto-add `matchExpClass`), and save!
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(
+            SharedString::from(format!("sight-detail-btn-{bare_id}")),
+            cx,
+        );
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find("sight-detail-missing-match-banner")
+                .is_some(),
+            "bare sight missing matchExpClass must display warning banner"
+        );
+        assert!(
+            window.try_find("sight-detail-patch-match").is_some(),
+            "bare sight missing matchExpClass must offer one-click patch button"
+        );
+        window.click((ElementId::from("sight-detail-scope-all"), "activate"), cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("sight-detail-auto-match").is_some(),
+            "switching bare sight to All vehicles must show auto-add matchExpClass checkbox"
+        );
+        window.click("sight-detail-save", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    // Verify reconciliation moved the sight from `us_m4a3_75/` to `all_tanks/` AND patched `matchExpClass`!
+    assert!(!sights_root.join("us_m4a3_75/bare_reticle.blk").exists());
+    let deployed_all = sights_root.join("all_tanks/bare_reticle.blk");
+    assert!(deployed_all.is_file());
+    let content = fs::read_to_string(&deployed_all).unwrap();
+    assert!(
+        content.contains("matchExpClass") && content.contains("exp_tank:b=yes"),
+        "expected saved all_tanks sight to contain auto-added matchExpClass, got:\n{content}"
+    );
 }

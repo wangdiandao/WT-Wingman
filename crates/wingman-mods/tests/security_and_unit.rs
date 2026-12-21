@@ -521,6 +521,7 @@ fn diff_reconcile_keeps_unchanged_mods_and_skips_unchanged_config_and_loc() {
         imported_at: 4,
         blk_files: sight_blks,
         scope: SightScope::AllTanks,
+        has_usersights_structure: false,
     });
     library.upsert_loc(LocModRecord {
         id: "loc1".into(),

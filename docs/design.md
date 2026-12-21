@@ -63,11 +63,11 @@ Priority levels:
 
 | Feature | Decision | Notes and handling |
 | :--- | :---: | :--- |
-| Import sight `.blk` files, folders, or archives into managed library | **P0** | Semantic `.blk` classification accurately distinguishes sights from skins, hangars, and missions/test drives, and parses target directory names (`all_tanks`, vehicle IDs, `matchExpClass` metadata) |
+| Import sight `.blk` files, folders, or archives into managed library | **P0** | Semantic `.blk` classification accurately distinguishes sights from skins, hangars, and missions/test drives; structured `UserSights/<vehicle_id>/` packs preserve their original layout verbatim with a read-only target summary in the import sheet; bare `.blk` files lacking `matchExpClass` default to `all_tanks` with lossless auto-injection of the 4 standard ground classes while keeping manual vehicle ID targeting as a lightweight fallback |
 | Modern per-account UID & legacy `UserSights` dual-path deployment | **P0** | Discover and deploy cleanly to modern `<Documents>\My Games\WarThunder\Saves\<UID>\production\UserSights` alongside legacy `<WT_ROOT>/UserSights/` without orphaned files |
 | Native 2D GPUI Canvas reticle preview | **P1** | Lightweight Canvas renderer parsing `drawLines`, `drawCircles`, `drawTexts`, and rangefinder ticks from `.blk` |
 | Structured `.blk` sight parameter inspector & raw `.blk` quick edit | **P1** | Adjust common parameters (font size, line thickness, crosshair colors) or inspect raw `.blk` in a `SideSheet` |
-| Automatic sight-to-vehicle binding templates (`all_tanks` / nation / vehicle class) | **P2** | Quickly deploy one sight preset to multiple vehicles |
+| Sight detail drawer (target directory browser, `.blk` list, bare-sight scope & `matchExpClass` patch) | **P1** | Clicking a sight card opens a scoped floating `SideSheet`: structured packs show read-only real target directories (searchable when covering many vehicles) and `.blk` files; bare `.blk` sights allow switching `all_tanks` vs. specific vehicle IDs and one-click `matchExpClass` patching without maintaining a static vehicle database or touching `global.blk` (per-vehicle / nation-rank preset assignment stays in War Thunder's built-in Sight Settings) |
 | Full visual CAD reticle designer | **Drop** | Specialized niche authoring tool; focus on previewing, parameter tweaking, and deployment |
 
 ### 5. Custom Localization (`lang/`)
@@ -164,7 +164,7 @@ flowchart LR
    - **Real-data-only uniform fixed-height 2-column grid cards & compact single-column Audio list** (clean switches with no redundant "Enabled / Disabled" labels and zero fabricated fields):
      - **Uniform fixed-height grid cards (Skins, Sights, Text, Hangars, Missions)**: Every grid card enforces an exact uniform height (`136px`) with single-line truncated title/subtitle and a non-wrapping clipped pill row so all cards align flush across the 2-column grid:
        - **Skins Cards**: Name, `.blk`-extracted vehicle ID(s), disk size, and switch (no `.blk` count or missing-texture warning badge).
-       - **Sights Cards**: Name, single `.blk` filename when applicable, disk size, and switch (no `.blk` file count or target-scope / vehicle badges).
+       - **Sights Cards**: Name, single `.blk` filename when applicable, disk size, and switch (no `.blk` file count or target-scope / vehicle badges); clicking a card opens a scoped floating `SideSheet` to inspect real target directories and `.blk` files, or edit target scope and auto-patch `matchExpClass` on bare `.blk` sights.
        - **Text Cards**: Name, detected paradigm pill (`localization.blk` / `CSV` / `pack.json`), disk size, and switch (no redundant CSV count or entry count clutter); keeps stable in-place library order when toggled (while `Playset.enabled_locs` retains deterministic overlay order internally).
        - **Hangars Cards**: Name, entry `<hangar>.blk` filename, disk size, and **single-active (mutually exclusive) switch** (no file-count or custom-assets badge; enabling switches the active hangar and patches `config.blk` root `hangarBlk`; disabling reverts to default hangar).
        - **Missions Cards**: Name, single `.blk` filename when applicable, disk size, and **multi-enable switch** (no `.blk` file count or redundant localization badge).

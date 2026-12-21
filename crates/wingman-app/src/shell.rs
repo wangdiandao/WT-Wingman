@@ -300,12 +300,18 @@ impl AppShell {
                     });
                 })
             },
+            on_toast: Rc::new(make_toast()),
         };
 
-        let manage = cx.new({
-            let store = store.clone();
-            let ps_actions = manage_playset_actions;
-            move |_| ManageView::new(store, ManageCategory::Skins, ps_actions, manage_callbacks)
+        let manage = cx.new(|cx| {
+            ManageView::new(
+                store.clone(),
+                ManageCategory::Skins,
+                manage_playset_actions,
+                manage_callbacks,
+                window,
+                cx,
+            )
         });
 
         let settings_callbacks = SettingsCallbacks {
@@ -1117,6 +1123,7 @@ impl AppShell {
         let options = CommitImportOptions {
             display_name_override: None,
             sight_scope_override: session.resolve_sight_scope_override(&custom_vehicles),
+            auto_add_match_exp_class: session.should_auto_add_match_exp_class(),
             loc_languages: None,
             include_unreferenced_loc_csvs: session.include_unreferenced_csvs,
             enable_in_active_playset: allow_enable && session.enable_in_playset,
@@ -1653,6 +1660,17 @@ impl Render for AppShell {
                     let _ = weak.update(cx, |shell, cx| {
                         if let Some(sess) = shell.import_session.as_mut() {
                             sess.sight_scope_all_tanks = all_tanks;
+                            cx.notify();
+                        }
+                    });
+                })
+            },
+            on_toggle_auto_match_exp_class: {
+                let weak = weak_sheet.clone();
+                Rc::new(move |checked, _, cx| {
+                    let _ = weak.update(cx, |shell, cx| {
+                        if let Some(sess) = shell.import_session.as_mut() {
+                            sess.auto_add_match_exp_class = checked;
                             cx.notify();
                         }
                     });

@@ -14,28 +14,34 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::{
     Anchor, Animation, AnimationExt as _, AnyElement, App, AppContext as _, Bounds, Context,
     CursorStyle, ElementId, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    Pixels, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window, div,
-    px,
+    Pixels, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription,
+    Window, div, px,
 };
 use gpui_material::theme::{ColorRole, CornerRole, LogicalEdges};
 use gpui_material::{
     Button, ButtonGroup, ButtonGroupItem, ButtonGroupSelection, ButtonGroupWidth, ButtonVariant,
-    Card, CardColors, Chip, ControlSize, Divider, EmptyView, IconButton, MenuItem, Scrollbar,
-    SplitButton, Switch, Text, Tooltip,
+    Card, CardColors, Chip, ControlSize, DialogState, Divider, EmptyView, IconButton, MenuItem,
+    Scrollbar, SplitButton, Switch, Text, TextFieldEvent, TextFieldState, Tooltip,
 };
 use gpui_material_symbols::Symbol;
 use wingman_core::{
-    HangarViewItem, LocViewItem, MissionViewItem, ModKind, SightViewItem, SkinViewItem,
-    SoundViewItem,
+    HangarViewItem, LocViewItem, MissionViewItem, ModKind, SightRecord, SightViewItem,
+    SkinViewItem, SoundViewItem,
 };
 
 use crate::components::import_sheet::loc_paradigm_label;
 use crate::components::playset_menu::{
     PlaysetMenuActions, PlaysetMenuOptions, render_playset_menu,
 };
+use crate::components::sight_detail_sheet::{
+    SightDetailCallbacks, SightDetailSession, render_sight_detail_sheet,
+};
 use crate::components::tonal_pill_with_id;
 use crate::icons::symbol_icon;
-use crate::store::{AppStore, ManageCategory, StatusFilter, format_bytes};
+use crate::store::{
+    AppStore, ManageCategory, StatusFilter, format_bytes, format_core_error, inspect_sight_on_core,
+    patch_sight_match_exp_class_on_core, update_sight_scope_on_core,
+};
 use crate::theme::role_color;
 
 /// Inner height of every 2-column grid card (`102px` inner + `32px` padding + `2px` border = `136px` total).
@@ -66,6 +72,8 @@ pub type ReorderSoundFn = Rc<dyn Fn(String, String, usize, &mut Window, &mut App
 pub type RevealModFn = Rc<dyn Fn(ModKind, String, &mut Window, &mut App)>;
 /// Callback to request confirmation for deleting a mod (`kind`, `id`, `display_name`).
 pub type DeleteModFn = Rc<dyn Fn(ModKind, String, String, &mut Window, &mut App)>;
+/// Callback to show a transient floating snackbar message.
+pub type ManageToastFn = Rc<dyn Fn(SharedString, &mut Window, &mut App)>;
 
 /// Pure helper updating the live drag-reorder preview order of enabled sound IDs.
 ///
@@ -292,6 +300,8 @@ pub struct ManageCallbacks {
     pub on_reveal_mod: RevealModFn,
     /// Request confirmation to delete a mod from library (`kind`, `id`, `display_name`).
     pub on_delete_mod: DeleteModFn,
+    /// Show a floating snackbar notification.
+    pub on_toast: ManageToastFn,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -326,6 +336,14 @@ pub struct ManageView {
     sound_slide_anims: HashMap<String, (f32, u64)>,
     /// Monotonic counter bumped on each live slot shift so GPUI mounts a fresh slide animation.
     sound_slide_gen: u64,
+
+    // Scoped floating Sight Detail SideSheet state (strictly owned by ManageView)
+    sight_detail_sheet: Entity<DialogState>,
+    sight_detail_scroll: ScrollHandle,
+    sight_detail_search_input: Entity<TextFieldState>,
+    sight_detail_vehicles_input: Entity<TextFieldState>,
+    sight_detail_session: Option<SightDetailSession>,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl ManageView {
@@ -335,7 +353,33 @@ impl ManageView {
         initial_category: ManageCategory,
         playset_actions: PlaysetMenuActions,
         callbacks: ManageCallbacks,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> Self {
+        let sight_detail_sheet = cx.new(DialogState::new);
+        let sight_detail_search_input = cx.new(|cx| TextFieldState::new(window, cx));
+        let sight_detail_vehicles_input = cx.new(|cx| TextFieldState::new(window, cx));
+        let subscriptions = vec![
+            cx.subscribe_in(
+                &sight_detail_search_input,
+                window,
+                |_this, _, event: &TextFieldEvent, _, cx| {
+                    if matches!(event, TextFieldEvent::Change) {
+                        cx.notify();
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                &sight_detail_vehicles_input,
+                window,
+                |_this, _, event: &TextFieldEvent, _, cx| {
+                    if matches!(event, TextFieldEvent::Change) {
+                        cx.notify();
+                    }
+                },
+            ),
+        ];
+
         Self {
             store,
             category: initial_category,
@@ -353,7 +397,168 @@ impl ManageView {
             enabled_row_bounds: Rc::new(RefCell::new(Vec::new())),
             sound_slide_anims: HashMap::new(),
             sound_slide_gen: 0,
+            sight_detail_sheet,
+            sight_detail_scroll: ScrollHandle::new(),
+            sight_detail_search_input,
+            sight_detail_vehicles_input,
+            sight_detail_session: None,
+            _subscriptions: subscriptions,
         }
+    }
+
+    fn open_sight_detail(
+        &mut self,
+        record: SightRecord,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let core = self.store.read(cx).core_handle();
+        let on_toast = Rc::clone(&self.callbacks.on_toast);
+        let sight_id = record.id.clone();
+
+        cx.spawn_in(window, async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { inspect_sight_on_core(&core, &sight_id) })
+                .await;
+
+            let _ = weak.update_in(cx, |view, window, cx| match res {
+                Ok(details) => {
+                    let session = SightDetailSession::from_record(&record, details);
+                    let init_vehicles = session.initial_vehicles.clone();
+                    view.sight_detail_search_input.update(cx, |input, cx| {
+                        input.set_value("", window, cx);
+                    });
+                    view.sight_detail_vehicles_input.update(cx, |input, cx| {
+                        input.set_value(init_vehicles, window, cx);
+                    });
+                    view.sight_detail_session = Some(session);
+                    view.sight_detail_sheet
+                        .update(cx, |d, cx| d.open(window, cx));
+                    cx.notify();
+                }
+                Err(err) => {
+                    on_toast(format_core_error(&err).into(), window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn save_sight_detail_scope(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let vehicles_raw = self
+            .sight_detail_vehicles_input
+            .read(cx)
+            .value()
+            .to_string();
+        let Some(sess) = self.sight_detail_session.as_mut() else {
+            return;
+        };
+        if sess.saving || sess.details.has_subdir_layout {
+            return;
+        }
+        let Some(next_scope) = sess.resolve_scope(&vehicles_raw) else {
+            return;
+        };
+        let sight_id = sess.sight_id.clone();
+        let display_name = sess.display_name.clone();
+        let auto_add = sess.edit_all_tanks && sess.auto_add_match_exp_class;
+        sess.saving = true;
+        cx.notify();
+
+        let core = self.store.read(cx).core_handle();
+        let store = self.store.clone();
+        let on_toast = Rc::clone(&self.callbacks.on_toast);
+
+        cx.spawn_in(window, async move |weak, cx| {
+            let (res, snap) =
+                cx.background_executor()
+                    .spawn(async move {
+                        update_sight_scope_on_core(&core, &sight_id, next_scope, auto_add)
+                    })
+                    .await;
+
+            let _ = weak.update_in(cx, |view, window, cx| {
+                store.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+                match res {
+                    Ok(_) => {
+                        view.sight_detail_session = None;
+                        view.sight_detail_sheet
+                            .update(cx, |d, cx| d.close(window, cx));
+                        on_toast(
+                            rust_i18n::t!("manage.sight_detail.saved_toast", name = display_name)
+                                .into_owned()
+                                .into(),
+                            window,
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        if let Some(s) = view.sight_detail_session.as_mut() {
+                            s.saving = false;
+                        }
+                        on_toast(format_core_error(&err).into(), window, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn patch_sight_detail_match(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(sess) = self.sight_detail_session.as_mut() else {
+            return;
+        };
+        if sess.saving || sess.details.has_subdir_layout {
+            return;
+        }
+        let sight_id = sess.sight_id.clone();
+        sess.saving = true;
+        cx.notify();
+
+        let core = self.store.read(cx).core_handle();
+        let store = self.store.clone();
+        let on_toast = Rc::clone(&self.callbacks.on_toast);
+
+        cx.spawn_in(window, async move |weak, cx| {
+            let (res, snap) = cx
+                .background_executor()
+                .spawn(async move { patch_sight_match_exp_class_on_core(&core, &sight_id) })
+                .await;
+
+            let _ = weak.update_in(cx, |view, window, cx| {
+                store.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+                match res {
+                    Ok((patch_report, _)) => {
+                        if let Some(s) = view.sight_detail_session.as_mut() {
+                            s.saving = false;
+                            s.byte_size = patch_report.total_bytes;
+                            s.details.missing_match_exp_class_count = 0;
+                            s.auto_add_match_exp_class = false;
+                        }
+                        let msg = if patch_report.patched_files > 0 {
+                            rust_i18n::t!(
+                                "manage.sight_detail.patched_toast",
+                                count = patch_report.patched_files
+                            )
+                            .into_owned()
+                        } else {
+                            rust_i18n::t!("manage.sight_detail.already_valid_toast").into_owned()
+                        };
+                        on_toast(msg.into(), window, cx);
+                    }
+                    Err(err) => {
+                        if let Some(s) = view.sight_detail_session.as_mut() {
+                            s.saving = false;
+                        }
+                        on_toast(format_core_error(&err).into(), window, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn clear_sound_drag(&mut self) {
@@ -979,14 +1184,15 @@ impl ManageView {
     }
 
     /// Sights Card: ONLY clean real fields (display name, single `.blk` filename when
-    /// applicable, byte size, reveal, delete, switch — no `.blk` file count or scope/vehicle
-    /// badges).
+    /// applicable, byte size, details, reveal, delete, switch — no `.blk` file count or
+    /// scope/vehicle badges). Clicking the header or details button opens the scoped Sight Detail
+    /// `SideSheet`.
     fn render_sight_card(
         &self,
         item: &SightViewItem,
         state: CardInteractionState,
         window: &Window,
-        cx: &App,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
         let rec = &item.record;
 
@@ -1005,24 +1211,112 @@ impl ManageView {
             .into_any_element(),
         ];
 
-        let controls = self.render_card_controls(
-            ModKind::Sight,
-            &rec.id,
-            &rec.display_name,
-            item.enabled,
-            state,
-        );
+        let weak_btn = cx.entity().downgrade();
+        let rec_for_btn = rec.clone();
+        let details_tip = rust_i18n::t!("manage.sight_details_action").into_owned();
+        let details_a11y =
+            rust_i18n::t!("manage.sight_details_btn_label", name = rec.display_name).into_owned();
+        let controls = div()
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .flex_shrink_0()
+            .child(Tooltip::plain(
+                SharedString::from(format!("tip-sight-detail-{}", rec.id)),
+                IconButton::standard(
+                    SharedString::from(format!("sight-detail-btn-{}", rec.id)),
+                    details_a11y,
+                    symbol_icon(Symbol::TUNE),
+                )
+                .size(ControlSize::ExtraSmall)
+                .on_activate(move |window, cx| {
+                    let _ = weak_btn.update(cx, |view, cx| {
+                        view.open_sight_detail(rec_for_btn.clone(), window, cx);
+                    });
+                }),
+                details_tip,
+            ))
+            .child(self.render_card_controls(
+                ModKind::Sight,
+                &rec.id,
+                &rec.display_name,
+                item.enabled,
+                state,
+            ));
 
-        self.render_grid_card(
-            SharedString::from(format!("sight-card-{}", rec.id)),
-            rec.display_name.clone(),
-            blk_subtitle,
-            badges,
-            controls,
-            item.enabled,
-            window,
-            cx,
-        )
+        let weak_hdr = cx.entity().downgrade();
+        let rec_for_hdr = rec.clone();
+        let card_id = SharedString::from(format!("sight-card-{}", rec.id));
+        let card_bg = card_container_color(item.enabled, window, cx);
+        let subtitle_id = SharedString::from(format!("{card_id}-subtitle"));
+        let badge_row = div()
+            .flex()
+            .items_center()
+            .flex_nowrap()
+            .gap(px(6.))
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .children(badges);
+
+        Card::elevated(card_id)
+            .shape(CornerRole::Large.shape())
+            .content_padding(LogicalEdges::all(16.))
+            .gap(px(0.))
+            .colors(CardColors {
+                container: Some(card_bg),
+                ..CardColors::default()
+            })
+            .child(
+                div()
+                    .w_full()
+                    .h(px(GRID_CARD_INNER_HEIGHT_PX))
+                    .flex()
+                    .flex_col()
+                    .justify_between()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("sight-card-{}-header", rec.id)))
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .min_w_0()
+                            .cursor_pointer()
+                            .on_click(move |_, window, cx| {
+                                let _ = weak_hdr.update(cx, |view, cx| {
+                                    view.open_sight_detail(rec_for_hdr.clone(), window, cx);
+                                });
+                            })
+                            .child(
+                                Text::title_small(rec.display_name.clone())
+                                    .color(ColorRole::OnSurface)
+                                    .truncate_to_container(),
+                            )
+                            .when_some(blk_subtitle, |col, sub| {
+                                col.child(
+                                    Text::label_medium(sub)
+                                        .id(subtitle_id)
+                                        .monospace(true)
+                                        .color(ColorRole::OnSurfaceVariant)
+                                        .truncate_to_container(),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .min_w_0()
+                            .child(badge_row)
+                            .child(controls),
+                    ),
+            )
+            .into_any_element()
     }
 
     /// Localization Card: ONLY clean real fields (display name, real paradigm badge, byte size,
@@ -1735,8 +2029,108 @@ impl Render for ManageView {
                     .child(content_area),
             );
 
+        let sight_detail_locked = game_running
+            && self.sight_detail_session.as_ref().is_some_and(|sess| {
+                active_snap
+                    .sights
+                    .items
+                    .iter()
+                    .any(|item| item.enabled && item.record.id == sess.sight_id)
+            });
+
+        let weak_detail = cx.entity().downgrade();
+        let detail_reveal_cb = Rc::clone(&self.callbacks.on_reveal_mod);
+        let detail_sight_id = self
+            .sight_detail_session
+            .as_ref()
+            .map(|s| s.sight_id.clone());
+        let sight_detail_callbacks = SightDetailCallbacks {
+            on_set_all_tanks: {
+                let weak = weak_detail.clone();
+                Rc::new(move |all_tanks, _, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        if let Some(sess) = view.sight_detail_session.as_mut() {
+                            sess.edit_all_tanks = all_tanks;
+                            cx.notify();
+                        }
+                    });
+                })
+            },
+            on_toggle_auto_match: {
+                let weak = weak_detail.clone();
+                Rc::new(move |checked, _, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        if let Some(sess) = view.sight_detail_session.as_mut() {
+                            sess.auto_add_match_exp_class = checked;
+                            cx.notify();
+                        }
+                    });
+                })
+            },
+            on_patch_match_now: {
+                let weak = weak_detail.clone();
+                Rc::new(move |window, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        view.patch_sight_detail_match(window, cx);
+                    });
+                })
+            },
+            on_save_scope: {
+                let weak = weak_detail.clone();
+                Rc::new(move |window, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        view.save_sight_detail_scope(window, cx);
+                    });
+                })
+            },
+            on_reveal: Rc::new(move |window, cx| {
+                if let Some(id) = detail_sight_id.clone() {
+                    detail_reveal_cb(ModKind::Sight, id, window, cx);
+                }
+            }),
+            on_close: {
+                let weak = weak_detail.clone();
+                Rc::new(move |window, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        view.sight_detail_session = None;
+                        view.sight_detail_sheet
+                            .update(cx, |d, cx| d.close(window, cx));
+                        cx.notify();
+                    });
+                })
+            },
+            on_closed: {
+                let weak = weak_detail;
+                Rc::new(move |_, _, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        if view
+                            .sight_detail_session
+                            .as_ref()
+                            .is_some_and(|s| !s.saving)
+                        {
+                            view.sight_detail_session = None;
+                            cx.notify();
+                        }
+                    });
+                })
+            },
+        };
+
+        let sight_detail_sheet = render_sight_detail_sheet(
+            &self.sight_detail_sheet,
+            self.sight_detail_session.as_ref(),
+            sight_detail_locked,
+            &self.sight_detail_search_input,
+            &self.sight_detail_vehicles_input,
+            &self.sight_detail_scroll,
+            sight_detail_callbacks,
+            window,
+            cx,
+        );
+
         div()
             .size_full()
+            .relative()
             .flex()
             .flex_col()
             .min_h_0()
@@ -1771,6 +2165,7 @@ impl Render for ManageView {
                     .child(scroll_body)
                     .child(Scrollbar::vertical("manage-scrollbar", &self.scroll)),
             )
+            .child(sight_detail_sheet)
     }
 }
 

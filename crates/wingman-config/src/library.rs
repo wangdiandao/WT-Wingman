@@ -91,6 +91,9 @@ pub struct SightRecord {
     pub blk_files: Vec<String>,
     /// Target scope (`all_tanks` or specific vehicle IDs).
     pub scope: SightScope,
+    /// `true` when imported with original `UserSights/<target>/` subdirectories preserved verbatim.
+    #[serde(default)]
+    pub has_usersights_structure: bool,
 }
 
 /// Community localization packaging paradigm detected on import.
@@ -273,6 +276,11 @@ impl ModLibrary {
     /// Gets a sight record by `id`.
     pub fn get_sight(&self, id: &str) -> Option<&SightRecord> {
         self.sights.iter().find(|r| r.id == id)
+    }
+
+    /// Gets a mutable sight record by `id`.
+    pub fn get_sight_mut(&mut self, id: &str) -> Option<&mut SightRecord> {
+        self.sights.iter_mut().find(|r| r.id == id)
     }
 
     /// Inserts or updates a localization mod record by `id`.

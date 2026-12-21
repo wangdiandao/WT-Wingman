@@ -25,9 +25,10 @@ pub use encoding::{
 pub use error::BlkError;
 pub use parser::{parse_blk, parse_blk_bytes};
 pub use patcher::{
-    ConfigSwitches, patch_block_bool, patch_config_blk, patch_debug_test_localization,
-    patch_hangar_blk, patch_localization_blk_tables, patch_root_string, patch_sound_enable_mod,
-    read_config_switches, read_root_string, remove_root_key,
+    ConfigSwitches, STANDARD_GROUND_MATCH_EXP_CLASSES, ensure_sight_match_exp_class,
+    patch_block_bool, patch_config_blk, patch_debug_test_localization, patch_hangar_blk,
+    patch_localization_blk_tables, patch_root_string, patch_sound_enable_mod, read_config_switches,
+    read_root_string, remove_root_key,
 };
 pub use sight::{
     SightCircle, SightColor, SightDistanceMark, SightGeometry, SightHorRangeMark, SightLine,

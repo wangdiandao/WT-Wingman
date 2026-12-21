@@ -16,6 +16,7 @@ use wingman_loc::{
 
 use crate::archive::{ExtractBudget, ExtractedSource, extract_source};
 use crate::error::ModsError;
+use crate::sight::{normalize_sight_scope, patch_sight_dir_match_exp_class};
 use crate::sniff::{
     ImportVariant, ModKind, SniffOutcome, SniffWarning, VariantMetadata,
     collect_hangar_payload_files, collect_mission_payload_files, sniff_extracted,
@@ -35,6 +36,11 @@ pub struct ImportOptions {
     /// Optional sight scope override (e.g. binding a bare sight `.blk` to specific vehicles).
     #[serde(default)]
     pub sight_scope_override: Option<SightScope>,
+    /// When `true` and importing a bare sight `.blk` targeting [`SightScope::AllTanks`],
+    /// automatically injects standard ground `matchExpClass` entries into `.blk` files lacking
+    /// them so War Thunder surfaces the sight under `UserSights/all_tanks/`.
+    #[serde(default)]
+    pub auto_add_match_exp_class: bool,
     /// Optional official `<WT_ROOT>/lang/` directory used to extract minimal diffs for Paradigm B/C/D
     /// localization packs.
     #[serde(default)]
@@ -255,24 +261,49 @@ pub fn import_from_path_with_budget(
                 let id =
                     generate_unique_mod_id("sight", &display_name, existing_sight_ids(library));
                 let dest_dir = data_paths.sights_dir().join(&id);
-                let byte_size = copy_sight_variant(
+                let mut byte_size = copy_sight_variant(
                     &extracted,
                     &variant.relative_root,
                     *has_usersights_structure,
                     &dest_dir,
                 )?;
-                let scope = options
-                    .sight_scope_override
-                    .clone()
-                    .unwrap_or_else(|| suggested_scope.clone());
+                let scope = if *has_usersights_structure {
+                    suggested_scope.clone()
+                } else {
+                    normalize_sight_scope(
+                        options
+                            .sight_scope_override
+                            .clone()
+                            .unwrap_or_else(|| suggested_scope.clone()),
+                    )
+                };
+                if !*has_usersights_structure
+                    && scope == SightScope::AllTanks
+                    && options.auto_add_match_exp_class
+                {
+                    let patched = patch_sight_dir_match_exp_class(&dest_dir)?;
+                    byte_size = patched.total_bytes;
+                }
+                let stored_blk_files = if *has_usersights_structure {
+                    blk_files.clone()
+                } else {
+                    let mut names: Vec<String> = blk_files
+                        .iter()
+                        .map(|p| p.rsplit('/').next().unwrap_or(p).to_owned())
+                        .collect();
+                    names.sort_by_key(|s| s.to_ascii_lowercase());
+                    names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+                    names
+                };
                 let rec = SightRecord {
                     id,
                     display_name,
                     stored_path: dest_dir,
                     byte_size,
                     imported_at,
-                    blk_files: blk_files.clone(),
+                    blk_files: stored_blk_files,
                     scope,
+                    has_usersights_structure: *has_usersights_structure,
                 };
                 library.upsert_sight(rec.clone());
                 ImportedMod::Sight(rec)

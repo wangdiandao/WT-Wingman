@@ -26,6 +26,7 @@ pub use wingman_config::{
 pub use wingman_game::{ConfigBlkStatus, DetectedInstallation, UserSightsLocation};
 pub use wingman_mods::{
     ArchiveFormat, BankConflict, EffectiveBankEntry, ImportPlan, ImportReport, ImportVariant,
-    ImportedMod, IncompleteReason, ModKind, ReconcileReport, RejectedReason, SniffOutcome,
-    SniffResult, SniffWarning, UnsupportedKind, VariantMetadata,
+    ImportedMod, IncompleteReason, ModKind, ReconcileReport, RejectedReason, SightDetails,
+    SightPatchReport, SniffOutcome, SniffResult, SniffWarning, UnsupportedKind, VariantMetadata,
+    normalize_sight_scope,
 };
