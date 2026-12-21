@@ -2415,83 +2415,112 @@ fn manage_grid_cards_have_uniform_fixed_height_and_loc_keeps_stable_order(cx: &m
         cx.new(|cx| AppShell::new(store_for_window, window, cx))
     });
 
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        window.click("sidebar-item-manage", cx);
-        window.render_frame(cx);
+    let (left_id, left_before, right_id, right_before) = cx
+        .update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("sidebar-item-manage", cx);
+            window.render_frame(cx);
 
-        // 1. Skins: short vs long cards have 100% identical height
-        let skin1_h = window
-            .find(SharedString::from(format!("skin-card-{s1_id}")))
-            .bounds()
-            .size
-            .height;
-        let skin2_h = window
-            .find(SharedString::from(format!("skin-card-{s2_id}")))
-            .bounds()
-            .size
-            .height;
-        assert_eq!(
-            skin1_h, skin2_h,
-            "Skin cards with different metadata lengths must have identical height"
-        );
+            // 1. Skins: short vs long cards have 100% identical height
+            let skin1_h = window
+                .find(SharedString::from(format!("skin-card-{s1_id}")))
+                .bounds()
+                .size
+                .height;
+            let skin2_h = window
+                .find(SharedString::from(format!("skin-card-{s2_id}")))
+                .bounds()
+                .size
+                .height;
+            assert_eq!(
+                skin1_h, skin2_h,
+                "Skin cards with different metadata lengths must have identical height"
+            );
 
-        // 2. Hangars: minimal vs multi-badge custom-content cards have identical height (matching Skins!)
-        window.click((ElementId::from("manage-category-group"), "hangars"), cx);
-        window.render_frame(cx);
-        let hangar1_h = window
-            .find(SharedString::from(format!("hangar-card-{h1_id}")))
-            .bounds()
-            .size
-            .height;
-        let hangar2_h = window
-            .find(SharedString::from(format!("hangar-card-{h2_id}")))
-            .bounds()
-            .size
-            .height;
-        assert_eq!(
-            hangar1_h, hangar2_h,
-            "Hangar cards with different badge counts must have identical height"
-        );
-        assert_eq!(
-            hangar1_h, skin1_h,
-            "All grid card categories must share the exact same uniform fixed height"
-        );
+            // 2. Hangars: minimal vs multi-badge custom-content cards have identical height (matching Skins!)
+            window.click((ElementId::from("manage-category-group"), "hangars"), cx);
+            window.render_frame(cx);
+            let hangar1_h = window
+                .find(SharedString::from(format!("hangar-card-{h1_id}")))
+                .bounds()
+                .size
+                .height;
+            let hangar2_h = window
+                .find(SharedString::from(format!("hangar-card-{h2_id}")))
+                .bounds()
+                .size
+                .height;
+            assert_eq!(
+                hangar1_h, hangar2_h,
+                "Hangar cards with different badge counts must have identical height"
+            );
+            assert_eq!(
+                hangar1_h, skin1_h,
+                "All grid card categories must share the exact same uniform fixed height"
+            );
 
-        // 3. Skins: toggling 2nd skin card ON keeps its exact in-place slot (no jumping left/up),
-        //    and Manage -> Localization opens the direct CSV workspace (no legacy pack cards).
-        window.click((ElementId::from("manage-category-group"), "skins"), cx);
-        window.render_frame(cx);
-        let s1_before = window
-            .find(SharedString::from(format!("skin-card-{s1_id}")))
-            .bounds();
-        let s2_before = window
-            .find(SharedString::from(format!("skin-card-{s2_id}")))
-            .bounds();
-        assert!(s2_before.origin.x > s1_before.origin.x);
-        window.click(SharedString::from(format!("mod-switch-{s2_id}")), cx);
-        window.render_frame(cx);
-    })
-    .unwrap();
+            // 3. Skins: toggling the visually 2nd skin card ON keeps its exact in-place slot (no
+            //    jumping left/up), regardless of whether imports crossed a 1-second `imported_at`
+            //    boundary under default `ImportedDesc` sort.
+            window.click((ElementId::from("manage-category-group"), "skins"), cx);
+            window.render_frame(cx);
+            let s1_before = window
+                .find(SharedString::from(format!("skin-card-{s1_id}")))
+                .bounds();
+            let s2_before = window
+                .find(SharedString::from(format!("skin-card-{s2_id}")))
+                .bounds();
+            assert_ne!(
+                s1_before.origin.x, s2_before.origin.x,
+                "expected two skin cards to occupy distinct columns in row 0"
+            );
+            let (left_id, left_before, right_id, right_before) =
+                if s2_before.origin.x > s1_before.origin.x {
+                    (s1_id.clone(), s1_before, s2_id.clone(), s2_before)
+                } else {
+                    (s2_id.clone(), s2_before, s1_id.clone(), s1_before)
+                };
+            window.click(SharedString::from(format!("mod-switch-{right_id}")), cx);
+            window.render_frame(cx);
+            (left_id, left_before, right_id, right_before)
+        })
+        .unwrap();
     cx.run_until_parked();
 
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         let snap = store.read(cx).manage_snapshot().clone();
         assert_eq!(snap.skins.items[0].record.id, s1_id);
-        assert!(!snap.skins.items[0].enabled);
         assert_eq!(snap.skins.items[1].record.id, s2_id);
-        assert!(snap.skins.items[1].enabled);
+        let left_item = snap
+            .skins
+            .items
+            .iter()
+            .find(|i| i.record.id == left_id)
+            .unwrap();
+        let right_item = snap
+            .skins
+            .items
+            .iter()
+            .find(|i| i.record.id == right_id)
+            .unwrap();
+        assert!(!left_item.enabled);
+        assert!(right_item.enabled);
 
-        let s1_after = window
-            .find(SharedString::from(format!("skin-card-{s1_id}")))
+        let left_after = window
+            .find(SharedString::from(format!("skin-card-{left_id}")))
             .bounds();
-        let s2_after = window
-            .find(SharedString::from(format!("skin-card-{s2_id}")))
+        let right_after = window
+            .find(SharedString::from(format!("skin-card-{right_id}")))
             .bounds();
         assert!(
-            s2_after.origin.x > s1_after.origin.x,
+            right_after.origin.x > left_after.origin.x,
             "toggling 2nd skin card ON must keep it in its exact in-place slot (not jump left/up ahead of 1st card)"
+        );
+        assert_eq!(
+            (left_after.origin, right_after.origin),
+            (left_before.origin, right_before.origin),
+            "toggling 2nd skin card ON must not shift either card's grid coordinates"
         );
 
         // Switching to Localization renders direct CSV empty state (no legacy loc-card-* grid).
@@ -4723,7 +4752,7 @@ fn home_settings_and_manage_pages_scroll_vertically_on_wheel(cx: &mut TestAppCon
     let paths = DataPaths::from_root(temp.path().join("WT-Wingman-Data"));
     let initial_store = open_idle_store(paths);
 
-    let (store, first_skin_id) = cx.update(|cx| {
+    let (store, top_skin_id) = cx.update(|cx| {
         gpui_material::init(build_theme(WindowAppearance::Light), cx);
         wingman_editor::init(cx);
         set_reduce_motion_preference(ReduceMotionPreference::Reduce, cx);
@@ -4750,7 +4779,6 @@ fn home_settings_and_manage_pages_scroll_vertically_on_wheel(cx: &mut TestAppCon
             enable_in_active_playset: true,
             ..Default::default()
         };
-        let mut first_id = String::new();
         let mut last_snap = None;
         for dir in &skin_dirs {
             let (res, snap) = commit_import_on_core(
@@ -4759,16 +4787,34 @@ fn home_settings_and_manage_pages_scroll_vertically_on_wheel(cx: &mut TestAppCon
                 vec![],
                 enable_opts.clone(),
             );
-            let id = res.unwrap().import_report.imported[0].id().to_owned();
-            if first_id.is_empty() {
-                first_id = id;
-            }
+            res.unwrap();
             last_snap = Some(snap);
         }
-        if let Some(snap) = last_snap {
-            entity.update(cx, |s, cx| s.apply_snapshot(snap, cx));
-        }
-        (entity, first_id)
+        let snap = last_snap.expect("expected 10 imported skins");
+        // Default Manage sort is `SortOrder::ImportedDesc` (`imported_at DESC`, then lowercase
+        // display_name ASC). Derive the top-row card ID from actual timestamps so crossing a
+        // 1-second wall-clock boundary mid-loop never virtualizes the queried card out of row 0.
+        let top_skin_id = snap
+            .skins
+            .items
+            .iter()
+            .min_by(|a, b| {
+                b.record
+                    .imported_at
+                    .cmp(&a.record.imported_at)
+                    .then_with(|| {
+                        a.record
+                            .display_name
+                            .to_lowercase()
+                            .cmp(&b.record.display_name.to_lowercase())
+                    })
+            })
+            .expect("expected imported skin items")
+            .record
+            .id
+            .clone();
+        entity.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+        (entity, top_skin_id)
     });
 
     // Use a short window (1000x520) so Home, Settings, and Manage all overflow vertically.
@@ -4835,8 +4881,8 @@ fn home_settings_and_manage_pages_scroll_vertically_on_wheel(cx: &mut TestAppCon
         // 3. Manage (Skins / non-Localization tabs) scrolls on mouse wheel and constrains its viewport.
         window.click("sidebar-item-manage", cx);
         window.render_frame(cx);
-        let first_card_id = SharedString::from(format!("skin-card-{first_skin_id}"));
-        let card_before = window.find(first_card_id.clone()).bounds();
+        let top_card_id = SharedString::from(format!("skin-card-{top_skin_id}"));
+        let card_before = window.find(top_card_id.clone()).bounds();
         window.dispatch_event(
             ScrollEvent {
                 position: point(px(600.), px(300.)),
@@ -4848,7 +4894,7 @@ fn home_settings_and_manage_pages_scroll_vertically_on_wheel(cx: &mut TestAppCon
             cx,
         );
         window.render_frame(cx);
-        let card_after = window.find(first_card_id.clone()).bounds();
+        let card_after = window.find(top_card_id.clone()).bounds();
         assert!(
             card_after.origin.y < card_before.origin.y - px(50.),
             "Manage Skins page must scroll vertically on wheel: before={:?}, after={:?}",
@@ -4861,7 +4907,7 @@ fn home_settings_and_manage_pages_scroll_vertically_on_wheel(cx: &mut TestAppCon
         window.render_frame(cx);
         window.click((ElementId::from("manage-category-group"), "skins"), cx);
         window.render_frame(cx);
-        let card_reset = window.find(first_card_id).bounds();
+        let card_reset = window.find(top_card_id).bounds();
         assert_eq!(
             card_reset.origin.y, card_before.origin.y,
             "Switching Manage category must reset scroll offset back to top"
