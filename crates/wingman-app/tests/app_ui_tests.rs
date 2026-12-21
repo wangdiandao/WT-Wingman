@@ -5647,12 +5647,15 @@ fn import_sheet_renders_preview_sight_canvas_toggle_and_replaces_existing_mod(
             "expected illumination toggle to update session"
         );
 
-        // Switch segmented toggle to Screenshot -> renders read-only PreviewPane + Lightbox trigger
+        // Switch segmented toggle to Preview (`预览图`) -> renders read-only PreviewPane + Lightbox trigger
+        let import_switcher_bounds = window.find("import-preview-mode-toggle").bounds();
+        assert!(
+            f32::from(import_switcher_bounds.size.width) < 240.0,
+            "ImportSheet Preview/Sight switcher must stay compact fit-content; got {:?}",
+            import_switcher_bounds.size.width
+        );
         window.click(
-            (
-                ElementId::from("import-preview-mode-screenshot"),
-                "activate",
-            ),
+            (ElementId::from("import-preview-mode-toggle"), "screenshot"),
             cx,
         );
         window.render_frame(cx);
@@ -5784,13 +5787,41 @@ fn manage_vertical_cards_favorite_sight_stacked_lightbox_and_optimistic_sound_sw
         );
         let sound_id = r_sound.unwrap().import_report.imported[0].id().to_owned();
 
-        let (r_sight, snap) = commit_import_on_core(
+        let (r_sight, _) = commit_import_on_core(
             &core,
             &sniff_on_core(&core, &sight_dir).unwrap(),
             vec![],
             opts,
         );
         let sight_id = r_sight.unwrap().import_report.imported[0].id().to_owned();
+        // Attach a valid 80x100 (exact 4:5) 24-bit BMP preview cover to the Skin so both Card and SideSheet render populated 4:5 frames
+        let (bmp_w, bmp_h): (u32, u32) = (80, 100);
+        let pixel_bytes = bmp_w * bmp_h * 3;
+        let file_size = 54 + pixel_bytes;
+        let mut sample_bmp = Vec::with_capacity(file_size as usize);
+        sample_bmp.extend_from_slice(b"BM");
+        sample_bmp.extend_from_slice(&file_size.to_le_bytes());
+        sample_bmp.extend_from_slice(&0u32.to_le_bytes());
+        sample_bmp.extend_from_slice(&54u32.to_le_bytes());
+        sample_bmp.extend_from_slice(&40u32.to_le_bytes());
+        sample_bmp.extend_from_slice(&bmp_w.to_le_bytes());
+        sample_bmp.extend_from_slice(&bmp_h.to_le_bytes());
+        sample_bmp.extend_from_slice(&1u16.to_le_bytes());
+        sample_bmp.extend_from_slice(&24u16.to_le_bytes());
+        sample_bmp.extend_from_slice(&0u32.to_le_bytes());
+        sample_bmp.extend_from_slice(&pixel_bytes.to_le_bytes());
+        sample_bmp.extend_from_slice(&2835u32.to_le_bytes());
+        sample_bmp.extend_from_slice(&2835u32.to_le_bytes());
+        sample_bmp.extend_from_slice(&0u32.to_le_bytes());
+        sample_bmp.extend_from_slice(&0u32.to_le_bytes());
+        sample_bmp.resize(file_size as usize, 0x42);
+        let (r_prev, snap) = wingman_app::store::set_mod_preview_bytes_on_core(
+            &core,
+            ModKind::Skin,
+            &skin_id,
+            &sample_bmp,
+        );
+        r_prev.unwrap();
         entity.update(cx, |s, cx| s.apply_snapshot(snap, cx));
         (entity, skin_id, sound_id, sight_id)
     });
@@ -5821,6 +5852,8 @@ fn manage_vertical_cards_favorite_sight_stacked_lightbox_and_optimistic_sound_sw
     .unwrap();
     cx.run_until_parked();
 
+    let card_preview_ratio = std::rc::Rc::new(std::cell::Cell::new(0.0f32));
+    let card_preview_ratio_write = std::rc::Rc::clone(&card_preview_ratio);
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert!(
@@ -5844,13 +5877,15 @@ fn manage_vertical_cards_favorite_sight_stacked_lightbox_and_optimistic_sound_sw
             "WT Live portrait poster card must be taller than wide; got {:?}",
             card_bounds.size
         );
-        let preview_ratio = f32::from(preview_bounds.size.width) / f32::from(preview_bounds.size.height);
+        let preview_ratio =
+            f32::from(preview_bounds.size.width) / f32::from(preview_bounds.size.height);
         assert!(
-            (preview_ratio - 0.80).abs() <= 0.02,
-            "WT Live poster card preview must match SideSheet exact 4:5 (0.80) ratio; got {:.3} ({:?})",
+            (preview_ratio - 0.80).abs() < 0.015,
+            "WT Live poster card preview must have exact 4:5 (0.80) ratio; got {:.4} ({:?})",
             preview_ratio,
             preview_bounds.size
         );
+        card_preview_ratio_write.set(preview_ratio);
         window.click(SharedString::from(format!("skin-card-{skin_id}-open")), cx);
         window.render_frame(cx);
     })
@@ -5860,6 +5895,22 @@ fn manage_vertical_cards_favorite_sight_stacked_lightbox_and_optimistic_sound_sw
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert!(window.try_find("wingman-skin-detail-sheet").is_some());
+        let sheet_preview_bounds = window.find("skin-detail-preview-frame").bounds();
+        let sheet_ratio = f32::from(sheet_preview_bounds.size.width)
+            / f32::from(sheet_preview_bounds.size.height);
+        let card_ratio = card_preview_ratio.get();
+        assert!(
+            (sheet_ratio - 0.80).abs() < 0.015,
+            "SideSheet preview frame must have exact 4:5 (0.80) ratio; got {:.4} ({:?})",
+            sheet_ratio,
+            sheet_preview_bounds.size
+        );
+        assert!(
+            (card_ratio - sheet_ratio).abs() < 0.01,
+            "Grid card preview ratio ({:.4}) and SideSheet preview ratio ({:.4}) must match within 0.01",
+            card_ratio,
+            sheet_ratio
+        );
         for el in window.elements() {
             for txt in [el.label(), el.value()].into_iter().flatten() {
                 assert!(
@@ -5934,7 +5985,13 @@ fn manage_vertical_cards_favorite_sight_stacked_lightbox_and_optimistic_sound_sw
             window.try_find("wingman-sight-detail-sheet").is_some(),
             "Sight Detail SideSheet must open immediately without waiting on disk I/O"
         );
-        // No cover yet -> defaults to Sight (Reticle) tab
+        // No cover yet -> defaults to Sight (Reticle) tab, and top switcher stays compact fit-content
+        let sight_switcher_bounds = window.find("sight-detail-preview-mode").bounds();
+        assert!(
+            f32::from(sight_switcher_bounds.size.width) < 240.0,
+            "SightDetailSheet Preview/Sight switcher must stay compact fit-content; got {:?}",
+            sight_switcher_bounds.size.width
+        );
         assert!(
             window
                 .try_find("sight-detail-canvas-canvas-frame")

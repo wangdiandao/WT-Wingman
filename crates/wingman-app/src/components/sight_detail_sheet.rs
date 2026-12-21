@@ -322,8 +322,8 @@ pub fn render_sight_detail_sheet(
     .edge(SheetEdge::End)
     .mode(SheetMode::Modal)
     .placement(SheetPlacement::Docked)
-    .extent(px(424.))
-    .max_width(px(440.))
+    .extent(px(432.))
+    .max_width(px(448.))
     .show_close(true)
     .footer(footer)
     .on_closed(move |reason, window, cx| on_closed(reason, window, cx))
@@ -367,8 +367,8 @@ fn render_body(
             ),
         ],
     )
-    .size(ControlSize::Small)
-    .width(ButtonGroupWidth::Fill)
+    .size(ControlSize::ExtraSmall)
+    .width(ButtonGroupWidth::FitContent)
     .sliding_indicator(true)
     .selection(
         ButtonGroupSelection::SingleRequired,
@@ -415,8 +415,7 @@ fn render_body(
         .flex()
         .flex_col()
         .gap(px(14.))
-        .px(px(20.))
-        .py(px(12.))
+        .py(px(8.))
         .child(render_detail_header_bar(
             "sight-detail",
             meta,
@@ -425,12 +424,14 @@ fn render_body(
             cx,
         ))
         .child(
-            div()
-                .w_full()
-                .p(px(3.))
-                .rounded_full()
-                .bg(role_color(ColorRole::SurfaceContainerHigh, window, cx))
-                .child(preview_switcher),
+            div().w_full().flex().items_center().justify_start().child(
+                div()
+                    .flex_none()
+                    .p(px(3.))
+                    .rounded_full()
+                    .bg(role_color(ColorRole::SurfaceContainerHigh, window, cx))
+                    .child(preview_switcher),
+            ),
         )
         .child(active_preview_el);
 

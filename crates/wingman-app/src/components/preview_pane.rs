@@ -1,8 +1,9 @@
 //! Unified `4:5` portrait SideSheet preview image component, full-window Lightbox modal, and
 //! clipboard image extraction helper.
 //!
-//! Designed for WT-Wingman's `424px` SideSheets (`384px` inner content width) and WT Live's
-//! vertical poster culture, matching Manage's `4:5` (`280×350px`) portrait grid cards:
+//! Designed for WT-Wingman's `432px` SideSheets (`24px` built-in `Sheet` side padding -> exact
+//! `384px` inner content width) and WT Live's vertical poster culture, matching Manage's exact
+//! `4:5` portrait grid cards:
 //! - **Uniform `4:5` portrait frame**: every populated preview uses a strictly uniform `480px`
 //!   height (`384 × 480px` = exact `4:5`) with zero height jumping across items.
 //! - **Portrait & square covers** (`width / height <= 1.15`, or unknown dimensions): rendered
@@ -38,8 +39,9 @@ use crate::theme::role_color;
 /// full-bleed `Cover`) from landscape screenshot framing (`> 1.15`, `Contain` on subtle backing).
 pub const PREVIEW_LANDSCAPE_RATIO_THRESHOLD: f32 = 1.15;
 
-/// Strictly uniform `4:5` portrait frame height in pixels (`384 × 480px` inside a `424px`
-/// SideSheet with `20px` horizontal padding) applied to every populated SideSheet preview.
+/// Strictly uniform `4:5` portrait frame height in pixels (`384 × 480px` inside a `432px`
+/// SideSheet with `24px` built-in `Sheet` horizontal padding) applied to every populated SideSheet
+/// preview.
 pub const PREVIEW_FRAME_HEIGHT_PX: f32 = 480.0;
 
 /// Corner radius in pixels applied to the preview image frame.

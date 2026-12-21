@@ -153,8 +153,8 @@ pub fn render_skin_detail_sheet(
     .edge(SheetEdge::End)
     .mode(SheetMode::Modal)
     .placement(SheetPlacement::Docked)
-    .extent(px(424.))
-    .max_width(px(440.))
+    .extent(px(432.))
+    .max_width(px(448.))
     .show_close(true)
     .footer(footer)
     .on_closed(move |reason, window, cx| on_closed(reason, window, cx))
@@ -187,8 +187,7 @@ fn render_body(
         .flex()
         .flex_col()
         .gap(px(14.))
-        .px(px(20.))
-        .py(px(12.))
+        .py(px(8.))
         .child(render_detail_header_bar(
             "skin-detail",
             meta,

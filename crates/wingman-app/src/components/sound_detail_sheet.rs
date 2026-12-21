@@ -155,8 +155,8 @@ pub fn render_sound_detail_sheet(
     .edge(SheetEdge::End)
     .mode(SheetMode::Modal)
     .placement(SheetPlacement::Docked)
-    .extent(px(424.))
-    .max_width(px(440.))
+    .extent(px(432.))
+    .max_width(px(448.))
     .show_close(true)
     .footer(footer)
     .on_closed(move |reason, window, cx| on_closed(reason, window, cx))
@@ -199,8 +199,7 @@ fn render_sound_detail_body(
         .flex()
         .flex_col()
         .gap(px(14.))
-        .px(px(20.))
-        .py(px(12.))
+        .py(px(8.))
         .child(render_detail_header_bar(
             "sound-detail",
             meta,
@@ -551,13 +550,7 @@ pub fn render_effective_banks_sheet(
                 .cmp(&b.bank_name.to_ascii_lowercase())
         });
 
-        let mut col = div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(8.))
-            .px(px(20.))
-            .py(px(12.));
+        let mut col = div().w_full().flex().flex_col().gap(px(8.)).py(px(8.));
 
         for entry in entries {
             let winner_name = mod_names
@@ -652,8 +645,8 @@ pub fn render_effective_banks_sheet(
     .edge(SheetEdge::End)
     .mode(SheetMode::Modal)
     .placement(SheetPlacement::Docked)
-    .extent(px(424.))
-    .max_width(px(440.))
+    .extent(px(432.))
+    .max_width(px(448.))
     .show_close(true)
     .footer(footer)
 }

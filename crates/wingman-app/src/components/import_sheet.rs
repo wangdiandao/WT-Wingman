@@ -13,9 +13,9 @@ use gpui::{
 use gpui_base::TestSupportExt as _;
 use gpui_material::theme::ColorRole;
 use gpui_material::{
-    Banner, Button, Checkbox, CheckboxState, Chip, ControlSize, DialogCloseReason, DialogState,
-    Divider, Radio, Scrollbar, SemanticTone, Sheet, SheetEdge, SheetMode, SheetPlacement, Text,
-    TextField, TextFieldState,
+    Banner, Button, ButtonGroup, ButtonGroupItem, ButtonGroupSelection, ButtonGroupWidth, Checkbox,
+    CheckboxState, Chip, ControlSize, DialogCloseReason, DialogState, Divider, Radio, Scrollbar,
+    SemanticTone, Sheet, SheetEdge, SheetMode, SheetPlacement, Text, TextField, TextFieldState,
 };
 use gpui_material_symbols::Symbol;
 use wingman_core::{
@@ -441,8 +441,8 @@ pub fn render_import_sheet(
     .edge(SheetEdge::End)
     .mode(SheetMode::Modal)
     .placement(SheetPlacement::Docked)
-    .extent(px(424.))
-    .max_width(px(440.))
+    .extent(px(432.))
+    .max_width(px(448.))
     .show_close(true)
     .footer(footer)
     .on_closed(move |reason, window, cx| on_closed(reason, window, cx))
@@ -462,13 +462,7 @@ fn render_sheet_body(
     let kind_label = mod_kind_label(sess.kind);
     let all_selected = !sess.variants.is_empty() && sess.selected_ids.len() == sess.variants.len();
 
-    let mut content = div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .gap(px(14.))
-        .px(px(20.))
-        .py(px(12.));
+    let mut content = div().w_full().flex().flex_col().gap(px(14.)).py(px(8.));
 
     // Pre-import visual preview (live Sight Canvas reticle and/or bundled preview image)
     let sight_geom = (sess.kind == ModKind::Sight)
@@ -484,38 +478,50 @@ fn render_sheet_body(
             .gap(px(8.));
 
         if sight_geom.is_some() && preview_source.is_some() {
-            let on_screenshot = Rc::clone(&callbacks.on_set_preview_mode);
-            let on_reticle = Rc::clone(&callbacks.on_set_preview_mode);
+            let on_mode = Rc::clone(&callbacks.on_set_preview_mode);
+            let selected_id = match sess.preview_mode {
+                ImportPreviewMode::Screenshot => "screenshot",
+                ImportPreviewMode::Reticle => "reticle",
+            };
+            let mode_switcher = ButtonGroup::connected(
+                "import-preview-mode-toggle",
+                rust_i18n::t!("import_playset.preview_mode_screenshot").into_owned(),
+                [
+                    ButtonGroupItem::new(
+                        "screenshot",
+                        rust_i18n::t!("import_playset.preview_mode_screenshot").into_owned(),
+                    ),
+                    ButtonGroupItem::new(
+                        "reticle",
+                        rust_i18n::t!("import_playset.preview_mode_reticle").into_owned(),
+                    ),
+                ],
+            )
+            .size(ControlSize::ExtraSmall)
+            .width(ButtonGroupWidth::FitContent)
+            .sliding_indicator(true)
+            .selection(
+                ButtonGroupSelection::SingleRequired,
+                [SharedString::from(selected_id)],
+            )
+            .on_change(move |selection, window, cx| {
+                if let Some(first) = selection.into_iter().next() {
+                    match first.as_ref() {
+                        "screenshot" => on_mode(ImportPreviewMode::Screenshot, window, cx),
+                        "reticle" => on_mode(ImportPreviewMode::Reticle, window, cx),
+                        _ => {}
+                    }
+                }
+            });
             preview_block = preview_block.child(
-                div()
-                    .id("import-preview-mode-toggle")
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(
-                        Chip::filter(
-                            "import-preview-mode-screenshot",
-                            rust_i18n::t!("import_playset.preview_mode_screenshot").into_owned(),
-                        )
-                        .tonal(true)
-                        .selected(sess.preview_mode == ImportPreviewMode::Screenshot)
-                        .on_change(move |_, window, cx| {
-                            on_screenshot(ImportPreviewMode::Screenshot, window, cx);
-                        }),
-                    )
-                    .child(
-                        Chip::filter(
-                            "import-preview-mode-reticle",
-                            rust_i18n::t!("import_playset.preview_mode_reticle").into_owned(),
-                        )
-                        .tonal(true)
-                        .selected(sess.preview_mode == ImportPreviewMode::Reticle)
-                        .on_change(move |_, window, cx| {
-                            on_reticle(ImportPreviewMode::Reticle, window, cx);
-                        }),
-                    )
-                    .test_support(),
+                div().w_full().flex().items_center().justify_start().child(
+                    div()
+                        .flex_none()
+                        .p(px(3.))
+                        .rounded_full()
+                        .bg(role_color(ColorRole::SurfaceContainerHigh, window, cx))
+                        .child(mode_switcher),
+                ),
             );
         }
 
