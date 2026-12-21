@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo.png" width="128" height="128" alt="WT-Wingman Logo" />
+</p>
+
 <h1 align="center">WT-Wingman (战雷小帮手)</h1>
 
 <p align="center">

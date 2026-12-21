@@ -10,9 +10,9 @@ use std::time::Duration;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, AppContext, AsyncWindowContext, Bounds, Context, Entity, ExternalPaths, FocusHandle,
-    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, PathPromptOptions, Render,
-    ScrollHandle, SharedString, Styled, Subscription, Task, Window, WindowBounds, WindowOptions,
-    div, px, size,
+    InteractiveElement, IntoElement, KeyDownEvent, ObjectFit, ParentElement, PathPromptOptions,
+    Render, ScrollHandle, SharedString, Styled, StyledImage as _, Subscription, Task, Window,
+    WindowBounds, WindowOptions, div, img, px, size,
 };
 use gpui_material::foundation::{animate, current_material_theme, set_material_theme};
 use gpui_material::theme::{ColorRole, LogicalEdges, MotionKind, MotionSpeed};
@@ -38,7 +38,7 @@ use crate::features::home::HomeView;
 use crate::features::manage::{ManageCallbacks, ManageView};
 use crate::features::settings::{SettingsCallbacks, SettingsView};
 use crate::i18n::apply_locale;
-use crate::icons::{symbol_icon, symbol_icon_filled};
+use crate::icons::{brand_logo_image, symbol_icon, symbol_icon_filled};
 use crate::store::{
     AppStore, ManageCategory, SidebarRoute, adopt_missions_on_core, adopt_sights_on_core,
     adopt_skins_on_core, adopt_sounds_on_core, commit_import_on_core, format_core_error,
@@ -1553,18 +1553,10 @@ impl AppShell {
                 }),
             )
             .child(
-                div()
-                    .size(px(24.))
-                    .rounded(px(7.))
-                    .bg(role_color(ColorRole::Primary, window, cx))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        symbol_icon_filled(Symbol::SHIELD)
-                            .size(px(14.))
-                            .color_override(role_color(ColorRole::OnPrimary, window, cx)),
-                    ),
+                img(brand_logo_image())
+                    .id("wingman-brand-logo")
+                    .size(px(26.))
+                    .object_fit(ObjectFit::Contain),
             )
             .child(
                 Text::title_small(rust_i18n::t!("app.name").into_owned())
