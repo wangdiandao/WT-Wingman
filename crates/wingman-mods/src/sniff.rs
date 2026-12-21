@@ -9,10 +9,10 @@ use wingman_blk::{
 };
 pub use wingman_config::ModKind;
 use wingman_config::{LocParadigm, ModLibrary, SightScope, SoundDomainTag};
-use wingman_loc::{LocError, inspect_loc_directory};
+use wingman_loc::{DetectedLocPack, LocError, inspect_loc_directory};
 
 use crate::archive::{
-    ArchiveFormat, ExtractBudget, ExtractedFile, ExtractedSource, extract_source,
+    ArchiveFormat, ExtractBudget, ExtractedFile, ExtractedSource, extract_source_in_dir,
 };
 use crate::error::ModsError;
 use crate::preview::MAX_SNIFF_PREVIEW_BYTES;
@@ -236,8 +236,36 @@ pub fn sniff_path_with_budget(
     path: &Path,
     budget: ExtractBudget,
 ) -> Result<SniffResult, ModsError> {
-    let extracted = extract_source(path, budget)?;
-    Ok(sniff_extracted(&extracted))
+    let (_, sniffed) = sniff_path_staged(path, None, budget)?;
+    Ok(sniffed)
+}
+
+/// Extracts `path` (optionally inside `staging_parent` so extracted files live on the same volume
+/// as the managed library) and runs content-based sniffing, returning both the live
+/// [`ExtractedSource`] handle and its [`SniffResult`].
+///
+/// Callers can keep [`ExtractedSource`] alive across import confirmation or localization diff
+/// preview and pass it directly into [`crate::import_from_extracted`] or
+/// [`crate::extract_loc_pack_for_diff_from_extracted`] to eliminate double archive extraction.
+pub fn sniff_path_staged(
+    path: &Path,
+    staging_parent: Option<&Path>,
+    budget: ExtractBudget,
+) -> Result<(ExtractedSource, SniffResult), ModsError> {
+    let extracted = extract_source_in_dir(path, staging_parent, budget)?;
+    let sniffed = sniff_extracted(&extracted);
+    Ok((extracted, sniffed))
+}
+
+/// Runs content-based disambiguation on an already extracted [`ExtractedSource`] and also returns
+/// the cached [`DetectedLocPack`] if a localization directory was inspected, avoiding redundant
+/// CSV re-parsing in subsequent diff or import calls.
+pub fn sniff_extracted_with_loc_cache(
+    extracted: &ExtractedSource,
+) -> (SniffResult, Option<DetectedLocPack>) {
+    let sniffed = sniff_extracted(extracted);
+    let cached_loc = extracted.cached_loc_pack().cloned();
+    (sniffed, cached_loc)
 }
 
 /// Runs content-based disambiguation on an already extracted [`ExtractedSource`].
@@ -518,8 +546,14 @@ pub fn sniff_extracted(extracted: &ExtractedSource) -> SniffResult {
 
     // Priority 7: Localization (`localization.blk` or non-mission `.csv` via `wingman-loc`)
     if has_localization_blk || !csv_files.is_empty() {
-        match inspect_loc_directory(&extracted.root_dir) {
+        let loc_result = if let Some(cached) = extracted.cached_loc_pack() {
+            Ok(cached.clone())
+        } else {
+            inspect_loc_directory(&extracted.root_dir)
+        };
+        match loc_result {
             Ok(detected) => {
+                extracted.cache_loc_pack(detected.clone());
                 if !detected.unreferenced_modular_csvs.is_empty() {
                     warnings.push(SniffWarning::UnreferencedLocCsvs {
                         files: detected
