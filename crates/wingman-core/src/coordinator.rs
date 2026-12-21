@@ -1,5 +1,6 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
+use std::ops::{BitOr, BitOrAssign};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -8,33 +9,35 @@ use serde::{Deserialize, Serialize};
 use wingman_blk::SightGeometry;
 use wingman_config::{
     ConfigStore, DataPaths, DeployStrategy, DetectedGameDirRecord, GameDirSource, Language,
-    LocParadigm, MissionRecord, Playset, SightRecord, SightScope, SkinRecord, SoundDomainTag,
-    SoundModRecord, StoreNotice, ThemeMode, UiDensity, WindowGeometry, backups_dir_for,
-    library_dir_for, normalize_mod_tags, normalize_source_url,
+    LocParadigm, ManagedSurface, MissionRecord, Playset, SightRecord, SightScope, SkinRecord,
+    SoundDomainTag, SoundModRecord, StoreNotice, ThemeMode, UiDensity, WindowGeometry,
+    backups_dir_for, library_dir_for, normalize_mod_tags, normalize_source_url,
 };
 use wingman_game::{
     ConfigBlkManager, ConfigBlkStatus, ConfigPatchRequest, DetectedInstallation, GamePaths,
     InstallSource, UserSightsLocation, discover_installations, discover_user_sights_dirs,
     read_game_version, validate_game_root,
 };
-use wingman_loc::CsvTable;
 use wingman_loc::{
     LocBaseCatalog, LocDiffApplyItem, LocDiffPlan, LocOverlay, LocQueryParams, LocRowView,
     LocSourceKind, LocSourceRecord, LocWorkspace, MANUAL_SOURCE_ID, apply_diff_items_to_workspace,
     compile_overlays_onto_table, compute_pack_diff, query_workspace_rows,
 };
 use wingman_mods::{
-    HangarDetails, ImportOptions, ImportReport, ImportVariant, MissionDetails, ModKind,
-    ReconcileOptions, ReconcileReport, SavedPreview, SightDetails, SightPatchReport, SkinDetails,
-    SkinFixReport, SniffOutcome, SniffResult, SniffWarning, classify_bank_domain,
-    compute_sound_conflicts, detect_existing_matches, extract_loc_pack_for_diff,
+    ExtractBudget, ExtractedLocPackForDiff, ExtractedSource, HangarDetails, ImportOptions,
+    ImportReport, ImportVariant, ImportedMod, MissionDetails, ModKind, ReconcileOptions,
+    ReconcileReport, SavedPreview, SightDetails, SightPatchReport, SkinDetails, SkinFixReport,
+    SniffOutcome, SniffResult, SniffWarning, SurfaceMask, classify_bank_domain,
+    compute_skin_dds_summary, compute_sound_conflicts, detect_existing_matches,
+    extract_loc_pack_for_diff, extract_loc_pack_for_diff_from_extracted,
     fix_skin_extension_mismatches, generate_skin_dds_preview as mods_generate_skin_dds_preview,
-    import_from_path, inspect_hangar_record, inspect_mission_record, inspect_sight_record,
-    inspect_skin_record, is_sound_version_stale, load_sight_geometry as mods_load_sight_geometry,
-    normalize_sight_scope, patch_sight_dir_match_exp_class, reconcile_playset, remove_preview,
-    save_preview_from_bytes, save_preview_from_path, scan_and_adopt_sound_mods,
-    scan_and_adopt_user_missions, scan_and_adopt_user_sights, scan_and_adopt_user_skins,
-    sniff_path, thumb_rel_path, unique_skin_deploy_folder_name,
+    import_from_extracted, import_from_path, inspect_hangar_record, inspect_mission_record,
+    inspect_sight_record, inspect_skin_record, is_sound_version_stale,
+    load_sight_geometry as mods_load_sight_geometry, normalize_sight_scope,
+    patch_sight_dir_match_exp_class, reconcile_playset, remove_preview, save_preview_from_bytes,
+    save_preview_from_path, scan_and_adopt_sound_mods, scan_and_adopt_user_missions,
+    scan_and_adopt_user_sights, scan_and_adopt_user_skins, sniff_path,
+    sniff_path_staged as mods_sniff_path_staged, thumb_rel_path, unique_skin_deploy_folder_name,
 };
 use wingman_sys::{ProcessChecker, SystemProcessChecker, open_path, reveal_in_file_explorer};
 
@@ -84,8 +87,118 @@ pub struct CommitImportReport {
     pub reconcile_report: Option<ReconcileReport>,
 }
 
+/// Maximum number of concurrent staged archive extractions retained in memory before evicting
+/// the least-recently-used staging session.
+const MAX_STAGED_IMPORTS: usize = 4;
+
 /// Cached `(zh_cn_name, en_us_name)` map loaded read-only from `<WT_ROOT>/lang/units.csv`.
 type VehicleNameCache = BTreeMap<String, (Option<String>, Option<String>)>;
+
+/// Cached resolved `(main_preview_path, thumb_preview_path)` map keyed by relative preview path.
+type PreviewPathCache = HashMap<String, (Option<PathBuf>, Option<PathBuf>)>;
+
+/// Live staged archive extraction held across sniff → confirmation / Diff Review → commit so
+/// archives are never extracted or CSV-parsed twice.
+#[derive(Debug)]
+struct StagedImportEntry {
+    canonical_key: PathBuf,
+    extracted: ExtractedSource,
+    sniff: SniffResult,
+    loc_pack_cache: Option<(Option<String>, bool, ExtractedLocPackForDiff)>,
+}
+
+/// Bitmask selecting which [`AppSnapshot`] domain slices need to be rebuilt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DomainMask(u16);
+
+impl DomainMask {
+    const NONE: Self = Self(0);
+    const OVERVIEW: Self = Self(1 << 0);
+    const SKINS: Self = Self(1 << 1);
+    const SOUNDS: Self = Self(1 << 2);
+    const SIGHTS: Self = Self(1 << 3);
+    const LOC: Self = Self(1 << 4);
+    const HANGARS: Self = Self(1 << 5);
+    const MISSIONS: Self = Self(1 << 6);
+    const SETTINGS: Self = Self(1 << 7);
+    const ALL: Self = Self(
+        Self::OVERVIEW.0
+            | Self::SKINS.0
+            | Self::SOUNDS.0
+            | Self::SIGHTS.0
+            | Self::LOC.0
+            | Self::HANGARS.0
+            | Self::MISSIONS.0
+            | Self::SETTINGS.0,
+    );
+
+    const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    const fn from_mod_kind(kind: ModKind) -> Self {
+        match kind {
+            ModKind::Skin => Self::SKINS,
+            ModKind::Sound => Self::SOUNDS,
+            ModKind::Sight => Self::SIGHTS,
+            ModKind::Localization => Self::LOC,
+            ModKind::Hangar => Self::HANGARS,
+            ModKind::Mission => Self::MISSIONS,
+        }
+    }
+
+    const fn from_surface_mask(surfaces: SurfaceMask) -> Self {
+        let mut mask = Self::NONE.0;
+        if surfaces.contains(SurfaceMask::USER_SKINS) {
+            mask |= Self::SKINS.0;
+        }
+        if surfaces.contains(SurfaceMask::SOUND_MOD) {
+            mask |= Self::SOUNDS.0;
+        }
+        if surfaces.contains(SurfaceMask::USER_SIGHTS) {
+            mask |= Self::SIGHTS.0;
+        }
+        if surfaces.contains(SurfaceMask::LANG) {
+            mask |= Self::LOC.0;
+        }
+        if surfaces.contains(SurfaceMask::HANGAR) {
+            mask |= Self::HANGARS.0;
+        }
+        if surfaces.contains(SurfaceMask::USER_MISSIONS) {
+            mask |= Self::MISSIONS.0;
+        }
+        Self(mask)
+    }
+}
+
+impl BitOr for DomainMask {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self::Output {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl BitOrAssign for DomainMask {
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
+const fn mod_kind_to_surface(kind: ModKind) -> ManagedSurface {
+    match kind {
+        ModKind::Skin => ManagedSurface::UserSkins,
+        ModKind::Sound => ManagedSurface::SoundMod,
+        ModKind::Sight => ManagedSurface::UserSights,
+        ModKind::Localization => ManagedSurface::Lang,
+        ModKind::Hangar => ManagedSurface::Hangar,
+        ModKind::Mission => ManagedSurface::UserMissions,
+    }
+}
+
+const fn mod_kind_to_surface_mask(kind: ModKind) -> SurfaceMask {
+    SurfaceMask::from_surface(mod_kind_to_surface(kind))
+}
 
 /// Per-language detail row for a single `(target_csv, key)` entry shown in the localization
 /// detail `SideSheet`.
@@ -136,9 +249,17 @@ pub struct WingmanCore<P: ProcessChecker = SystemProcessChecker> {
     cached_game_version: Option<String>,
     cached_running_processes: Vec<String>,
     cached_vehicle_names: VehicleNameCache,
+    cached_active_vehicle_names_lang: Language,
+    cached_active_vehicle_names: Arc<BTreeMap<String, String>>,
+    cached_library_same_volume: Option<bool>,
+    cached_has_lang_dir: bool,
+    cached_has_localization_blk: bool,
+    cached_preview_paths: PreviewPathCache,
     cached_skin_dds_summaries: HashMap<String, (u64, Option<String>)>,
     loc_base_catalog: Arc<LocBaseCatalog>,
     loc_workspace_cache: HashMap<String, Arc<LocWorkspace>>,
+    loc_workspace_bytes: HashMap<String, u64>,
+    staged_imports: VecDeque<StagedImportEntry>,
     revision: u64,
     snapshot: AppSnapshot,
 }
@@ -169,12 +290,17 @@ impl<P: ProcessChecker> WingmanCore<P> {
         let store = ConfigStore::open(data_paths)?;
         let lib_paths = DataPaths::from_root(store.local.backup_dir.clone());
         lib_paths.ensure_dirs()?;
+        cleanup_orphaned_staging_dir(&store.local.backup_dir);
 
+        let initial_lang = store.syncable.language;
         let empty_names = VehicleNameCache::new();
+        let empty_active_names = Arc::new(BTreeMap::new());
+        let empty_preview_paths = PreviewPathCache::new();
         let empty_dds_cache: HashMap<String, (u64, Option<String>)> = HashMap::new();
         let empty_catalog = Arc::new(LocBaseCatalog::default());
         let empty_ws_cache = HashMap::new();
-        let placeholder_snapshot = build_snapshot(
+        let empty_ws_bytes = HashMap::new();
+        let placeholder_snapshot = build_snapshot_full(
             1,
             &store,
             &[],
@@ -184,9 +310,15 @@ impl<P: ProcessChecker> WingmanCore<P> {
             None,
             &[],
             &empty_names,
+            &empty_active_names,
+            None,
+            false,
+            false,
+            &empty_preview_paths,
             &empty_dds_cache,
             &empty_catalog,
             &empty_ws_cache,
+            &empty_ws_bytes,
             None,
         );
 
@@ -200,9 +332,17 @@ impl<P: ProcessChecker> WingmanCore<P> {
             cached_game_version: None,
             cached_running_processes: Vec::new(),
             cached_vehicle_names: empty_names,
+            cached_active_vehicle_names_lang: initial_lang,
+            cached_active_vehicle_names: empty_active_names,
+            cached_library_same_volume: None,
+            cached_has_lang_dir: false,
+            cached_has_localization_blk: false,
+            cached_preview_paths: empty_preview_paths,
             cached_skin_dds_summaries: empty_dds_cache,
             loc_base_catalog: empty_catalog,
             loc_workspace_cache: HashMap::new(),
+            loc_workspace_bytes: HashMap::new(),
+            staged_imports: VecDeque::new(),
             revision: 0,
             snapshot: placeholder_snapshot,
         };
@@ -227,28 +367,52 @@ impl<P: ProcessChecker> WingmanCore<P> {
         if viewed_playset_id == self.store.syncable.active_playset_id.as_deref() {
             return self.snapshot.clone();
         }
-        let active_sights = self.resolve_effective_user_sights_dir().or_else(|| {
-            self.store
-                .local
-                .game_dir
-                .as_ref()
-                .map(|g| GamePaths::new(g.clone()).user_sights_dir())
-        });
-        build_snapshot(
-            self.revision,
+        let lib_paths = self.library_data_paths();
+        let viewed_ps = viewed_playset_id.and_then(|id| self.store.syncable.get_playset(id));
+        let skins = build_skins_slice(
             &self.store,
-            &self.discovered_installations,
-            &self.discovered_user_sights,
-            active_sights,
-            self.cached_config_blk.clone(),
-            self.cached_game_version.clone(),
-            &self.cached_running_processes,
+            viewed_ps,
             &self.cached_vehicle_names,
+            &self.cached_preview_paths,
             &self.cached_skin_dds_summaries,
+        );
+        let sounds = build_sounds_slice(
+            &self.store,
+            viewed_ps,
+            self.cached_game_version.as_deref(),
+            &self.cached_preview_paths,
+        );
+        let sights = build_sights_slice(&self.store, viewed_ps, &self.cached_preview_paths);
+        let localization = build_loc_slice(
+            &self.store,
+            &lib_paths,
+            viewed_playset_id,
+            viewed_ps,
+            self.cached_has_lang_dir,
+            self.cached_has_localization_blk,
             &self.loc_base_catalog,
             &self.loc_workspace_cache,
-            viewed_playset_id,
-        )
+            &self.loc_workspace_bytes,
+        );
+        let hangars = build_hangars_slice(
+            &self.store,
+            viewed_ps,
+            self.cached_config_blk.as_ref(),
+            &self.cached_preview_paths,
+        );
+        let missions = build_missions_slice(&self.store, viewed_ps, &self.cached_preview_paths);
+
+        AppSnapshot {
+            revision: self.revision,
+            overview: Arc::clone(&self.snapshot.overview),
+            skins,
+            sounds,
+            sights,
+            localization,
+            hangars,
+            missions,
+            settings: Arc::clone(&self.snapshot.settings),
+        }
     }
 
     /// Queries the underlying [`ProcessChecker`] directly for whether War Thunder is running.
@@ -272,8 +436,22 @@ impl<P: ProcessChecker> WingmanCore<P> {
     /// Takes and clears any startup config/library recovery notices.
     pub fn take_store_notices(&mut self) -> Vec<StoreNotice> {
         let notices = self.store.take_notices();
-        self.rebuild_snapshot();
+        self.rebuild_snapshot_domains(DomainMask::SETTINGS);
         notices
+    }
+
+    /// Lightweight refresh of live War Thunder process state (`aces.exe` / launcher), updating
+    /// ONLY `cached_running_processes` and the `overview` snapshot slice without re-parsing
+    /// `<WT_ROOT>/lang/*.csv` or crawling `UserSights` directories.
+    pub fn refresh_running_processes(&mut self) -> AppSnapshot {
+        self.cached_running_processes = self
+            .process_checker
+            .running_war_thunder_processes()
+            .into_iter()
+            .map(|p| p.name)
+            .collect();
+        self.rebuild_snapshot_domains(DomainMask::OVERVIEW);
+        self.snapshot.clone()
     }
 
     /// Refreshes live environment signals (running `aces.exe` status, `config.blk` switches,
@@ -287,6 +465,7 @@ impl<P: ProcessChecker> WingmanCore<P> {
             .collect();
 
         if let Some(game_dir) = &self.store.local.game_dir {
+            let gp = GamePaths::new(game_dir.clone());
             self.cached_game_version = read_game_version(game_dir);
             let mgr = ConfigBlkManager::with_process_checker(
                 game_dir,
@@ -294,19 +473,26 @@ impl<P: ProcessChecker> WingmanCore<P> {
             );
             self.cached_config_blk = mgr.inspect().ok();
             self.discovered_user_sights = discover_user_sights_dirs(Some(game_dir));
-            self.cached_vehicle_names = load_vehicle_names_from_lang(game_dir);
-            let lang_dir = GamePaths::new(game_dir.clone()).lang_dir();
+            let lang_dir = gp.lang_dir();
+            self.cached_has_lang_dir = lang_dir.is_dir();
+            self.cached_has_localization_blk = gp.localization_blk().is_file();
             self.loc_base_catalog =
                 Arc::new(LocBaseCatalog::load_from_lang_dir(&lang_dir).unwrap_or_default());
+            self.cached_vehicle_names = self.loc_base_catalog.extract_vehicle_names();
         } else {
             self.cached_game_version = None;
             self.cached_config_blk = None;
             self.discovered_user_sights = discover_user_sights_dirs(None);
+            self.cached_has_lang_dir = false;
+            self.cached_has_localization_blk = false;
             self.cached_vehicle_names.clear();
             self.loc_base_catalog = Arc::new(LocBaseCatalog::default());
         }
 
-        self.rebuild_snapshot();
+        self.rebuild_active_vehicle_names_cache();
+        self.refresh_library_same_volume_cache();
+        self.rebuild_preview_paths_cache();
+        self.rebuild_snapshot_domains(DomainMask::ALL);
         self.snapshot.clone()
     }
 
@@ -402,6 +588,11 @@ impl<P: ProcessChecker> WingmanCore<P> {
         self.store.local.backup_dir = new_backup_dir;
         self.store.save_local()?;
         self.loc_workspace_cache.clear();
+        self.loc_workspace_bytes.clear();
+        self.staged_imports.clear();
+        cleanup_orphaned_staging_dir(&self.store.local.backup_dir);
+        self.refresh_library_same_volume_cache();
+        self.rebuild_preview_paths_cache();
 
         // If a non-vanilla playset is active and game dir is set, re-reconcile so junctions point
         // to the updated library location.
@@ -409,9 +600,13 @@ impl<P: ProcessChecker> WingmanCore<P> {
             && self.store.local.game_dir.is_some()
             && !self.store.syncable.is_vanilla()
         {
-            let _ = self.reconcile_active_playset();
+            let _ = self.reconcile_active_playset_scoped_with_domains(
+                SurfaceMask::ALL,
+                None,
+                DomainMask::ALL,
+            );
         } else {
-            self.rebuild_snapshot();
+            self.rebuild_snapshot_domains(DomainMask::ALL);
         }
         Ok(())
     }
@@ -420,7 +615,7 @@ impl<P: ProcessChecker> WingmanCore<P> {
     pub fn set_deploy_strategy(&mut self, strategy: DeployStrategy) -> Result<(), CoreError> {
         self.store.syncable.deploy_strategy = strategy;
         self.store.save_settings()?;
-        self.rebuild_snapshot();
+        self.rebuild_snapshot_domains(DomainMask::SETTINGS);
         Ok(())
     }
 
@@ -428,7 +623,10 @@ impl<P: ProcessChecker> WingmanCore<P> {
     pub fn set_language(&mut self, language: Language) -> Result<(), CoreError> {
         self.store.syncable.language = language;
         self.store.save_settings()?;
-        self.rebuild_snapshot();
+        self.rebuild_active_vehicle_names_cache();
+        self.rebuild_snapshot_domains(
+            DomainMask::SETTINGS | DomainMask::OVERVIEW | DomainMask::SKINS,
+        );
         Ok(())
     }
 
@@ -437,7 +635,7 @@ impl<P: ProcessChecker> WingmanCore<P> {
     pub fn set_theme_mode(&mut self, mode: ThemeMode) -> Result<(), CoreError> {
         self.store.syncable.theme_mode = mode;
         self.store.save_settings()?;
-        self.rebuild_snapshot();
+        self.rebuild_snapshot_domains(DomainMask::SETTINGS);
         Ok(())
     }
 
@@ -446,7 +644,7 @@ impl<P: ProcessChecker> WingmanCore<P> {
     pub fn set_theme_seed(&mut self, seed: u32) -> Result<(), CoreError> {
         self.store.syncable.theme_seed = seed;
         self.store.save_settings()?;
-        self.rebuild_snapshot();
+        self.rebuild_snapshot_domains(DomainMask::SETTINGS);
         Ok(())
     }
 
@@ -454,7 +652,7 @@ impl<P: ProcessChecker> WingmanCore<P> {
     pub fn set_ui_density(&mut self, density: UiDensity) -> Result<(), CoreError> {
         self.store.local.ui_density = density;
         self.store.save_local()?;
-        self.rebuild_snapshot();
+        self.rebuild_snapshot_domains(DomainMask::SETTINGS);
         Ok(())
     }
 
@@ -465,7 +663,7 @@ impl<P: ProcessChecker> WingmanCore<P> {
     ) -> Result<(), CoreError> {
         self.store.local.window_geometry = geometry;
         self.store.save_local()?;
-        self.rebuild_snapshot();
+        self.rebuild_snapshot_domains(DomainMask::SETTINGS);
         Ok(())
     }
 
@@ -473,7 +671,7 @@ impl<P: ProcessChecker> WingmanCore<P> {
     /// account UID under `Saves/<UID>/production/UserSights`, or `None` for automatic resolution).
     pub fn set_user_sights_dir(&mut self, dir: Option<PathBuf>) {
         self.override_user_sights_dir = dir;
-        self.rebuild_snapshot();
+        self.rebuild_snapshot_domains(DomainMask::OVERVIEW);
     }
 
     /// Inspects any dropped or selected archive (`.zip`, `.rar`, `.7z`), raw folder, or single
@@ -485,40 +683,91 @@ impl<P: ProcessChecker> WingmanCore<P> {
         Ok(res)
     }
 
+    /// Extracts `path` into `<backup_dir>/.staging/`, sniffs its contents, populates
+    /// `existing_matches`, and retains the live [`ExtractedSource`] in a bounded LRU cache so a
+    /// subsequent [`Self::commit_import`], [`Self::commit_imports_batch`], or
+    /// [`Self::preview_loc_pack_diff_mut`] reuses the extracted files with zero second extraction.
+    pub fn sniff_path_staged(&mut self, path: &Path) -> Result<SniffResult, CoreError> {
+        let staging_parent = self.staging_dir();
+        let (extracted, mut sniff) =
+            mods_sniff_path_staged(path, Some(&staging_parent), ExtractBudget::default())?;
+        sniff.existing_matches = detect_existing_matches(&sniff, &self.store.library);
+        if matches!(sniff.outcome, SniffOutcome::Ready { .. }) {
+            let key = canonical_staging_key(path);
+            self.insert_staged_import(StagedImportEntry {
+                canonical_key: key,
+                extracted,
+                sniff: sniff.clone(),
+                loc_pack_cache: None,
+            });
+        }
+        Ok(sniff)
+    }
+
+    /// Immediately drops and deletes any staged extraction cached for `path` (e.g. when the user
+    /// cancels the Import Sheet or closes Localization Diff Review).
+    pub fn discard_staged_import(&mut self, path: &Path) {
+        let _ = self.take_staged_import(path);
+    }
+
     /// Commits a sniffed [`SniffResult`] into the managed library, optionally replacing an
     /// existing mod in-place or enabling imported mod(s) in the active playset and reconciling
     /// `<WT_ROOT>`.
+    ///
+    /// Reuses any cached staged extraction from [`Self::sniff_path_staged`] (zero double
+    /// extraction), falling back cleanly to `import_from_path` when uncached.
     pub fn commit_import(
         &mut self,
         plan: &SniffResult,
         selected_variants: Vec<String>,
         options: CommitImportOptions,
     ) -> Result<CommitImportReport, CoreError> {
-        let replace_id = options
-            .replace_existing_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
+        let mut reports =
+            self.commit_imports_batch(vec![(plan.clone(), selected_variants, options)])?;
+        Ok(reports
+            .pop()
+            .expect("single-item commit_imports_batch always returns one report"))
+    }
 
-        let replaced_was_active = if let Some(ref target_id) = replace_id {
-            let kind_opt = match &plan.outcome {
-                SniffOutcome::Ready { kind, .. } => Some(*kind),
-                _ => None,
+    /// Imports multiple packages in one batch, reusing any staged extractions from
+    /// [`Self::sniff_path_staged`], then performing ONE `save_library`, ONE `save_settings`, ONE
+    /// surface-scoped `reconcile_active_playset_scoped`, and ONE incremental snapshot rebuild.
+    pub fn commit_imports_batch(
+        &mut self,
+        items: Vec<(SniffResult, Vec<String>, CommitImportOptions)>,
+    ) -> Result<Vec<CommitImportReport>, CoreError> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Pre-check game-running guard for any active replacement before mutating library files.
+        let mut active_replace_flags = Vec::with_capacity(items.len());
+        for (plan, _, options) in &items {
+            let replace_id = options
+                .replace_existing_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let replaced_was_active = if let Some(target_id) = replace_id {
+                let kind_opt = match &plan.outcome {
+                    SniffOutcome::Ready { kind, .. } => Some(*kind),
+                    _ => None,
+                };
+                let is_active_mod = kind_opt.is_some_and(|k| {
+                    self.store
+                        .syncable
+                        .active_playset()
+                        .is_some_and(|ps| ps.is_mod_enabled(k, target_id))
+                });
+                if is_active_mod {
+                    self.ensure_game_not_running()?;
+                }
+                is_active_mod
+            } else {
+                false
             };
-            let is_active_mod = kind_opt.is_some_and(|k| {
-                self.store
-                    .syncable
-                    .active_playset()
-                    .is_some_and(|ps| ps.is_mod_enabled(k, target_id))
-            });
-            if is_active_mod {
-                self.ensure_game_not_running()?;
-            }
-            is_active_mod
-        } else {
-            false
-        };
+            active_replace_flags.push(replaced_was_active);
+        }
 
         let lib_paths = self.library_data_paths();
         let loc_base_lang_dir = self
@@ -529,84 +778,156 @@ impl<P: ProcessChecker> WingmanCore<P> {
             .map(|g| GamePaths::new(g.clone()).lang_dir())
             .filter(|p| p.is_dir());
 
-        let import_opts = ImportOptions {
-            selected_variant_ids: selected_variants,
-            display_name_override: options.display_name_override,
-            sight_scope_override: options.sight_scope_override,
-            auto_add_match_exp_class: options.auto_add_match_exp_class,
-            loc_base_lang_dir,
-            loc_languages: options.loc_languages,
-            include_unreferenced_loc_csvs: options.include_unreferenced_loc_csvs,
-            current_game_version: self.cached_game_version.clone(),
-            replace_existing_id: replace_id.clone(),
-        };
+        let mut game_running_cached: Option<bool> = None;
+        let mut settings_dirty = false;
+        let mut reconcile_surfaces = SurfaceMask::NONE;
+        let mut dirty_domains = DomainMask::OVERVIEW;
+        let mut pending_reports: Vec<(ImportReport, Option<String>, bool)> =
+            Vec::with_capacity(items.len());
 
-        let import_report = import_from_path(
-            &plan.source_path,
-            &lib_paths,
-            &mut self.store.library,
-            &import_opts,
-        )?;
-        for item in &import_report.imported {
-            self.cached_skin_dds_summaries.remove(item.id());
+        for ((plan, selected_variants, options), replaced_was_active) in
+            items.into_iter().zip(active_replace_flags)
+        {
+            let replace_id = options
+                .replace_existing_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+
+            let import_opts = ImportOptions {
+                selected_variant_ids: selected_variants,
+                display_name_override: options.display_name_override,
+                sight_scope_override: options.sight_scope_override,
+                auto_add_match_exp_class: options.auto_add_match_exp_class,
+                loc_base_lang_dir: loc_base_lang_dir.clone(),
+                loc_languages: options.loc_languages,
+                include_unreferenced_loc_csvs: options.include_unreferenced_loc_csvs,
+                current_game_version: self.cached_game_version.clone(),
+                replace_existing_id: replace_id.clone(),
+            };
+
+            let import_res = if let Some(staged) = self.take_staged_import(&plan.source_path) {
+                import_from_extracted(
+                    &staged.extracted,
+                    &staged.sniff,
+                    &lib_paths,
+                    &mut self.store.library,
+                    &import_opts,
+                )
+            } else {
+                import_from_path(
+                    &plan.source_path,
+                    &lib_paths,
+                    &mut self.store.library,
+                    &import_opts,
+                )
+            };
+
+            let import_report = match import_res {
+                Ok(r) => r,
+                Err(err) => {
+                    // Persist any previously succeeded items in the batch before surfacing the error.
+                    if !pending_reports.is_empty() {
+                        let _ = self.store.save_library();
+                        if settings_dirty {
+                            let _ = self.store.save_settings();
+                        }
+                        self.rebuild_snapshot_domains(dirty_domains);
+                    }
+                    return Err(err.into());
+                }
+            };
+
+            let mut item_surfaces = SurfaceMask::NONE;
+            for item in &import_report.imported {
+                self.cached_skin_dds_summaries.remove(item.id());
+                item_surfaces |= mod_kind_to_surface_mask(item.kind());
+                dirty_domains |= DomainMask::from_mod_kind(item.kind());
+            }
+            self.update_preview_cache_for_imported(&import_report.imported);
+
+            let mut item_needs_reconcile = false;
+            if let Some(ref target_id) = replace_id
+                && replaced_was_active
+            {
+                for entry in &mut self.store.ledger.entries {
+                    if entry.mod_id == *target_id {
+                        entry.source_mtime_secs = None;
+                    }
+                }
+                reconcile_surfaces |= item_surfaces;
+                item_needs_reconcile = true;
+            }
+
+            let mut enabled_in_playset_id = None;
+            if options.enable_in_active_playset
+                && let Some(target_id) = options
+                    .target_playset_id
+                    .or_else(|| self.store.syncable.active_playset_id.clone())
+            {
+                let is_active =
+                    self.store.syncable.active_playset_id.as_deref() == Some(target_id.as_str());
+                if !is_active {
+                    if let Some(ps) = self.store.syncable.get_playset_mut(&target_id) {
+                        for item in &import_report.imported {
+                            ps.toggle_mod(item.kind(), item.id(), true);
+                        }
+                        enabled_in_playset_id = Some(target_id);
+                        settings_dirty = true;
+                    }
+                } else {
+                    let game_running = *game_running_cached
+                        .get_or_insert_with(|| self.process_checker.is_war_thunder_running());
+                    if !game_running {
+                        if let Some(ps) = self.store.syncable.get_playset_mut(&target_id) {
+                            for item in &import_report.imported {
+                                ps.toggle_mod(item.kind(), item.id(), true);
+                            }
+                            enabled_in_playset_id = Some(target_id);
+                            settings_dirty = true;
+                        }
+                        reconcile_surfaces |= item_surfaces;
+                        item_needs_reconcile = true;
+                    }
+                }
+            }
+
+            pending_reports.push((import_report, enabled_in_playset_id, item_needs_reconcile));
         }
+
         self.store.save_library()?;
-
-        let mut enabled_in_playset_id = None;
-        let mut reconcile_report = None;
-
-        if let Some(ref target_id) = replace_id
-            && replaced_was_active
-        {
-            for entry in &mut self.store.ledger.entries {
-                if entry.mod_id == *target_id {
-                    entry.source_mtime_secs = None;
-                }
-            }
+        if settings_dirty {
+            self.store.save_settings()?;
         }
 
-        if options.enable_in_active_playset
-            && let Some(target_id) = options
-                .target_playset_id
-                .or_else(|| self.store.syncable.active_playset_id.clone())
-        {
-            let is_active =
-                self.store.syncable.active_playset_id.as_deref() == Some(target_id.as_str());
-            let game_running = self.process_checker.is_war_thunder_running();
+        let shared_reconcile =
+            if !reconcile_surfaces.is_empty() && self.store.local.game_dir.is_some() {
+                Some(self.reconcile_active_playset_scoped_with_domains(
+                    reconcile_surfaces,
+                    None,
+                    dirty_domains,
+                )?)
+            } else {
+                self.rebuild_snapshot_domains(dirty_domains);
+                None
+            };
 
-            if !is_active {
-                // Inactive playset: mutate only settings.toml without touching <WT_ROOT>.
-                if let Some(ps) = self.store.syncable.get_playset_mut(&target_id) {
-                    for item in &import_report.imported {
-                        ps.toggle_mod(item.kind(), item.id(), true);
-                    }
-                    enabled_in_playset_id = Some(target_id);
-                    self.store.save_settings()?;
-                }
-            } else if !game_running {
-                if let Some(ps) = self.store.syncable.get_playset_mut(&target_id) {
-                    for item in &import_report.imported {
-                        ps.toggle_mod(item.kind(), item.id(), true);
-                    }
-                    enabled_in_playset_id = Some(target_id);
-                }
-                self.store.save_settings()?;
-                if self.store.local.game_dir.is_some() {
-                    reconcile_report = Some(self.reconcile_active_playset()?);
-                }
-            }
-            // When targeting the active playset while War Thunder is running, keep the imported
-            // mod safely in the library without mutating the locked active playset or <WT_ROOT>.
-        } else if replaced_was_active && self.store.local.game_dir.is_some() {
-            reconcile_report = Some(self.reconcile_active_playset()?);
-        }
-
-        self.rebuild_snapshot();
-        Ok(CommitImportReport {
-            import_report,
-            enabled_in_playset_id,
-            reconcile_report,
-        })
+        let reports = pending_reports
+            .into_iter()
+            .map(
+                |(import_report, enabled_in_playset_id, item_needs_reconcile)| CommitImportReport {
+                    import_report,
+                    enabled_in_playset_id,
+                    reconcile_report: if item_needs_reconcile {
+                        shared_reconcile.clone()
+                    } else {
+                        None
+                    },
+                },
+            )
+            .collect();
+        Ok(reports)
     }
 
     /// Scans `<WT_ROOT>/UserSkins/` for pre-existing player skins not yet managed by WT-Wingman
@@ -626,8 +947,11 @@ impl<P: ProcessChecker> WingmanCore<P> {
             &mut self.store.library,
             &self.store.ledger,
         )?;
+        for rec in &adopted {
+            self.update_preview_cache_entry(rec.preview_image.as_deref());
+        }
         self.store.save_library()?;
-        self.rebuild_snapshot();
+        self.rebuild_snapshot_domains(DomainMask::SKINS | DomainMask::OVERVIEW);
         Ok(adopted)
     }
 
@@ -651,8 +975,11 @@ impl<P: ProcessChecker> WingmanCore<P> {
             &mut self.store.library,
             &self.store.ledger,
         )?;
+        for rec in &adopted {
+            self.update_preview_cache_entry(rec.preview_image.as_deref());
+        }
         self.store.save_library()?;
-        self.rebuild_snapshot();
+        self.rebuild_snapshot_domains(DomainMask::SIGHTS | DomainMask::OVERVIEW);
         Ok(adopted)
     }
 
@@ -674,8 +1001,11 @@ impl<P: ProcessChecker> WingmanCore<P> {
             &self.store.ledger,
             self.cached_game_version.clone(),
         )?;
+        for rec in &adopted {
+            self.update_preview_cache_entry(rec.preview_image.as_deref());
+        }
         self.store.save_library()?;
-        self.rebuild_snapshot();
+        self.rebuild_snapshot_domains(DomainMask::SOUNDS | DomainMask::OVERVIEW);
         Ok(adopted)
     }
 
@@ -696,8 +1026,11 @@ impl<P: ProcessChecker> WingmanCore<P> {
             &mut self.store.library,
             &self.store.ledger,
         )?;
+        for rec in &adopted {
+            self.update_preview_cache_entry(rec.preview_image.as_deref());
+        }
         self.store.save_library()?;
-        self.rebuild_snapshot();
+        self.rebuild_snapshot_domains(DomainMask::MISSIONS | DomainMask::OVERVIEW);
         Ok(adopted)
     }
 
@@ -777,10 +1110,11 @@ impl<P: ProcessChecker> WingmanCore<P> {
         }
 
         self.store.save_library()?;
+        let kind_domain = DomainMask::from_mod_kind(kind);
         if needs_reconcile {
-            self.reconcile_if_game_configured()
+            self.reconcile_if_game_configured_scoped(SurfaceMask::USER_SKINS, None, kind_domain)
         } else {
-            self.rebuild_snapshot();
+            self.rebuild_snapshot_domains(kind_domain | DomainMask::OVERVIEW);
             Ok(None)
         }
     }
@@ -797,7 +1131,7 @@ impl<P: ProcessChecker> WingmanCore<P> {
     }
 
     /// Losslessly repairs `.tga` ↔ `.dds` extension mismatches in a skin's `.blk` manifest(s),
-    /// refreshes `missing_textures` / `byte_size`, and reconciles if active.
+    /// refreshes `missing_textures` / `byte_size` / `dds_summary`, and reconciles if active.
     pub fn fix_skin_texture_extensions(
         &mut self,
         skin_id: &str,
@@ -823,7 +1157,9 @@ impl<P: ProcessChecker> WingmanCore<P> {
         if let Some(skin) = self.store.library.get_skin_mut(skin_id) {
             skin.byte_size = report.total_bytes;
             skin.missing_textures = refreshed.missing_textures;
+            skin.dds_summary = report.dds_summary.clone();
         }
+        self.cached_skin_dds_summaries.remove(skin_id);
         self.store.save_library()?;
 
         let reconcile = if enabled_in_active && report.fixed_entries > 0 {
@@ -834,9 +1170,13 @@ impl<P: ProcessChecker> WingmanCore<P> {
                     entry.source_mtime_secs = None;
                 }
             }
-            self.reconcile_if_game_configured()?
+            self.reconcile_if_game_configured_scoped(
+                SurfaceMask::USER_SKINS,
+                None,
+                DomainMask::SKINS,
+            )?
         } else {
-            self.rebuild_snapshot();
+            self.rebuild_snapshot_domains(DomainMask::SKINS | DomainMask::OVERVIEW);
             None
         };
         Ok((report, reconcile))
@@ -853,7 +1193,7 @@ impl<P: ProcessChecker> WingmanCore<P> {
             .ok_or_else(|| CoreError::ModNotFound(sound_id.to_string()))?;
         rec.verified_game_version = current;
         self.store.save_library()?;
-        self.rebuild_snapshot();
+        self.rebuild_snapshot_domains(DomainMask::SOUNDS);
         Ok(())
     }
 
@@ -917,7 +1257,7 @@ impl<P: ProcessChecker> WingmanCore<P> {
     pub fn create_playset(&mut self, name: impl AsRef<str>) -> Result<Playset, CoreError> {
         let created = self.store.syncable.create_playset(name)?.clone();
         self.store.save_settings()?;
-        self.rebuild_snapshot();
+        self.rebuild_snapshot_domains(DomainMask::OVERVIEW);
         Ok(created)
     }
 
@@ -929,7 +1269,7 @@ impl<P: ProcessChecker> WingmanCore<P> {
     ) -> Result<Playset, CoreError> {
         let updated = self.store.syncable.rename_playset(id, new_name)?.clone();
         self.store.save_settings()?;
-        self.rebuild_snapshot();
+        self.rebuild_snapshot_domains(DomainMask::OVERVIEW);
         Ok(updated)
     }
 
@@ -947,16 +1287,24 @@ impl<P: ProcessChecker> WingmanCore<P> {
         // Clone the source playset's CSV localization workspace alongside its mod lists.
         let lib_paths = self.library_data_paths();
         let src_ws_path = lib_paths.loc_workspace_file(source_id);
-        if src_ws_path.is_file()
-            && let Ok(mut ws) = LocWorkspace::load_or_default(&src_ws_path, source_id)
-        {
+        let src_ws = if let Some(cached) = self.loc_workspace_cache.get(source_id) {
+            (!cached.is_empty() || !cached.favorites.is_empty()).then(|| (**cached).clone())
+        } else if src_ws_path.is_file() {
+            LocWorkspace::load_or_default(&src_ws_path, source_id).ok()
+        } else {
+            None
+        };
+        if let Some(mut ws) = src_ws {
             ws.playset_id = cloned.id.clone();
-            let _ = ws.save_json(&lib_paths.loc_workspace_file(&cloned.id));
+            let dst_ws_path = lib_paths.loc_workspace_file(&cloned.id);
+            let _ = ws.save_json(&dst_ws_path);
+            let bytes = fs::metadata(&dst_ws_path).map(|m| m.len()).unwrap_or(0);
             self.loc_workspace_cache
                 .insert(cloned.id.clone(), Arc::new(ws));
+            self.loc_workspace_bytes.insert(cloned.id.clone(), bytes);
         }
         self.store.save_settings()?;
-        self.rebuild_snapshot();
+        self.rebuild_snapshot_domains(DomainMask::OVERVIEW);
         Ok(cloned)
     }
 
@@ -989,12 +1337,20 @@ impl<P: ProcessChecker> WingmanCore<P> {
         bak.push(".bak");
         let _ = fs::remove_file(PathBuf::from(bak));
         self.loc_workspace_cache.remove(id);
+        self.loc_workspace_bytes.remove(id);
         self.store.save_settings()?;
 
         let report = if was_active && self.store.local.game_dir.is_some() {
-            Some(self.reconcile_active_playset()?)
+            Some(self.reconcile_active_playset_scoped_with_domains(
+                SurfaceMask::ALL,
+                None,
+                DomainMask::ALL,
+            )?)
+        } else if was_active {
+            self.rebuild_snapshot_domains(DomainMask::ALL);
+            None
         } else {
-            self.rebuild_snapshot();
+            self.rebuild_snapshot_domains(DomainMask::OVERVIEW);
             None
         };
         Ok(report)
@@ -1021,7 +1377,11 @@ impl<P: ProcessChecker> WingmanCore<P> {
 
             // `reconcile_active_playset` performs the game-running process check once as its first
             // step, avoiding duplicate OS process enumeration.
-            match self.reconcile_active_playset() {
+            match self.reconcile_active_playset_scoped_with_domains(
+                SurfaceMask::ALL,
+                None,
+                DomainMask::ALL,
+            ) {
                 Ok(report) => {
                     self.store.save_settings()?;
                     Ok(Some(report))
@@ -1029,7 +1389,7 @@ impl<P: ProcessChecker> WingmanCore<P> {
                 Err(err) => {
                     // Roll back active_playset_id if reconciliation failed.
                     let _ = self.store.syncable.set_active_playset(prev.as_deref());
-                    self.rebuild_snapshot();
+                    self.rebuild_snapshot_domains(DomainMask::ALL);
                     Err(err)
                 }
             }
@@ -1039,7 +1399,7 @@ impl<P: ProcessChecker> WingmanCore<P> {
                 .syncable
                 .set_active_playset(playset_id.as_deref())?;
             self.store.save_settings()?;
-            self.rebuild_snapshot();
+            self.rebuild_snapshot_domains(DomainMask::ALL);
             Ok(None)
         }
     }
@@ -1078,9 +1438,13 @@ impl<P: ProcessChecker> WingmanCore<P> {
 
         self.store.save_settings()?;
         if is_active {
-            self.reconcile_if_game_configured()
+            self.reconcile_if_game_configured_scoped(
+                mod_kind_to_surface_mask(kind),
+                None,
+                DomainMask::from_mod_kind(kind),
+            )
         } else {
-            self.rebuild_snapshot();
+            self.rebuild_snapshot_domains(DomainMask::OVERVIEW);
             Ok(None)
         }
     }
@@ -1133,9 +1497,13 @@ impl<P: ProcessChecker> WingmanCore<P> {
 
         self.store.save_settings()?;
         if is_active {
-            self.reconcile_if_game_configured()
+            self.reconcile_if_game_configured_scoped(
+                SurfaceMask::SOUND_MOD,
+                None,
+                DomainMask::SOUNDS,
+            )
         } else {
-            self.rebuild_snapshot();
+            self.rebuild_snapshot_domains(DomainMask::NONE);
             Ok(None)
         }
     }
@@ -1199,9 +1567,13 @@ impl<P: ProcessChecker> WingmanCore<P> {
         ps.move_sound_priority(mod_id, target);
         self.store.save_settings()?;
         if is_active {
-            self.reconcile_if_game_configured()
+            self.reconcile_if_game_configured_scoped(
+                SurfaceMask::SOUND_MOD,
+                None,
+                DomainMask::SOUNDS,
+            )
         } else {
-            self.rebuild_snapshot();
+            self.rebuild_snapshot_domains(DomainMask::NONE);
             Ok(None)
         }
     }
@@ -1280,9 +1652,9 @@ impl<P: ProcessChecker> WingmanCore<P> {
         ps.move_loc_priority(mod_id, target);
         self.store.save_settings()?;
         if is_active {
-            self.reconcile_if_game_configured()
+            self.reconcile_if_game_configured_scoped(SurfaceMask::LANG, None, DomainMask::LOC)
         } else {
-            self.rebuild_snapshot();
+            self.rebuild_snapshot_domains(DomainMask::NONE);
             Ok(None)
         }
     }
@@ -1360,6 +1732,9 @@ impl<P: ProcessChecker> WingmanCore<P> {
         .ok_or_else(|| CoreError::ModNotFound(mod_id.to_string()))?;
 
         self.cached_skin_dds_summaries.remove(mod_id);
+        if let Some(ref rel) = preview_image {
+            self.cached_preview_paths.remove(rel);
+        }
         self.store.prune_playsets_against_library();
         self.store.save_settings()?;
         self.store.save_library()?;
@@ -1367,9 +1742,15 @@ impl<P: ProcessChecker> WingmanCore<P> {
         // Reconcile BEFORE deleting the library folder when this mod was active so junctions are
         // cleanly removed first; skip <WT_ROOT> writes when the mod wasn't deployed in the active
         // playset (allowing safe deletion while War Thunder is running).
+        let kind_domain = DomainMask::from_mod_kind(kind);
         let report = if enabled_in_active {
-            self.reconcile_if_game_configured()?
+            self.reconcile_if_game_configured_scoped(
+                mod_kind_to_surface_mask(kind),
+                None,
+                kind_domain,
+            )?
         } else {
+            self.rebuild_snapshot_domains(kind_domain | DomainMask::OVERVIEW);
             None
         };
 
@@ -1384,7 +1765,6 @@ impl<P: ProcessChecker> WingmanCore<P> {
             remove_preview(&self.library_data_paths().previews_dir(), &rel);
         }
 
-        self.rebuild_snapshot();
         Ok(report)
     }
 
@@ -1439,10 +1819,11 @@ impl<P: ProcessChecker> WingmanCore<P> {
         self.ensure_preview_supported_mod_exists(kind, id)?;
         let old_rel = self.set_mod_preview_fields(kind, id, None, None)?;
         if let Some(rel) = old_rel {
+            self.cached_preview_paths.remove(&rel);
             remove_preview(&self.library_data_paths().previews_dir(), &rel);
         }
         self.store.save_library()?;
-        self.rebuild_snapshot();
+        self.rebuild_snapshot_domains(DomainMask::from_mod_kind(kind));
         Ok(())
     }
 
@@ -1493,7 +1874,7 @@ impl<P: ProcessChecker> WingmanCore<P> {
             ModKind::Localization => unreachable!("checked by ensure_preview_supported_mod_exists"),
         }
         self.store.save_library()?;
-        self.rebuild_snapshot();
+        self.rebuild_snapshot_domains(DomainMask::from_mod_kind(kind));
         Ok(())
     }
 
@@ -1545,7 +1926,7 @@ impl<P: ProcessChecker> WingmanCore<P> {
             ModKind::Localization => unreachable!("checked by ensure_preview_supported_mod_exists"),
         }
         self.store.save_library()?;
-        self.rebuild_snapshot();
+        self.rebuild_snapshot_domains(DomainMask::from_mod_kind(kind));
         Ok(())
     }
 
@@ -1597,7 +1978,7 @@ impl<P: ProcessChecker> WingmanCore<P> {
             ModKind::Localization => unreachable!("checked by ensure_preview_supported_mod_exists"),
         }
         self.store.save_library()?;
-        self.rebuild_snapshot();
+        self.rebuild_snapshot_domains(DomainMask::from_mod_kind(kind));
         Ok(())
     }
 
@@ -1665,9 +2046,13 @@ impl<P: ProcessChecker> WingmanCore<P> {
 
         self.store.save_settings()?;
         if is_active {
-            let _ = self.reconcile_if_game_configured()?;
+            let _ = self.reconcile_if_game_configured_scoped(
+                SurfaceMask::SOUND_MOD,
+                None,
+                DomainMask::SOUNDS,
+            )?;
         } else {
-            self.rebuild_snapshot();
+            self.rebuild_snapshot_domains(DomainMask::NONE);
         }
         Ok(())
     }
@@ -1739,9 +2124,13 @@ impl<P: ProcessChecker> WingmanCore<P> {
 
         self.store.save_settings()?;
         if is_active {
-            let _ = self.reconcile_if_game_configured()?;
+            let _ = self.reconcile_if_game_configured_scoped(
+                mod_kind_to_surface_mask(kind),
+                None,
+                DomainMask::from_mod_kind(kind),
+            )?;
         } else {
-            self.rebuild_snapshot();
+            self.rebuild_snapshot_domains(DomainMask::OVERVIEW);
         }
         Ok(changed)
     }
@@ -1807,6 +2196,9 @@ impl<P: ProcessChecker> WingmanCore<P> {
             };
             if let Some(pair) = entry {
                 self.cached_skin_dds_summaries.remove(mod_id);
+                if let Some(ref rel) = pair.1 {
+                    self.cached_preview_paths.remove(rel);
+                }
                 removed_assets.push(pair);
             }
         }
@@ -1820,8 +2212,15 @@ impl<P: ProcessChecker> WingmanCore<P> {
         self.store.save_settings()?;
         self.store.save_library()?;
 
+        let kind_domain = DomainMask::from_mod_kind(kind);
         if any_active {
-            let _ = self.reconcile_if_game_configured()?;
+            let _ = self.reconcile_if_game_configured_scoped(
+                mod_kind_to_surface_mask(kind),
+                None,
+                kind_domain,
+            )?;
+        } else {
+            self.rebuild_snapshot_domains(kind_domain | DomainMask::OVERVIEW);
         }
 
         let previews_dir = self.library_data_paths().previews_dir();
@@ -1838,7 +2237,6 @@ impl<P: ProcessChecker> WingmanCore<P> {
             }
         }
 
-        self.rebuild_snapshot();
         Ok(deleted_count)
     }
 
@@ -1885,7 +2283,7 @@ impl<P: ProcessChecker> WingmanCore<P> {
 
         if updated > 0 {
             self.store.save_library()?;
-            self.rebuild_snapshot();
+            self.rebuild_snapshot_domains(DomainMask::from_mod_kind(kind));
         }
         Ok(updated)
     }
@@ -1908,6 +2306,30 @@ impl<P: ProcessChecker> WingmanCore<P> {
 
     /// Reconciles `<WT_ROOT>` (and `UserSights`) to match the current active playset or Vanilla.
     pub fn reconcile_active_playset(&mut self) -> Result<ReconcileReport, CoreError> {
+        self.reconcile_active_playset_scoped(SurfaceMask::ALL, None)
+    }
+
+    /// Incrementally reconciles only the surfaces specified in `surfaces`, reusing any cached
+    /// [`LocWorkspace`] and optional `dirty_loc_csvs` for `SurfaceMask::LANG`, and rebuilding only
+    /// affected snapshot slices.
+    fn reconcile_active_playset_scoped(
+        &mut self,
+        surfaces: SurfaceMask,
+        dirty_loc_csvs: Option<BTreeSet<String>>,
+    ) -> Result<ReconcileReport, CoreError> {
+        self.reconcile_active_playset_scoped_with_domains(
+            surfaces,
+            dirty_loc_csvs,
+            DomainMask::NONE,
+        )
+    }
+
+    fn reconcile_active_playset_scoped_with_domains(
+        &mut self,
+        surfaces: SurfaceMask,
+        dirty_loc_csvs: Option<BTreeSet<String>>,
+        extra_domains: DomainMask,
+    ) -> Result<ReconcileReport, CoreError> {
         let game_dir = self
             .store
             .local
@@ -1917,11 +2339,32 @@ impl<P: ProcessChecker> WingmanCore<P> {
         let game_paths = GamePaths::new(game_dir);
 
         let effective_sights = self.resolve_effective_user_sights_dir();
+        let cached_loc_workspace = if surfaces.contains(SurfaceMask::LANG) {
+            self.store
+                .syncable
+                .active_playset_id
+                .as_deref()
+                .and_then(|id| {
+                    let ws = self.loc_workspace_cache.get(id)?;
+                    let has_file = self.loc_workspace_bytes.get(id).copied().unwrap_or(0) > 0;
+                    if !ws.is_empty() || has_file {
+                        Some(Arc::clone(ws))
+                    } else {
+                        None
+                    }
+                })
+        } else {
+            None
+        };
         let options = ReconcileOptions {
             strategy: self.store.syncable.deploy_strategy,
             user_sights_dir: effective_sights,
             sync_config_blk: true,
             loc_workspaces_dir: Some(self.library_data_paths().loc_workspaces_dir()),
+            surfaces,
+            cached_loc_workspace,
+            dirty_loc_csvs,
+            cross_volume_cache_dir: None,
         };
 
         let active_playset = self.store.syncable.active_playset().cloned();
@@ -1939,6 +2382,10 @@ impl<P: ProcessChecker> WingmanCore<P> {
         // Update cached environment state incrementally without triggering redundant OS process
         // snapshots or crawling `Documents/My Games/WarThunder/Saves` on every switch.
         self.cached_running_processes.clear();
+        if surfaces.contains(SurfaceMask::LANG) {
+            self.cached_has_lang_dir = game_paths.lang_dir().is_dir();
+            self.cached_has_localization_blk = game_paths.localization_blk().is_file();
+        }
         if report.config_blk_updated || self.cached_config_blk.is_none() {
             let mgr = ConfigBlkManager::with_process_checker(
                 game_paths.root(),
@@ -1951,7 +2398,13 @@ impl<P: ProcessChecker> WingmanCore<P> {
             cached.switches = switches.clone();
             cached.hangar_blk = switches.hangar_blk.clone();
         }
-        self.rebuild_snapshot();
+
+        let mut dirty_domains =
+            DomainMask::from_surface_mask(surfaces) | extra_domains | DomainMask::OVERVIEW;
+        if report.config_blk_updated {
+            dirty_domains |= DomainMask::HANGARS;
+        }
+        self.rebuild_snapshot_domains(dirty_domains);
         Ok(report)
     }
 
@@ -2023,9 +2476,13 @@ impl<P: ProcessChecker> WingmanCore<P> {
         self.store.save_library()?;
 
         if enabled_in_active {
-            self.reconcile_if_game_configured()
+            self.reconcile_if_game_configured_scoped(
+                SurfaceMask::USER_SIGHTS,
+                None,
+                DomainMask::SIGHTS,
+            )
         } else {
-            self.rebuild_snapshot();
+            self.rebuild_snapshot_domains(DomainMask::SIGHTS | DomainMask::OVERVIEW);
             Ok(None)
         }
     }
@@ -2141,9 +2598,13 @@ impl<P: ProcessChecker> WingmanCore<P> {
                     }
                 }
             }
-            self.reconcile_if_game_configured()
+            self.reconcile_if_game_configured_scoped(
+                SurfaceMask::USER_SIGHTS,
+                None,
+                DomainMask::SIGHTS,
+            )
         } else {
-            self.rebuild_snapshot();
+            self.rebuild_snapshot_domains(DomainMask::SIGHTS | DomainMask::OVERVIEW);
             Ok(None)
         }
     }
@@ -2186,9 +2647,13 @@ impl<P: ProcessChecker> WingmanCore<P> {
         self.store.save_library()?;
 
         let reconcile_report = if enabled_in_active {
-            self.reconcile_if_game_configured()?
+            self.reconcile_if_game_configured_scoped(
+                SurfaceMask::USER_SIGHTS,
+                None,
+                DomainMask::SIGHTS,
+            )?
         } else {
-            self.rebuild_snapshot();
+            self.rebuild_snapshot_domains(DomainMask::SIGHTS | DomainMask::OVERVIEW);
             None
         };
         Ok((patch_report, reconcile_report))
@@ -2220,13 +2685,21 @@ impl<P: ProcessChecker> WingmanCore<P> {
     /// Reloads the read-only official `<WT_ROOT>/lang/*.csv` base catalog from disk.
     pub fn refresh_loc_base(&mut self) -> AppSnapshot {
         if let Some(game_dir) = &self.store.local.game_dir {
-            let lang_dir = GamePaths::new(game_dir.clone()).lang_dir();
+            let gp = GamePaths::new(game_dir.clone());
+            let lang_dir = gp.lang_dir();
+            self.cached_has_lang_dir = lang_dir.is_dir();
+            self.cached_has_localization_blk = gp.localization_blk().is_file();
             self.loc_base_catalog =
                 Arc::new(LocBaseCatalog::load_from_lang_dir(&lang_dir).unwrap_or_default());
+            self.cached_vehicle_names = self.loc_base_catalog.extract_vehicle_names();
         } else {
+            self.cached_has_lang_dir = false;
+            self.cached_has_localization_blk = false;
+            self.cached_vehicle_names.clear();
             self.loc_base_catalog = Arc::new(LocBaseCatalog::default());
         }
-        self.rebuild_snapshot();
+        self.rebuild_active_vehicle_names_cache();
+        self.rebuild_snapshot_domains(DomainMask::LOC | DomainMask::OVERVIEW | DomainMask::SKINS);
         self.snapshot.clone()
     }
 
@@ -2257,12 +2730,14 @@ impl<P: ProcessChecker> WingmanCore<P> {
                     Arc::clone(cached)
                 } else {
                     let path = self.library_data_paths().loc_workspace_file(id);
+                    let bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
                     let loaded = Arc::new(
                         LocWorkspace::load_or_default(&path, id)
                             .unwrap_or_else(|_| LocWorkspace::new(id)),
                     );
                     self.loc_workspace_cache
                         .insert(id.to_string(), Arc::clone(&loaded));
+                    self.loc_workspace_bytes.insert(id.to_string(), bytes);
                     loaded
                 }
             }
@@ -2296,14 +2771,22 @@ impl<P: ProcessChecker> WingmanCore<P> {
                 wingman_config::ConfigError::PlaysetNotFound(playset_id.to_string()).into(),
             );
         }
+        let is_active = self.store.syncable.active_playset_id.as_deref() == Some(playset_id);
         let lib_paths = self.library_data_paths();
         let ws_path = lib_paths.loc_workspace_file(playset_id);
         let mut ws = self.load_loc_workspace(Some(playset_id));
         let is_fav = ws.toggle_favorite(target_csv, key);
         ws.save_json(&ws_path)?;
+        let bytes = fs::metadata(&ws_path).map(|m| m.len()).unwrap_or(0);
         self.loc_workspace_cache
             .insert(playset_id.to_string(), Arc::new(ws));
-        self.rebuild_snapshot();
+        self.loc_workspace_bytes
+            .insert(playset_id.to_string(), bytes);
+        self.rebuild_snapshot_domains(if is_active {
+            DomainMask::LOC
+        } else {
+            DomainMask::NONE
+        });
         Ok(is_fav)
     }
 
@@ -2439,12 +2922,20 @@ impl<P: ProcessChecker> WingmanCore<P> {
         }
 
         ws.save_json(&ws_path)?;
+        let bytes = fs::metadata(&ws_path).map(|m| m.len()).unwrap_or(0);
         self.loc_workspace_cache
             .insert(playset_id.to_string(), Arc::new(ws));
+        self.loc_workspace_bytes
+            .insert(playset_id.to_string(), bytes);
         if is_active {
-            self.reconcile_if_game_configured()
+            let dirty = BTreeSet::from([target_csv.to_owned()]);
+            self.reconcile_if_game_configured_scoped(
+                SurfaceMask::LANG,
+                Some(dirty),
+                DomainMask::LOC,
+            )
         } else {
-            self.rebuild_snapshot();
+            self.rebuild_snapshot_domains(DomainMask::NONE);
             Ok(None)
         }
     }
@@ -2473,12 +2964,20 @@ impl<P: ProcessChecker> WingmanCore<P> {
             return Ok(None);
         }
         ws.save_json(&ws_path)?;
+        let bytes = fs::metadata(&ws_path).map(|m| m.len()).unwrap_or(0);
         self.loc_workspace_cache
             .insert(playset_id.to_string(), Arc::new(ws));
+        self.loc_workspace_bytes
+            .insert(playset_id.to_string(), bytes);
         if is_active {
-            self.reconcile_if_game_configured()
+            let dirty = BTreeSet::from([target_csv.to_owned()]);
+            self.reconcile_if_game_configured_scoped(
+                SurfaceMask::LANG,
+                Some(dirty),
+                DomainMask::LOC,
+            )
         } else {
-            self.rebuild_snapshot();
+            self.rebuild_snapshot_domains(DomainMask::NONE);
             Ok(None)
         }
     }
@@ -2507,12 +3006,15 @@ impl<P: ProcessChecker> WingmanCore<P> {
             return Ok((0, None));
         }
         ws.save_json(&ws_path)?;
+        let bytes = fs::metadata(&ws_path).map(|m| m.len()).unwrap_or(0);
         self.loc_workspace_cache
             .insert(playset_id.to_string(), Arc::new(ws));
+        self.loc_workspace_bytes
+            .insert(playset_id.to_string(), bytes);
         let report = if is_active {
-            self.reconcile_if_game_configured()?
+            self.reconcile_if_game_configured_scoped(SurfaceMask::LANG, None, DomainMask::LOC)?
         } else {
-            self.rebuild_snapshot();
+            self.rebuild_snapshot_domains(DomainMask::NONE);
             None
         };
         Ok((removed, report))
@@ -2541,12 +3043,15 @@ impl<P: ProcessChecker> WingmanCore<P> {
             return Ok((0, None));
         }
         ws.save_json(&ws_path)?;
+        let bytes = fs::metadata(&ws_path).map(|m| m.len()).unwrap_or(0);
         self.loc_workspace_cache
             .insert(playset_id.to_string(), Arc::new(ws));
+        self.loc_workspace_bytes
+            .insert(playset_id.to_string(), bytes);
         let report = if is_active {
-            self.reconcile_if_game_configured()?
+            self.reconcile_if_game_configured_scoped(SurfaceMask::LANG, None, DomainMask::LOC)?
         } else {
-            self.rebuild_snapshot();
+            self.rebuild_snapshot_domains(DomainMask::NONE);
             None
         };
         Ok((removed, report))
@@ -2554,6 +3059,9 @@ impl<P: ProcessChecker> WingmanCore<P> {
 
     /// Extracts an imported localization archive, folder, or `.csv` and computes a 3-way diff
     /// preview against the official base catalog and `playset_id`'s workspace.
+    ///
+    /// Prefer [`Self::preview_loc_pack_diff_mut`] when holding `&mut self` to reuse staged
+    /// extractions and cache parsed [`ExtractedLocPackForDiff`] across language-filter switches.
     pub fn preview_loc_pack_diff(
         &self,
         playset_id: Option<&str>,
@@ -2562,8 +3070,22 @@ impl<P: ProcessChecker> WingmanCore<P> {
         language_filter: Option<&str>,
         include_unreferenced: bool,
     ) -> Result<LocPackDiffPreview, CoreError> {
-        let extracted =
-            extract_loc_pack_for_diff(source_path, selected_variant_id, include_unreferenced)?;
+        let extracted = if let Some(entry) = self.find_staged_import(source_path) {
+            if let Some(cached) =
+                staged_loc_pack_cache_hit(entry, selected_variant_id, include_unreferenced)
+            {
+                cached.clone()
+            } else {
+                extract_loc_pack_for_diff_from_extracted(
+                    &entry.extracted,
+                    &entry.sniff,
+                    selected_variant_id,
+                    include_unreferenced,
+                )?
+            }
+        } else {
+            extract_loc_pack_for_diff(source_path, selected_variant_id, include_unreferenced)?
+        };
         let ws = self.load_loc_workspace(playset_id);
         let base_opt = (!self.loc_base_catalog.files.is_empty()).then_some(&*self.loc_base_catalog);
         let plan = compute_pack_diff(
@@ -2581,6 +3103,87 @@ impl<P: ProcessChecker> WingmanCore<P> {
             selected_variant_id: extracted.selected_variant_id,
             mutually_exclusive: extracted.mutually_exclusive,
             warnings: extracted.warnings,
+            language_filter: language_filter.map(str::to_owned),
+            include_unreferenced,
+            plan,
+        })
+    }
+
+    /// Computes a 3-way localization pack diff preview, staging `source_path` on demand (or
+    /// reusing an existing staged extraction from [`Self::sniff_path_staged`]) and caching the
+    /// parsed [`ExtractedLocPackForDiff`] per `(variant_id, include_unreferenced)` so switching
+    /// `language_filter` in Localization Diff Review recomputes purely in memory with zero
+    /// re-extraction and zero CSV re-parsing.
+    pub fn preview_loc_pack_diff_mut(
+        &mut self,
+        playset_id: Option<&str>,
+        source_path: &Path,
+        selected_variant_id: Option<&str>,
+        language_filter: Option<&str>,
+        include_unreferenced: bool,
+    ) -> Result<LocPackDiffPreview, CoreError> {
+        if !self.touch_staged_import(source_path) {
+            let staging_parent = self.staging_dir();
+            let (extracted, mut sniff) = mods_sniff_path_staged(
+                source_path,
+                Some(&staging_parent),
+                ExtractBudget::default(),
+            )?;
+            sniff.existing_matches = detect_existing_matches(&sniff, &self.store.library);
+            let key = canonical_staging_key(source_path);
+            self.insert_staged_import(StagedImportEntry {
+                canonical_key: key,
+                extracted,
+                sniff,
+                loc_pack_cache: None,
+            });
+        }
+
+        let entry = self
+            .staged_imports
+            .back_mut()
+            .expect("staged entry was just touched or inserted");
+        let cache_hit =
+            staged_loc_pack_cache_hit(entry, selected_variant_id, include_unreferenced).is_some();
+        if !cache_hit {
+            let parsed = extract_loc_pack_for_diff_from_extracted(
+                &entry.extracted,
+                &entry.sniff,
+                selected_variant_id,
+                include_unreferenced,
+            )?;
+            entry.loc_pack_cache = Some((
+                selected_variant_id.map(str::to_owned),
+                include_unreferenced,
+                parsed,
+            ));
+        }
+
+        // Ensure workspace is cached before borrowing both `loc_base_catalog` and `staged_imports`.
+        let (catalog, ws) = self.loc_query_context(playset_id);
+        let cached_pack = &self
+            .staged_imports
+            .back()
+            .and_then(|e| e.loc_pack_cache.as_ref())
+            .expect("loc_pack_cache populated above")
+            .2;
+
+        let base_opt = (!catalog.files.is_empty()).then_some(&*catalog);
+        let plan = compute_pack_diff(
+            cached_pack.pack_name.clone(),
+            cached_pack.paradigm,
+            &cached_pack.patches,
+            base_opt,
+            &ws,
+            language_filter,
+        );
+
+        Ok(LocPackDiffPreview {
+            source_path: source_path.to_path_buf(),
+            variants: cached_pack.variants.clone(),
+            selected_variant_id: cached_pack.selected_variant_id.clone(),
+            mutually_exclusive: cached_pack.mutually_exclusive,
+            warnings: cached_pack.warnings.clone(),
             language_filter: language_filter.map(str::to_owned),
             include_unreferenced,
             plan,
@@ -2622,12 +3225,20 @@ impl<P: ProcessChecker> WingmanCore<P> {
         }
 
         ws.save_json(&ws_path)?;
+        let bytes = fs::metadata(&ws_path).map(|m| m.len()).unwrap_or(0);
         self.loc_workspace_cache
             .insert(playset_id.to_string(), Arc::new(ws));
+        self.loc_workspace_bytes
+            .insert(playset_id.to_string(), bytes);
         let report = if is_active {
-            self.reconcile_if_game_configured()?
+            let dirty_csvs: BTreeSet<String> = items.iter().map(|i| i.target_csv.clone()).collect();
+            self.reconcile_if_game_configured_scoped(
+                SurfaceMask::LANG,
+                Some(dirty_csvs),
+                DomainMask::LOC,
+            )?
         } else {
-            self.rebuild_snapshot();
+            self.rebuild_snapshot_domains(DomainMask::NONE);
             None
         };
         Ok((source_id, applied, report))
@@ -2699,7 +3310,9 @@ impl<P: ProcessChecker> WingmanCore<P> {
                 }
             }
             if migrated_any && ws.save_json(&ws_path).is_ok() {
+                let bytes = fs::metadata(&ws_path).map(|m| m.len()).unwrap_or(0);
                 self.loc_workspace_cache.insert(ps.id.clone(), Arc::new(ws));
+                self.loc_workspace_bytes.insert(ps.id.clone(), bytes);
             }
         }
 
@@ -2900,113 +3513,71 @@ impl<P: ProcessChecker> WingmanCore<P> {
         if let Some(old_rel) = old
             && old_rel != saved.rel_path
         {
+            self.cached_preview_paths.remove(&old_rel);
             remove_preview(&self.library_data_paths().previews_dir(), &old_rel);
         }
+        self.update_preview_cache_entry(Some(&saved.rel_path));
         self.store.save_library()?;
-        self.rebuild_snapshot();
+        self.rebuild_snapshot_domains(DomainMask::from_mod_kind(kind));
         Ok(())
     }
 
-    fn refresh_skin_dds_summary_cache(&mut self) {
-        let valid_ids: BTreeSet<&str> = self
-            .store
-            .library
-            .skins
+    fn staging_dir(&self) -> PathBuf {
+        self.store.local.backup_dir.join(".staging")
+    }
+
+    fn insert_staged_import(&mut self, entry: StagedImportEntry) {
+        if let Some(pos) = self.staged_imports.iter().position(|existing| {
+            existing.canonical_key == entry.canonical_key
+                || existing.sniff.source_path == entry.sniff.source_path
+        }) {
+            self.staged_imports.remove(pos);
+        }
+        while self.staged_imports.len() >= MAX_STAGED_IMPORTS {
+            let _ = self.staged_imports.pop_front();
+        }
+        self.staged_imports.push_back(entry);
+    }
+
+    fn find_staged_import(&self, path: &Path) -> Option<&StagedImportEntry> {
+        let key = canonical_staging_key(path);
+        self.staged_imports
             .iter()
-            .map(|s| s.id.as_str())
-            .collect();
-        self.cached_skin_dds_summaries
-            .retain(|id, _| valid_ids.contains(id.as_str()));
+            .rev()
+            .find(|e| e.canonical_key == key || e.sniff.source_path == path)
+    }
 
-        for skin in &self.store.library.skins {
-            let needs_compute = match self.cached_skin_dds_summaries.get(&skin.id) {
-                Some((cached_bytes, _)) => *cached_bytes != skin.byte_size,
-                None => true,
-            };
-            if needs_compute {
-                let summary = inspect_skin_record(skin)
-                    .ok()
-                    .and_then(|d| d.resolution_format_summary());
-                self.cached_skin_dds_summaries
-                    .insert(skin.id.clone(), (skin.byte_size, summary));
+    fn touch_staged_import(&mut self, path: &Path) -> bool {
+        let key = canonical_staging_key(path);
+        if let Some(pos) = self
+            .staged_imports
+            .iter()
+            .position(|e| e.canonical_key == key || e.sniff.source_path == path)
+        {
+            if pos + 1 != self.staged_imports.len()
+                && let Some(entry) = self.staged_imports.remove(pos)
+            {
+                self.staged_imports.push_back(entry);
             }
-        }
-    }
-
-    fn reconcile_if_game_configured(&mut self) -> Result<Option<ReconcileReport>, CoreError> {
-        if self.store.local.game_dir.is_some() {
-            Ok(Some(self.reconcile_active_playset()?))
+            true
         } else {
-            self.rebuild_snapshot();
-            Ok(None)
+            false
         }
     }
 
-    fn rebuild_snapshot(&mut self) {
-        self.refresh_skin_dds_summary_cache();
-        self.revision = self.revision.saturating_add(1);
-        let active_sights = self.resolve_effective_user_sights_dir().or_else(|| {
-            self.store
-                .local
-                .game_dir
-                .as_ref()
-                .map(|g| GamePaths::new(g.clone()).user_sights_dir())
-        });
-
-        self.snapshot = build_snapshot(
-            self.revision,
-            &self.store,
-            &self.discovered_installations,
-            &self.discovered_user_sights,
-            active_sights,
-            self.cached_config_blk.clone(),
-            self.cached_game_version.clone(),
-            &self.cached_running_processes,
-            &self.cached_vehicle_names,
-            &self.cached_skin_dds_summaries,
-            &self.loc_base_catalog,
-            &self.loc_workspace_cache,
-            self.store.syncable.active_playset_id.as_deref(),
-        );
+    fn take_staged_import(&mut self, path: &Path) -> Option<StagedImportEntry> {
+        let key = canonical_staging_key(path);
+        let pos = self
+            .staged_imports
+            .iter()
+            .position(|e| e.canonical_key == key || e.sniff.source_path == path)?;
+        self.staged_imports.remove(pos)
     }
-}
 
-#[allow(clippy::too_many_arguments)]
-fn build_snapshot(
-    revision: u64,
-    store: &ConfigStore,
-    discovered_installations: &[DetectedInstallation],
-    discovered_user_sights: &[UserSightsLocation],
-    active_user_sights_dir: Option<PathBuf>,
-    config_blk: Option<ConfigBlkStatus>,
-    game_version: Option<String>,
-    running_processes: &[String],
-    vehicle_names: &VehicleNameCache,
-    skin_dds_summaries: &HashMap<String, (u64, Option<String>)>,
-    loc_base_catalog: &LocBaseCatalog,
-    loc_workspace_cache: &HashMap<String, Arc<LocWorkspace>>,
-    viewed_playset_id: Option<&str>,
-) -> AppSnapshot {
-    let active_ps = store.syncable.active_playset();
-    let viewed_ps = viewed_playset_id.and_then(|id| store.syncable.get_playset(id));
-    let is_vanilla = active_ps.is_none();
-    let lib_paths = DataPaths::from_root(store.local.backup_dir.clone());
-
-    let enabled_skins_set: BTreeSet<&str> = viewed_ps
-        .map(|p| p.enabled_skins.iter().map(String::as_str).collect())
-        .unwrap_or_default();
-    let enabled_sights_set: BTreeSet<&str> = viewed_ps
-        .map(|p| p.enabled_sights.iter().map(String::as_str).collect())
-        .unwrap_or_default();
-    let enabled_hangar_id: Option<&str> = viewed_ps.and_then(|p| p.enabled_hangar.as_deref());
-    let enabled_missions_set: BTreeSet<&str> = viewed_ps
-        .map(|p| p.enabled_missions.iter().map(String::as_str).collect())
-        .unwrap_or_default();
-
-    // Skins slice (projected for viewed_ps)
-    let lang = store.syncable.language;
-    let active_vehicle_names: Arc<BTreeMap<String, String>> = Arc::new(
-        vehicle_names
+    fn rebuild_active_vehicle_names_cache(&mut self) {
+        let lang = self.store.syncable.language;
+        let map: BTreeMap<String, String> = self
+            .cached_vehicle_names
             .iter()
             .filter_map(|(id, (zh, en))| {
                 let label = match lang {
@@ -3015,8 +3586,340 @@ fn build_snapshot(
                 }?;
                 Some((id.clone(), label.clone()))
             })
-            .collect(),
-    );
+            .collect();
+        self.cached_active_vehicle_names_lang = lang;
+        self.cached_active_vehicle_names = Arc::new(map);
+    }
+
+    fn refresh_library_same_volume_cache(&mut self) {
+        self.cached_library_same_volume =
+            self.store.local.game_dir.as_deref().and_then(|game| {
+                wingman_sys::is_same_volume(&self.store.local.backup_dir, game).ok()
+            });
+    }
+
+    fn rebuild_preview_paths_cache(&mut self) {
+        self.cached_preview_paths.clear();
+        let lib_paths = self.library_data_paths();
+        let rels: Vec<String> = self
+            .store
+            .library
+            .skins
+            .iter()
+            .filter_map(|r| r.preview_image.clone())
+            .chain(
+                self.store
+                    .library
+                    .sounds
+                    .iter()
+                    .filter_map(|r| r.preview_image.clone()),
+            )
+            .chain(
+                self.store
+                    .library
+                    .sights
+                    .iter()
+                    .filter_map(|r| r.preview_image.clone()),
+            )
+            .chain(
+                self.store
+                    .library
+                    .hangars
+                    .iter()
+                    .filter_map(|r| r.preview_image.clone()),
+            )
+            .chain(
+                self.store
+                    .library
+                    .missions
+                    .iter()
+                    .filter_map(|r| r.preview_image.clone()),
+            )
+            .collect();
+        for rel in rels {
+            let resolved = resolve_preview_paths_on_disk(&lib_paths, Some(&rel));
+            self.cached_preview_paths.insert(rel, resolved);
+        }
+    }
+
+    fn update_preview_cache_entry(&mut self, rel: Option<&str>) {
+        let Some(rel) = rel else {
+            return;
+        };
+        let lib_paths = self.library_data_paths();
+        let resolved = resolve_preview_paths_on_disk(&lib_paths, Some(rel));
+        self.cached_preview_paths.insert(rel.to_owned(), resolved);
+    }
+
+    fn update_preview_cache_for_imported(&mut self, imported: &[ImportedMod]) {
+        for item in imported {
+            let rel = match item {
+                ImportedMod::Skin(r) => r.preview_image.as_deref(),
+                ImportedMod::Sound(r) => r.preview_image.as_deref(),
+                ImportedMod::Sight(r) => r.preview_image.as_deref(),
+                ImportedMod::Localization(_) => None,
+                ImportedMod::Hangar(r) => r.preview_image.as_deref(),
+                ImportedMod::Mission(r) => r.preview_image.as_deref(),
+            };
+            self.update_preview_cache_entry(rel);
+        }
+    }
+
+    fn refresh_skin_dds_summary_cache(&mut self) {
+        let valid_legacy_ids: BTreeSet<&str> = self
+            .store
+            .library
+            .skins
+            .iter()
+            .filter(|s| s.dds_summary.is_none())
+            .map(|s| s.id.as_str())
+            .collect();
+        self.cached_skin_dds_summaries
+            .retain(|id, _| valid_legacy_ids.contains(id.as_str()));
+
+        for skin in &self.store.library.skins {
+            // Persisted `dds_summary` avoids touching disk on startup or snapshot rebuilds.
+            if skin.dds_summary.is_some() {
+                continue;
+            }
+            let needs_compute = match self.cached_skin_dds_summaries.get(&skin.id) {
+                Some((cached_bytes, _)) => *cached_bytes != skin.byte_size,
+                None => true,
+            };
+            if needs_compute {
+                let summary = compute_skin_dds_summary(&skin.stored_path);
+                self.cached_skin_dds_summaries
+                    .insert(skin.id.clone(), (skin.byte_size, summary));
+            }
+        }
+    }
+
+    fn ensure_active_loc_workspace_cached(&mut self) {
+        let Some(active_id) = self.store.syncable.active_playset_id.clone() else {
+            return;
+        };
+        if self.loc_workspace_cache.contains_key(&active_id) {
+            return;
+        }
+        let path = self.library_data_paths().loc_workspace_file(&active_id);
+        let bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let ws = Arc::new(
+            LocWorkspace::load_or_default(&path, &active_id)
+                .unwrap_or_else(|_| LocWorkspace::new(&active_id)),
+        );
+        self.loc_workspace_cache.insert(active_id.clone(), ws);
+        self.loc_workspace_bytes.insert(active_id, bytes);
+    }
+
+    fn reconcile_if_game_configured_scoped(
+        &mut self,
+        surfaces: SurfaceMask,
+        dirty_loc_csvs: Option<BTreeSet<String>>,
+        extra_domains: DomainMask,
+    ) -> Result<Option<ReconcileReport>, CoreError> {
+        if self.store.local.game_dir.is_some() {
+            Ok(Some(self.reconcile_active_playset_scoped_with_domains(
+                surfaces,
+                dirty_loc_csvs,
+                extra_domains,
+            )?))
+        } else {
+            self.rebuild_snapshot_domains(
+                DomainMask::from_surface_mask(surfaces) | extra_domains | DomainMask::OVERVIEW,
+            );
+            Ok(None)
+        }
+    }
+
+    fn rebuild_snapshot_domains(&mut self, domains: DomainMask) {
+        if domains.contains(DomainMask::SKINS) {
+            self.refresh_skin_dds_summary_cache();
+        }
+        if domains.contains(DomainMask::LOC) || domains.contains(DomainMask::OVERVIEW) {
+            self.ensure_active_loc_workspace_cached();
+        }
+        if self.cached_active_vehicle_names_lang != self.store.syncable.language {
+            self.rebuild_active_vehicle_names_cache();
+        }
+
+        self.revision = self.revision.saturating_add(1);
+        let lib_paths = self.library_data_paths();
+        let active_id = self.store.syncable.active_playset_id.as_deref();
+        let active_ps = self.store.syncable.active_playset();
+
+        let skins = if domains.contains(DomainMask::SKINS) {
+            build_skins_slice(
+                &self.store,
+                active_ps,
+                &self.cached_vehicle_names,
+                &self.cached_preview_paths,
+                &self.cached_skin_dds_summaries,
+            )
+        } else {
+            Arc::clone(&self.snapshot.skins)
+        };
+
+        let sounds = if domains.contains(DomainMask::SOUNDS) {
+            build_sounds_slice(
+                &self.store,
+                active_ps,
+                self.cached_game_version.as_deref(),
+                &self.cached_preview_paths,
+            )
+        } else {
+            Arc::clone(&self.snapshot.sounds)
+        };
+
+        let sights = if domains.contains(DomainMask::SIGHTS) {
+            build_sights_slice(&self.store, active_ps, &self.cached_preview_paths)
+        } else {
+            Arc::clone(&self.snapshot.sights)
+        };
+
+        let localization = if domains.contains(DomainMask::LOC) {
+            build_loc_slice(
+                &self.store,
+                &lib_paths,
+                active_id,
+                active_ps,
+                self.cached_has_lang_dir,
+                self.cached_has_localization_blk,
+                &self.loc_base_catalog,
+                &self.loc_workspace_cache,
+                &self.loc_workspace_bytes,
+            )
+        } else {
+            Arc::clone(&self.snapshot.localization)
+        };
+
+        let hangars = if domains.contains(DomainMask::HANGARS) {
+            build_hangars_slice(
+                &self.store,
+                active_ps,
+                self.cached_config_blk.as_ref(),
+                &self.cached_preview_paths,
+            )
+        } else {
+            Arc::clone(&self.snapshot.hangars)
+        };
+
+        let missions = if domains.contains(DomainMask::MISSIONS) {
+            build_missions_slice(&self.store, active_ps, &self.cached_preview_paths)
+        } else {
+            Arc::clone(&self.snapshot.missions)
+        };
+
+        let settings = if domains.contains(DomainMask::SETTINGS) {
+            build_settings_slice(
+                &self.store,
+                &self.discovered_installations,
+                self.cached_library_same_volume,
+            )
+        } else {
+            Arc::clone(&self.snapshot.settings)
+        };
+
+        let overview = if domains.contains(DomainMask::OVERVIEW) {
+            let active_sights = self.resolve_effective_user_sights_dir().or_else(|| {
+                self.store
+                    .local
+                    .game_dir
+                    .as_ref()
+                    .map(|g| GamePaths::new(g.clone()).user_sights_dir())
+            });
+            build_overview_slice(
+                &self.store,
+                &self.discovered_user_sights,
+                active_sights,
+                self.cached_config_blk.clone(),
+                self.cached_game_version.clone(),
+                &self.cached_running_processes,
+                Arc::clone(&self.cached_active_vehicle_names),
+                &skins,
+                &sounds,
+                &sights,
+                &localization,
+                &hangars,
+                &missions,
+            )
+        } else {
+            Arc::clone(&self.snapshot.overview)
+        };
+
+        self.snapshot = AppSnapshot {
+            revision: self.revision,
+            overview,
+            skins,
+            sounds,
+            sights,
+            localization,
+            hangars,
+            missions,
+            settings,
+        };
+    }
+}
+
+fn canonical_staging_key(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn cleanup_orphaned_staging_dir(backup_dir: &Path) {
+    let staging_dir = backup_dir.join(".staging");
+    if !staging_dir.is_dir() {
+        return;
+    }
+    if let Ok(entries) = fs::read_dir(&staging_dir) {
+        for entry in entries.filter_map(Result::ok) {
+            let path = entry.path();
+            if path.is_dir() {
+                let _ = fs::remove_dir_all(&path);
+            } else {
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
+}
+
+fn staged_loc_pack_cache_hit<'a>(
+    entry: &'a StagedImportEntry,
+    selected_variant_id: Option<&str>,
+    include_unreferenced: bool,
+) -> Option<&'a ExtractedLocPackForDiff> {
+    let (cached_var, cached_unref, cached_pack) = entry.loc_pack_cache.as_ref()?;
+    if *cached_unref != include_unreferenced {
+        return None;
+    }
+    if cached_var.as_deref() == selected_variant_id
+        || selected_variant_id.is_some_and(|id| id == cached_pack.selected_variant_id)
+    {
+        Some(cached_pack)
+    } else {
+        None
+    }
+}
+
+fn lookup_cached_preview(
+    preview_paths: &PreviewPathCache,
+    preview_rel: Option<&str>,
+) -> (Option<PathBuf>, Option<PathBuf>) {
+    let Some(rel) = preview_rel else {
+        return (None, None);
+    };
+    preview_paths.get(rel).cloned().unwrap_or((None, None))
+}
+
+fn build_skins_slice(
+    store: &ConfigStore,
+    viewed_ps: Option<&Playset>,
+    vehicle_names: &VehicleNameCache,
+    preview_paths: &PreviewPathCache,
+    skin_dds_summaries: &HashMap<String, (u64, Option<String>)>,
+) -> Arc<SkinsSlice> {
+    let enabled_skins_set: BTreeSet<&str> = viewed_ps
+        .map(|p| p.enabled_skins.iter().map(String::as_str).collect())
+        .unwrap_or_default();
+    let lang = store.syncable.language;
 
     let skin_items: Vec<SkinViewItem> = store
         .library
@@ -3038,10 +3941,12 @@ fn build_snapshot(
                 })
                 .collect();
             let (preview_path, thumb_path) =
-                resolve_preview_paths(&lib_paths, rec.preview_image.as_deref());
-            let dds_summary = skin_dds_summaries
-                .get(&rec.id)
-                .and_then(|(_, summary)| summary.clone());
+                lookup_cached_preview(preview_paths, rec.preview_image.as_deref());
+            let dds_summary = rec.dds_summary.clone().or_else(|| {
+                skin_dds_summaries
+                    .get(&rec.id)
+                    .and_then(|(_, summary)| summary.clone())
+            });
             SkinViewItem {
                 enabled: enabled_skins_set.contains(rec.id.as_str()),
                 has_missing_textures: !rec.missing_textures.is_empty(),
@@ -3054,9 +3959,20 @@ fn build_snapshot(
             }
         })
         .collect();
-    let enabled_skins_count = skin_items.iter().filter(|i| i.enabled).count();
+    let enabled_count = skin_items.iter().filter(|i| i.enabled).count();
+    Arc::new(SkinsSlice {
+        total_count: skin_items.len(),
+        enabled_count,
+        items: skin_items,
+    })
+}
 
-    // Sounds slice + deterministic conflict graph (projected for viewed_ps)
+fn build_sounds_slice(
+    store: &ConfigStore,
+    viewed_ps: Option<&Playset>,
+    game_version: Option<&str>,
+    preview_paths: &PreviewPathCache,
+) -> Arc<SoundsSlice> {
     let sound_graph = if let Some(ps) = viewed_ps {
         compute_sound_conflicts(&ps.enabled_sounds, &store.library, &ps.disabled_sound_banks)
     } else {
@@ -3082,12 +3998,10 @@ fn build_snapshot(
                 })
                 .map(|c| c.bank_name.clone())
                 .collect();
-            let is_version_stale = is_sound_version_stale(
-                rec.verified_game_version.as_deref(),
-                game_version.as_deref(),
-            );
+            let is_version_stale =
+                is_sound_version_stale(rec.verified_game_version.as_deref(), game_version);
             let (preview_path, thumb_path) =
-                resolve_preview_paths(&lib_paths, rec.preview_image.as_deref());
+                lookup_cached_preview(preview_paths, rec.preview_image.as_deref());
             SoundViewItem {
                 record: rec.clone(),
                 enabled: priority_index.is_some(),
@@ -3108,20 +4022,38 @@ fn build_snapshot(
         (None, Some(_)) => std::cmp::Ordering::Greater,
         (None, None) => a.record.display_name.cmp(&b.record.display_name),
     });
-    let enabled_sounds_count = sound_items.iter().filter(|i| i.enabled).count();
-    let stale_sounds_count = sound_items
+    let enabled_count = sound_items.iter().filter(|i| i.enabled).count();
+    let stale_count = sound_items
         .iter()
         .filter(|i| i.enabled && i.is_version_stale)
         .count();
 
-    // Sights slice (projected for viewed_ps)
+    Arc::new(SoundsSlice {
+        total_count: sound_items.len(),
+        enabled_count,
+        stale_count,
+        items: sound_items,
+        conflicts: sound_graph.conflicts,
+        effective_banks: sound_graph.effective_banks,
+    })
+}
+
+fn build_sights_slice(
+    store: &ConfigStore,
+    viewed_ps: Option<&Playset>,
+    preview_paths: &PreviewPathCache,
+) -> Arc<SightsSlice> {
+    let enabled_sights_set: BTreeSet<&str> = viewed_ps
+        .map(|p| p.enabled_sights.iter().map(String::as_str).collect())
+        .unwrap_or_default();
+
     let sight_items: Vec<SightViewItem> = store
         .library
         .sights
         .iter()
         .map(|rec| {
             let (preview_path, thumb_path) =
-                resolve_preview_paths(&lib_paths, rec.preview_image.as_deref());
+                lookup_cached_preview(preview_paths, rec.preview_image.as_deref());
             SightViewItem {
                 enabled: enabled_sights_set.contains(rec.id.as_str()),
                 preview_path,
@@ -3131,10 +4063,27 @@ fn build_snapshot(
             }
         })
         .collect();
-    let enabled_sights_count = sight_items.iter().filter(|i| i.enabled).count();
+    let enabled_count = sight_items.iter().filter(|i| i.enabled).count();
 
-    // Localization slice (projected for viewed_ps): keep deterministic library order so toggling
-    // a localization mod on/off leaves it in place while `Playset.enabled_locs` retains overlay order.
+    Arc::new(SightsSlice {
+        total_count: sight_items.len(),
+        enabled_count,
+        items: sight_items,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_loc_slice(
+    store: &ConfigStore,
+    lib_paths: &DataPaths,
+    viewed_playset_id: Option<&str>,
+    viewed_ps: Option<&Playset>,
+    has_lang_dir: bool,
+    has_localization_blk: bool,
+    loc_base_catalog: &LocBaseCatalog,
+    loc_workspace_cache: &HashMap<String, Arc<LocWorkspace>>,
+    loc_workspace_bytes: &HashMap<String, u64>,
+) -> Arc<LocSlice> {
     let loc_items: Vec<LocViewItem> = store
         .library
         .locs
@@ -3149,40 +4098,23 @@ fn build_snapshot(
             }
         })
         .collect();
-    let enabled_locs_count = loc_items.iter().filter(|i| i.enabled).count();
+    let enabled_count = loc_items.iter().filter(|i| i.enabled).count();
 
-    let (has_lang_dir, has_localization_blk) = store
-        .local
-        .game_dir
-        .as_ref()
-        .map(|g| {
-            let gp = GamePaths::new(g.clone());
-            (gp.lang_dir().is_dir(), gp.localization_blk().is_file())
-        })
-        .unwrap_or((false, false));
-
-    let load_ws_stats = |ps_id: Option<&str>| -> (Arc<LocWorkspace>, u64) {
-        let Some(id) = ps_id else {
-            return (Arc::new(LocWorkspace::new("vanilla")), 0);
-        };
-        let path = lib_paths.loc_workspace_file(id);
-        let bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    let (viewed_ws, viewed_ws_bytes) = if let Some(id) = viewed_playset_id {
         if let Some(cached) = loc_workspace_cache.get(id) {
-            return (Arc::clone(cached), bytes);
-        }
-        let ws = Arc::new(
-            LocWorkspace::load_or_default(&path, id).unwrap_or_else(|_| LocWorkspace::new(id)),
-        );
-        (ws, bytes)
-    };
-    let (viewed_ws, viewed_ws_bytes) = load_ws_stats(viewed_playset_id);
-    let (ov_loc_modified_entries, ov_loc_modified_files) =
-        if viewed_playset_id == store.syncable.active_playset_id.as_deref() {
-            (viewed_ws.cell_count(), viewed_ws.modified_file_count())
+            let bytes = loc_workspace_bytes.get(id).copied().unwrap_or(0);
+            (Arc::clone(cached), bytes)
         } else {
-            let (active_ws, _) = load_ws_stats(store.syncable.active_playset_id.as_deref());
-            (active_ws.cell_count(), active_ws.modified_file_count())
-        };
+            let path = lib_paths.loc_workspace_file(id);
+            let bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            let ws = Arc::new(
+                LocWorkspace::load_or_default(&path, id).unwrap_or_else(|_| LocWorkspace::new(id)),
+            );
+            (ws, bytes)
+        }
+    } else {
+        (Arc::new(LocWorkspace::new("vanilla")), 0)
+    };
 
     let viewed_file_counts = viewed_ws.file_override_counts();
     let mut csv_file_map: BTreeMap<String, LocFileSummary> = loc_base_catalog
@@ -3217,19 +4149,38 @@ fn build_snapshot(
             .then_with(|| b.modified_count.cmp(&a.modified_count))
             .then_with(|| a.file_name.cmp(&b.file_name))
     });
-    let viewed_sources = viewed_ws.source_summaries();
-    let viewed_modified_entries = viewed_ws.cell_count();
-    let viewed_modified_files = viewed_ws.modified_file_count();
-    let viewed_favorites = viewed_ws.favorite_count();
 
-    // Hangars slice (mutually exclusive — at most one enabled in viewed_ps)
+    Arc::new(LocSlice {
+        total_count: loc_items.len(),
+        enabled_count,
+        items: loc_items,
+        has_lang_dir,
+        has_localization_blk,
+        mounted_blk_entries: store.ledger.managed_blk_entries.clone(),
+        csv_files,
+        languages: loc_base_catalog.languages.clone(),
+        sources: viewed_ws.source_summaries(),
+        modified_entry_count: viewed_ws.cell_count(),
+        modified_file_count: viewed_ws.modified_file_count(),
+        favorite_entry_count: viewed_ws.favorite_count(),
+        workspace_byte_size: viewed_ws_bytes,
+    })
+}
+
+fn build_hangars_slice(
+    store: &ConfigStore,
+    viewed_ps: Option<&Playset>,
+    config_blk: Option<&ConfigBlkStatus>,
+    preview_paths: &PreviewPathCache,
+) -> Arc<HangarsSlice> {
+    let enabled_hangar_id: Option<&str> = viewed_ps.and_then(|p| p.enabled_hangar.as_deref());
     let hangar_items: Vec<HangarItem> = store
         .library
         .hangars
         .iter()
         .map(|rec| {
             let (preview_path, thumb_path) =
-                resolve_preview_paths(&lib_paths, rec.preview_image.as_deref());
+                lookup_cached_preview(preview_paths, rec.preview_image.as_deref());
             HangarItem {
                 enabled: enabled_hangar_id == Some(rec.id.as_str()),
                 preview_path,
@@ -3239,17 +4190,33 @@ fn build_snapshot(
             }
         })
         .collect();
-    let enabled_hangars_count = hangar_items.iter().filter(|i| i.enabled).count();
-    let active_hangar_blk = config_blk.as_ref().and_then(|c| c.hangar_blk.clone());
+    let enabled_count = hangar_items.iter().filter(|i| i.enabled).count();
+    let active_hangar_blk = config_blk.and_then(|c| c.hangar_blk.clone());
 
-    // Missions slice (multi-select in viewed_ps)
+    Arc::new(HangarsSlice {
+        total_count: hangar_items.len(),
+        enabled_count,
+        active_hangar_id: enabled_hangar_id.map(str::to_owned),
+        active_hangar_blk,
+        items: hangar_items,
+    })
+}
+
+fn build_missions_slice(
+    store: &ConfigStore,
+    viewed_ps: Option<&Playset>,
+    preview_paths: &PreviewPathCache,
+) -> Arc<MissionsSlice> {
+    let enabled_missions_set: BTreeSet<&str> = viewed_ps
+        .map(|p| p.enabled_missions.iter().map(String::as_str).collect())
+        .unwrap_or_default();
     let mission_items: Vec<MissionItem> = store
         .library
         .missions
         .iter()
         .map(|rec| {
             let (preview_path, thumb_path) =
-                resolve_preview_paths(&lib_paths, rec.preview_image.as_deref());
+                lookup_cached_preview(preview_paths, rec.preview_image.as_deref());
             MissionItem {
                 enabled: enabled_missions_set.contains(rec.id.as_str()),
                 preview_path,
@@ -3259,45 +4226,51 @@ fn build_snapshot(
             }
         })
         .collect();
-    let enabled_missions_count = mission_items.iter().filter(|i| i.enabled).count();
+    let enabled_count = mission_items.iter().filter(|i| i.enabled).count();
 
-    // Overview counts ALWAYS reflect the real deployed `active_playset_id` (even when Manage is
-    // viewing/editing an inactive playset).
-    let (
-        ov_enabled_skins,
-        ov_enabled_sounds,
-        ov_enabled_sights,
-        ov_enabled_locs,
-        ov_hangars_enabled,
-        ov_missions_enabled,
-        ov_sound_conflict_count,
-    ) = if viewed_playset_id == store.syncable.active_playset_id.as_deref() {
-        (
-            enabled_skins_count,
-            enabled_sounds_count,
-            enabled_sights_count,
-            enabled_locs_count,
-            enabled_hangars_count,
-            enabled_missions_count,
-            sound_graph.conflicts.len(),
-        )
-    } else if let Some(ps) = active_ps {
-        let active_sound_graph =
-            compute_sound_conflicts(&ps.enabled_sounds, &store.library, &ps.disabled_sound_banks);
-        (
-            ps.enabled_skins.len(),
-            ps.enabled_sounds.len(),
-            ps.enabled_sights.len(),
-            ps.enabled_locs.len(),
-            usize::from(ps.enabled_hangar.is_some()),
-            ps.enabled_missions.len(),
-            active_sound_graph.conflicts.len(),
-        )
-    } else {
-        (0, 0, 0, 0, 0, 0, 0)
-    };
+    Arc::new(MissionsSlice {
+        total_count: mission_items.len(),
+        enabled_count,
+        items: mission_items,
+    })
+}
 
-    // Playset summaries
+fn build_settings_slice(
+    store: &ConfigStore,
+    discovered_installations: &[DetectedInstallation],
+    library_same_volume: Option<bool>,
+) -> Arc<SettingsSlice> {
+    Arc::new(SettingsSlice {
+        settings: store.app_settings(),
+        data_root: store.paths().root().to_path_buf(),
+        library_dir: library_dir_for(&store.local.backup_dir),
+        backups_dir: backups_dir_for(&store.local.backup_dir),
+        discovered_installations: discovered_installations.to_vec(),
+        notices: store.notices().to_vec(),
+        library_same_volume,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_overview_slice(
+    store: &ConfigStore,
+    discovered_user_sights: &[UserSightsLocation],
+    active_user_sights_dir: Option<PathBuf>,
+    config_blk: Option<ConfigBlkStatus>,
+    game_version: Option<String>,
+    running_processes: &[String],
+    active_vehicle_names: Arc<BTreeMap<String, String>>,
+    active_skins: &SkinsSlice,
+    active_sounds: &SoundsSlice,
+    active_sights: &SightsSlice,
+    active_loc: &LocSlice,
+    active_hangars: &HangarsSlice,
+    active_missions: &MissionsSlice,
+) -> Arc<OverviewSlice> {
+    let active_ps = store.syncable.active_playset();
+    let is_vanilla = active_ps.is_none();
+    let hangar_blk = config_blk.as_ref().and_then(|c| c.hangar_blk.clone());
+
     let playsets: Vec<PlaysetSummary> = store
         .syncable
         .playsets
@@ -3316,105 +4289,103 @@ fn build_snapshot(
         })
         .collect();
 
-    let overview = Arc::new(OverviewSlice {
+    Arc::new(OverviewSlice {
         game_dir: store.local.game_dir.clone(),
         game_version,
         game_running: !running_processes.is_empty(),
         running_processes: running_processes.to_vec(),
         config_blk,
-        hangar_blk: active_hangar_blk.clone(),
+        hangar_blk,
         active_playset_id: store.syncable.active_playset_id.clone(),
         active_playset_name: active_ps.map(|p| p.name.clone()),
         is_vanilla,
         playsets,
-        total_skins: skin_items.len(),
-        enabled_skins: ov_enabled_skins,
-        total_sounds: sound_items.len(),
-        enabled_sounds: ov_enabled_sounds,
-        total_sights: sight_items.len(),
-        enabled_sights: ov_enabled_sights,
-        total_locs: loc_items.len(),
-        enabled_locs: ov_enabled_locs,
-        loc_modified_entries: ov_loc_modified_entries,
-        loc_modified_files: ov_loc_modified_files,
-        hangars_total: hangar_items.len(),
-        hangars_enabled: ov_hangars_enabled,
-        missions_total: mission_items.len(),
-        missions_enabled: ov_missions_enabled,
-        sound_conflict_count: ov_sound_conflict_count,
+        total_skins: active_skins.total_count,
+        enabled_skins: active_skins.enabled_count,
+        total_sounds: active_sounds.total_count,
+        enabled_sounds: active_sounds.enabled_count,
+        total_sights: active_sights.total_count,
+        enabled_sights: active_sights.enabled_count,
+        total_locs: active_loc.total_count,
+        enabled_locs: active_loc.enabled_count,
+        loc_modified_entries: active_loc.modified_entry_count,
+        loc_modified_files: active_loc.modified_file_count,
+        hangars_total: active_hangars.total_count,
+        hangars_enabled: active_hangars.enabled_count,
+        missions_total: active_missions.total_count,
+        missions_enabled: active_missions.enabled_count,
+        sound_conflict_count: active_sounds.conflicts.len(),
         library_total_bytes: store.library.total_byte_size(),
         deployed_entry_count: store.ledger.entries.len(),
         discovered_user_sights: discovered_user_sights.to_vec(),
         active_user_sights_dir,
         vehicle_names: active_vehicle_names,
-    });
+    })
+}
 
-    let skins = Arc::new(SkinsSlice {
-        total_count: skin_items.len(),
-        enabled_count: enabled_skins_count,
-        items: skin_items,
-    });
+#[allow(clippy::too_many_arguments)]
+fn build_snapshot_full(
+    revision: u64,
+    store: &ConfigStore,
+    discovered_installations: &[DetectedInstallation],
+    discovered_user_sights: &[UserSightsLocation],
+    active_user_sights_dir: Option<PathBuf>,
+    config_blk: Option<ConfigBlkStatus>,
+    game_version: Option<String>,
+    running_processes: &[String],
+    vehicle_names: &VehicleNameCache,
+    active_vehicle_names: &Arc<BTreeMap<String, String>>,
+    library_same_volume: Option<bool>,
+    has_lang_dir: bool,
+    has_localization_blk: bool,
+    preview_paths: &PreviewPathCache,
+    skin_dds_summaries: &HashMap<String, (u64, Option<String>)>,
+    loc_base_catalog: &LocBaseCatalog,
+    loc_workspace_cache: &HashMap<String, Arc<LocWorkspace>>,
+    loc_workspace_bytes: &HashMap<String, u64>,
+    viewed_playset_id: Option<&str>,
+) -> AppSnapshot {
+    let lib_paths = DataPaths::from_root(store.local.backup_dir.clone());
+    let viewed_ps = viewed_playset_id.and_then(|id| store.syncable.get_playset(id));
 
-    let sounds = Arc::new(SoundsSlice {
-        total_count: sound_items.len(),
-        enabled_count: enabled_sounds_count,
-        stale_count: stale_sounds_count,
-        items: sound_items,
-        conflicts: sound_graph.conflicts,
-        effective_banks: sound_graph.effective_banks,
-    });
-
-    let sights = Arc::new(SightsSlice {
-        total_count: sight_items.len(),
-        enabled_count: enabled_sights_count,
-        items: sight_items,
-    });
-
-    let localization = Arc::new(LocSlice {
-        total_count: loc_items.len(),
-        enabled_count: enabled_locs_count,
-        items: loc_items,
+    let skins = build_skins_slice(
+        store,
+        viewed_ps,
+        vehicle_names,
+        preview_paths,
+        skin_dds_summaries,
+    );
+    let sounds = build_sounds_slice(store, viewed_ps, game_version.as_deref(), preview_paths);
+    let sights = build_sights_slice(store, viewed_ps, preview_paths);
+    let localization = build_loc_slice(
+        store,
+        &lib_paths,
+        viewed_playset_id,
+        viewed_ps,
         has_lang_dir,
         has_localization_blk,
-        mounted_blk_entries: store.ledger.managed_blk_entries.clone(),
-        csv_files,
-        languages: loc_base_catalog.languages.clone(),
-        sources: viewed_sources,
-        modified_entry_count: viewed_modified_entries,
-        modified_file_count: viewed_modified_files,
-        favorite_entry_count: viewed_favorites,
-        workspace_byte_size: viewed_ws_bytes,
-    });
-
-    let hangars = Arc::new(HangarsSlice {
-        total_count: hangar_items.len(),
-        enabled_count: enabled_hangars_count,
-        active_hangar_id: enabled_hangar_id.map(str::to_owned),
-        active_hangar_blk,
-        items: hangar_items,
-    });
-
-    let missions = Arc::new(MissionsSlice {
-        total_count: mission_items.len(),
-        enabled_count: enabled_missions_count,
-        items: mission_items,
-    });
-
-    let library_same_volume = store
-        .local
-        .game_dir
-        .as_deref()
-        .and_then(|game| wingman_sys::is_same_volume(&store.local.backup_dir, game).ok());
-
-    let settings = Arc::new(SettingsSlice {
-        settings: store.app_settings(),
-        data_root: store.paths().root().to_path_buf(),
-        library_dir: library_dir_for(&store.local.backup_dir),
-        backups_dir: backups_dir_for(&store.local.backup_dir),
-        discovered_installations: discovered_installations.to_vec(),
-        notices: store.notices().to_vec(),
-        library_same_volume,
-    });
+        loc_base_catalog,
+        loc_workspace_cache,
+        loc_workspace_bytes,
+    );
+    let hangars = build_hangars_slice(store, viewed_ps, config_blk.as_ref(), preview_paths);
+    let missions = build_missions_slice(store, viewed_ps, preview_paths);
+    let settings = build_settings_slice(store, discovered_installations, library_same_volume);
+    let overview = build_overview_slice(
+        store,
+        discovered_user_sights,
+        active_user_sights_dir,
+        config_blk,
+        game_version,
+        running_processes,
+        Arc::clone(active_vehicle_names),
+        &skins,
+        &sounds,
+        &sights,
+        &localization,
+        &hangars,
+        &missions,
+    );
 
     AppSnapshot {
         revision,
@@ -3429,7 +4400,7 @@ fn build_snapshot(
     }
 }
 
-fn resolve_preview_paths(
+fn resolve_preview_paths_on_disk(
     lib_paths: &DataPaths,
     preview_rel: Option<&str>,
 ) -> (Option<PathBuf>, Option<PathBuf>) {
@@ -3449,81 +4420,6 @@ fn resolve_preview_paths(
         .filter(|p| p.is_file())
         .or_else(|| Some(main_path.clone()));
     (Some(main_path), thumb_path)
-}
-
-fn load_vehicle_names_from_lang(game_dir: &Path) -> VehicleNameCache {
-    let units_csv = GamePaths::new(game_dir.to_path_buf())
-        .lang_dir()
-        .join("units.csv");
-    if !units_csv.is_file() {
-        return VehicleNameCache::new();
-    }
-    let Ok(table) = CsvTable::parse_file(&units_csv) else {
-        return VehicleNameCache::new();
-    };
-    let zh_col = table.find_column("Chinese");
-    let en_col = table.find_column("English");
-    if zh_col.is_none() && en_col.is_none() {
-        return VehicleNameCache::new();
-    }
-
-    // Track per-stem priority (`_shop` = 4 > `_0` = 3 > `_1` = 2 > `_2` = 1) so the cleanest
-    // hangar/shop localized name always wins while still covering units that omit `_shop`.
-    #[derive(Default)]
-    struct BestVehicleName {
-        zh_prio: u8,
-        zh: Option<String>,
-        en_prio: u8,
-        en: Option<String>,
-    }
-    let mut best: BTreeMap<String, BestVehicleName> = BTreeMap::new();
-    for row in &table.rows {
-        let key = row.key();
-        let (vehicle_id, prio) = if let Some(stem) = key.strip_suffix("_shop") {
-            (stem, 4u8)
-        } else if let Some(stem) = key.strip_suffix("_0") {
-            (stem, 3u8)
-        } else if let Some(stem) = key.strip_suffix("_1") {
-            (stem, 2u8)
-        } else if let Some(stem) = key.strip_suffix("_2") {
-            (stem, 1u8)
-        } else {
-            continue;
-        };
-        if vehicle_id.is_empty() {
-            continue;
-        }
-        let zh = zh_col
-            .and_then(|c| row.get(c))
-            .map(clean_csv_display_name)
-            .filter(|s| !s.is_empty());
-        let en = en_col
-            .and_then(|c| row.get(c))
-            .map(clean_csv_display_name)
-            .filter(|s| !s.is_empty());
-        if zh.is_none() && en.is_none() {
-            continue;
-        }
-        let lower_id = vehicle_id.to_ascii_lowercase();
-        let entry = best.entry(lower_id).or_default();
-        if let Some(zh_val) = zh
-            && prio > entry.zh_prio
-        {
-            entry.zh_prio = prio;
-            entry.zh = Some(zh_val);
-        }
-        if let Some(en_val) = en
-            && prio > entry.en_prio
-        {
-            entry.en_prio = prio;
-            entry.en = Some(en_val);
-        }
-    }
-    best.into_iter().map(|(k, v)| (k, (v.zh, v.en))).collect()
-}
-
-fn clean_csv_display_name(raw: &str) -> String {
-    raw.replace('\u{200B}', "").trim().to_owned()
 }
 
 fn resolve_vehicle_display_name(

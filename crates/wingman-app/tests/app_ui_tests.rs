@@ -4121,7 +4121,12 @@ fn hangar_mission_detail_sheet_overlaps_and_playset_clone_rename(cx: &mut TestAp
         assert!(window.try_find("manage-playset-menu-rename").is_some());
         window.click("manage-playset-menu-clone", cx);
         window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
 
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
         let ov = &store.read(cx).snapshot().overview;
         assert_eq!(ov.playsets.len(), 2);
         assert_eq!(store.read(cx).manage_playset_name(), Some("BaseSet (副本)"));
@@ -5408,7 +5413,12 @@ fn playset_menu_per_row_duplicate_dialog_clones_and_selects_without_selecting_so
         // Confirm dialog with suggested pre-filled name ("陆战测试 (副本)")
         window.click("confirm", cx);
         window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
 
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
         let ov = &store.read(cx).snapshot().overview;
         assert_eq!(
             ov.playsets.len(),

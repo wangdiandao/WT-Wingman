@@ -40,7 +40,8 @@ pub use wingman_mods::{
     EffectiveBankEntry, ExistingModMatch, ExtractedLocPackForDiff, HangarDetails, ImportPlan,
     ImportReport, ImportVariant, ImportedMod, IncompleteReason, MissionDetails, ModKind,
     ReconcileReport, RejectedReason, SavedPreview, SightDetails, SightPatchReport, SkinDetails,
-    SkinExtensionMismatch, SkinFixReport, SniffOutcome, SniffResult, SniffWarning, UnsupportedKind,
-    VariantMetadata, classify_bank_domain, classify_bank_domains, detect_existing_matches,
-    is_sound_version_stale, major_minor_version, normalize_sight_scope, thumb_rel_path,
+    SkinExtensionMismatch, SkinFixReport, SniffOutcome, SniffResult, SniffWarning, SurfaceMask,
+    UnsupportedKind, VariantMetadata, classify_bank_domain, classify_bank_domains,
+    detect_existing_matches, is_sound_version_stale, major_minor_version, normalize_sight_scope,
+    thumb_rel_path,
 };

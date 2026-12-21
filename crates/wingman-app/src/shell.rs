@@ -42,9 +42,9 @@ use crate::features::settings::{SettingsCallbacks, SettingsView};
 use crate::i18n::apply_locale;
 use crate::icons::{brand_logo_image, symbol_icon, symbol_icon_filled};
 use crate::store::{
-    AppStore, ManageCategory, SidebarRoute, adopt_missions_on_core, adopt_sights_on_core,
-    adopt_skins_on_core, adopt_sounds_on_core, commit_import_on_core, format_core_error,
-    lock_and_run, sniff_on_core,
+    AppStore, ManageCategory, SidebarRoute, commit_import_for_manage_on_core,
+    commit_imports_batch_for_manage_on_core, discard_staged_on_core, format_core_error,
+    lock_and_run_for_manage, sniff_staged_on_core,
 };
 use crate::theme::{build_theme_with, role_color};
 
@@ -143,6 +143,12 @@ pub struct AppShell {
 
     // Tracks whether the active GPUI drag is an OS ExternalPaths file drop (never internal DnD)
     dragging_external_paths: bool,
+
+    // Route-aware store notification tracking so hidden tabs do not re-render on background updates
+    store_notify_gen: u64,
+    home_synced_gen: u64,
+    manage_synced_gen: u64,
+    settings_synced_gen: u64,
 
     _subscriptions: Vec<Subscription>,
     _game_status_poll_task: Task<()>,
@@ -312,8 +318,7 @@ impl AppShell {
                     },
                     move |_, cx| {
                         let _ = weak_settings.update(cx, |shell, cx| {
-                            shell.route = SidebarRoute::Settings;
-                            cx.notify();
+                            shell.set_route(SidebarRoute::Settings, cx);
                         });
                     },
                     move |window, cx| {
@@ -439,12 +444,24 @@ impl AppShell {
 
         let mut subscriptions = Vec::new();
         subscriptions.push(cx.observe(&store, |this, _, cx| {
-            this.home.update(cx, |_, cx| cx.notify());
-            this.manage.update(cx, |m, cx| {
-                m.notify_localization(cx);
-                cx.notify();
-            });
-            this.settings.update(cx, |_, cx| cx.notify());
+            this.store_notify_gen = this.store_notify_gen.wrapping_add(1);
+            match this.route {
+                SidebarRoute::Home => {
+                    this.home_synced_gen = this.store_notify_gen;
+                    this.home.update(cx, |_, cx| cx.notify());
+                }
+                SidebarRoute::Manage => {
+                    this.manage_synced_gen = this.store_notify_gen;
+                    this.manage.update(cx, |m, cx| {
+                        m.notify_localization(cx);
+                        cx.notify();
+                    });
+                }
+                SidebarRoute::Settings => {
+                    this.settings_synced_gen = this.store_notify_gen;
+                    this.settings.update(cx, |_, cx| cx.notify());
+                }
+            }
             cx.notify();
         }));
         subscriptions.push(cx.observe_window_appearance(window, |this, window, cx| {
@@ -558,38 +575,50 @@ impl AppShell {
             import_error_dialog,
             import_error_message: SharedString::default(),
             dragging_external_paths: false,
+            store_notify_gen: 0,
+            home_synced_gen: 0,
+            manage_synced_gen: 0,
+            settings_synced_gen: 0,
             _subscriptions: subscriptions,
             _game_status_poll_task: game_status_poll_task,
         }
     }
 
-    /// Performs a lightweight background check for running War Thunder processes and refreshes
-    /// the store environment snapshot **only** when the running state actually changes, keeping
-    /// idle redraws at 0 fps.
+    /// Performs a lightweight background check for running War Thunder processes **without
+    /// acquiring `WingmanCore`'s mutex**, and refreshes only the lightweight process state
+    /// (`refresh_running_processes`) when the running state actually changes.
     async fn poll_game_running_once(store: &Entity<AppStore>, cx: &mut AsyncWindowContext) -> bool {
-        let Ok((prev_running, core)) = cx.update(|_, cx| {
+        let Ok((prev_running, checker, core, manage_playset_id)) = cx.update(|_, cx| {
             let s = store.read(cx);
-            (s.snapshot().overview.game_running, s.core_handle())
+            (
+                s.snapshot().overview.game_running,
+                s.process_checker(),
+                s.core_handle(),
+                s.manage_playset_id().map(str::to_owned),
+            )
         }) else {
             return false;
         };
 
-        let refreshed_snapshot = cx
+        let refreshed = cx
             .background_executor()
             .spawn(async move {
-                let mut guard = core.lock().expect("WingmanCore mutex poisoned");
-                let running_now = guard.is_war_thunder_running();
+                let running_now = checker.is_war_thunder_running();
                 if running_now == prev_running {
                     return None;
                 }
-                Some(guard.refresh_environment())
+                let (_, active, manage) = lock_and_run_for_manage(&core, manage_playset_id, |c| {
+                    c.refresh_running_processes();
+                    Ok(())
+                });
+                Some((active, manage))
             })
             .await;
 
-        if let Some(snap) = refreshed_snapshot {
+        if let Some((active, manage)) = refreshed {
             return cx
                 .update(|_, cx| {
-                    store.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+                    store.update(cx, |s, cx| s.apply_snapshots(active, manage, cx));
                 })
                 .is_ok();
         }
@@ -611,13 +640,35 @@ impl AppShell {
         });
     }
 
+    fn set_route(&mut self, route: SidebarRoute, cx: &mut Context<Self>) {
+        self.route = route;
+        match route {
+            SidebarRoute::Home if self.home_synced_gen != self.store_notify_gen => {
+                self.home_synced_gen = self.store_notify_gen;
+                self.home.update(cx, |_, cx| cx.notify());
+            }
+            SidebarRoute::Manage if self.manage_synced_gen != self.store_notify_gen => {
+                self.manage_synced_gen = self.store_notify_gen;
+                self.manage.update(cx, |m, cx| {
+                    m.notify_localization(cx);
+                    cx.notify();
+                });
+            }
+            SidebarRoute::Settings if self.settings_synced_gen != self.store_notify_gen => {
+                self.settings_synced_gen = self.store_notify_gen;
+                self.settings.update(cx, |_, cx| cx.notify());
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
     fn navigate_to_manage(&mut self, category: Option<ManageCategory>, cx: &mut Context<Self>) {
-        self.route = SidebarRoute::Manage;
+        self.set_route(SidebarRoute::Manage, cx);
         if let Some(cat) = category {
             self.manage
                 .update(cx, |view, cx| view.set_category(cat, cx));
         }
-        cx.notify();
     }
 
     // -------------------------------------------------------------------------
@@ -782,43 +833,83 @@ impl AppShell {
             cx.notify();
             return false;
         }
+        let duplicate_exists = self
+            .store
+            .read(cx)
+            .snapshot()
+            .overview
+            .playsets
+            .iter()
+            .any(|ps| ps.name.eq_ignore_ascii_case(&trimmed));
+        if duplicate_exists {
+            self.duplicate_playset_error = Some(
+                rust_i18n::t!("error.duplicate_playset", name = trimmed)
+                    .into_owned()
+                    .into(),
+            );
+            cx.notify();
+            return false;
+        }
 
-        let (core, game_running) = {
+        self.pending_duplicate_playset = None;
+        self.duplicate_playset_error = None;
+
+        let (core, manage_playset_id, game_running) = {
             let s = self.store.read(cx);
-            (s.core_handle(), s.snapshot().overview.game_running)
+            (
+                s.core_handle(),
+                s.manage_playset_id().map(str::to_owned),
+                s.snapshot().overview.game_running,
+            )
         };
-        let (res, snap) = lock_and_run(&core, |c| {
-            c.duplicate_playset(&source_id, trimmed.clone())
-                .map_err(Box::new)
-        });
-        self.store.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+        let store = self.store.clone();
+        let snackbar = self.snackbar.clone();
 
-        match res {
-            Ok(new_id) => {
-                self.pending_duplicate_playset = None;
-                self.duplicate_playset_error = None;
-                let msg =
-                    rust_i18n::t!("import_playset.duplicated_toast", name = trimmed).into_owned();
-                self.show_toast(msg, window, cx);
-                match origin {
-                    CreatePlaysetOrigin::Manage => {
-                        self.store
-                            .update(cx, |s, cx| s.set_manage_playset_id(Some(new_id), cx));
-                    }
-                    CreatePlaysetOrigin::Home => {
-                        if !game_running {
-                            self.switch_playset(Some(new_id), window, cx);
+        cx.spawn_in(window, async move |weak, cx| {
+            let name_for_core = trimmed.clone();
+            let (res, active_snap, manage_snap) = cx
+                .background_executor()
+                .spawn(async move {
+                    lock_and_run_for_manage(&core, manage_playset_id, |c| {
+                        c.duplicate_playset(&source_id, name_for_core)
+                            .map_err(Box::new)
+                    })
+                })
+                .await;
+
+            let _ = cx.update(|window, cx| {
+                store.update(cx, |s, cx| s.apply_snapshots(active_snap, manage_snap, cx));
+                match res {
+                    Ok(new_id) => {
+                        let msg = rust_i18n::t!("import_playset.duplicated_toast", name = trimmed)
+                            .into_owned();
+                        snackbar.update(cx, |host, cx| {
+                            host.replace(Snackbar::new(msg), window, cx);
+                        });
+                        match origin {
+                            CreatePlaysetOrigin::Manage => {
+                                store.update(cx, |s, cx| s.set_manage_playset_id(Some(new_id), cx));
+                            }
+                            CreatePlaysetOrigin::Home => {
+                                if !game_running {
+                                    let _ = weak.update(cx, |shell, cx| {
+                                        shell.switch_playset(Some(new_id), window, cx);
+                                    });
+                                }
+                            }
                         }
                     }
+                    Err(err) => {
+                        let msg = format_core_error(&err);
+                        snackbar.update(cx, |host, cx| {
+                            host.replace(Snackbar::new(msg), window, cx);
+                        });
+                    }
                 }
-                true
-            }
-            Err(err) => {
-                self.duplicate_playset_error = Some(format_core_error(&err).into());
-                cx.notify();
-                false
-            }
-        }
+            });
+        })
+        .detach();
+        true
     }
 
     fn clone_playset(
@@ -830,23 +921,46 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         let candidate = self.suggest_duplicate_playset_name(&source_name, cx);
+        let (core, manage_playset_id) = {
+            let s = self.store.read(cx);
+            (s.core_handle(), s.manage_playset_id().map(str::to_owned))
+        };
+        let store = self.store.clone();
+        let snackbar = self.snackbar.clone();
 
-        match self
-            .store
-            .update(cx, |s, cx| s.clone_playset(&source_id, &candidate, cx))
-        {
-            Ok(cloned) => {
-                let msg = rust_i18n::t!("playset.cloned_toast", name = cloned.name).into_owned();
-                self.show_toast(msg, window, cx);
-                if origin == CreatePlaysetOrigin::Manage {
-                    self.store
-                        .update(cx, |s, cx| s.set_manage_playset_id(Some(cloned.id), cx));
+        cx.spawn_in(window, async move |_, cx| {
+            let (res, active_snap, manage_snap) = cx
+                .background_executor()
+                .spawn(async move {
+                    lock_and_run_for_manage(&core, manage_playset_id, |c| {
+                        c.clone_playset(&source_id, &candidate).map_err(Box::new)
+                    })
+                })
+                .await;
+
+            let _ = cx.update(|window, cx| {
+                store.update(cx, |s, cx| s.apply_snapshots(active_snap, manage_snap, cx));
+                match res {
+                    Ok(cloned) => {
+                        let msg =
+                            rust_i18n::t!("playset.cloned_toast", name = cloned.name).into_owned();
+                        snackbar.update(cx, |host, cx| {
+                            host.replace(Snackbar::new(msg), window, cx);
+                        });
+                        if origin == CreatePlaysetOrigin::Manage {
+                            store.update(cx, |s, cx| s.set_manage_playset_id(Some(cloned.id), cx));
+                        }
+                    }
+                    Err(err) => {
+                        let msg = format_core_error(&err);
+                        snackbar.update(cx, |host, cx| {
+                            host.replace(Snackbar::new(msg), window, cx);
+                        });
+                    }
                 }
-            }
-            Err(err) => {
-                self.show_toast(format_core_error(&err), window, cx);
-            }
-        }
+            });
+        })
+        .detach();
     }
 
     fn open_delete_playset_dialog(
@@ -866,20 +980,25 @@ impl AppShell {
         let Some((id, name)) = self.pending_delete_playset.take() else {
             return;
         };
-        let core = self.store.read(cx).core_handle();
+        let (core, manage_playset_id) = {
+            let s = self.store.read(cx);
+            (s.core_handle(), s.manage_playset_id().map(str::to_owned))
+        };
         let store = self.store.clone();
         let snackbar = self.snackbar.clone();
 
         cx.spawn_in(window, async move |_, cx| {
-            let (res, snap) = cx
+            let (res, active_snap, manage_snap) = cx
                 .background_executor()
-                .spawn(
-                    async move { lock_and_run(&core, |c| c.delete_playset(&id).map_err(Box::new)) },
-                )
+                .spawn(async move {
+                    lock_and_run_for_manage(&core, manage_playset_id, |c| {
+                        c.delete_playset(&id).map_err(Box::new)
+                    })
+                })
                 .await;
 
             let _ = cx.update(|window, cx| {
-                store.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+                store.update(cx, |s, cx| s.apply_snapshots(active_snap, manage_snap, cx));
                 let msg = match res {
                     Ok(_) => rust_i18n::t!("playset.deleted_toast", name = name).into_owned(),
                     Err(err) => format_core_error(&err),
@@ -905,30 +1024,37 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let target_name = playset_id.as_ref().and_then(|id| {
-            self.store
-                .read(cx)
-                .snapshot()
-                .overview
-                .playsets
-                .iter()
-                .find(|p| &p.id == id)
-                .map(|p| p.name.clone())
-        });
-        let core = self.store.read(cx).core_handle();
+        let (core, manage_playset_id, target_name) = {
+            let s = self.store.read(cx);
+            let name = playset_id.as_ref().and_then(|id| {
+                s.snapshot()
+                    .overview
+                    .playsets
+                    .iter()
+                    .find(|p| &p.id == id)
+                    .map(|p| p.name.clone())
+            });
+            (
+                s.core_handle(),
+                s.manage_playset_id().map(str::to_owned),
+                name,
+            )
+        };
         let store = self.store.clone();
         let snackbar = self.snackbar.clone();
 
         cx.spawn_in(window, async move |_, cx| {
-            let (res, snap) = cx
+            let (res, active_snap, manage_snap) = cx
                 .background_executor()
                 .spawn(async move {
-                    lock_and_run(&core, |c| c.switch_playset(playset_id).map_err(Box::new))
+                    lock_and_run_for_manage(&core, manage_playset_id, |c| {
+                        c.switch_playset(playset_id).map_err(Box::new)
+                    })
                 })
                 .await;
 
             let _ = cx.update(|window, cx| {
-                store.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+                store.update(cx, |s, cx| s.apply_snapshots(active_snap, manage_snap, cx));
                 let msg = match res {
                     Ok(_) => match target_name {
                         Some(name) => {
@@ -970,10 +1096,11 @@ impl AppShell {
         let snackbar = self.snackbar.clone();
 
         cx.spawn_in(window, async move |_, cx| {
-            let (res, snap) = cx
+            let (res, active_snap, manage_snap) = cx
                 .background_executor()
                 .spawn(async move {
-                    lock_and_run(&core, |c| {
+                    let manage_id = Some(playset_id.clone());
+                    lock_and_run_for_manage(&core, manage_id, |c| {
                         c.toggle_mod_in_playset(&playset_id, kind, &mod_id, enabled)
                             .map_err(Box::new)
                     })
@@ -981,7 +1108,7 @@ impl AppShell {
                 .await;
 
             let _ = cx.update(|window, cx| {
-                store.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+                store.update(cx, |s, cx| s.apply_snapshots(active_snap, manage_snap, cx));
                 let msg = match res {
                     Ok(_) => {
                         if enabled {
@@ -1019,10 +1146,11 @@ impl AppShell {
         let snackbar = self.snackbar.clone();
 
         cx.spawn_in(window, async move |_, cx| {
-            let (res, snap) = cx
+            let (res, active_snap, manage_snap) = cx
                 .background_executor()
                 .spawn(async move {
-                    lock_and_run(&core, |c| {
+                    let manage_id = Some(playset_id.clone());
+                    lock_and_run_for_manage(&core, manage_id, |c| {
                         c.reorder_sound_in_playset(&playset_id, &mod_id, target_index)
                             .map_err(Box::new)
                     })
@@ -1030,7 +1158,7 @@ impl AppShell {
                 .await;
 
             let _ = cx.update(|window, cx| {
-                store.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+                store.update(cx, |s, cx| s.apply_snapshots(active_snap, manage_snap, cx));
                 let msg = match res {
                     Ok(_) => {
                         rust_i18n::t!("manage.priority_moved", name = display_name).into_owned()
@@ -1063,22 +1191,25 @@ impl AppShell {
         let Some((kind, id, name)) = self.pending_delete_mod.take() else {
             return;
         };
-        let core = self.store.read(cx).core_handle();
+        let (core, manage_playset_id) = {
+            let s = self.store.read(cx);
+            (s.core_handle(), s.manage_playset_id().map(str::to_owned))
+        };
         let store = self.store.clone();
         let snackbar = self.snackbar.clone();
 
         cx.spawn_in(window, async move |_, cx| {
-            let (res, snap) = cx
+            let (res, active_snap, manage_snap) = cx
                 .background_executor()
                 .spawn(async move {
-                    lock_and_run(&core, |c| {
+                    lock_and_run_for_manage(&core, manage_playset_id, |c| {
                         c.remove_mod_from_library(kind, &id).map_err(Box::new)
                     })
                 })
                 .await;
 
             let _ = cx.update(|window, cx| {
-                store.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+                store.update(cx, |s, cx| s.apply_snapshots(active_snap, manage_snap, cx));
                 let msg = match res {
                     Ok(_) => rust_i18n::t!("manage.deleted_mod_toast", name = name).into_owned(),
                     Err(err) => format_core_error(&err),
@@ -1096,18 +1227,25 @@ impl AppShell {
     // -------------------------------------------------------------------------
 
     fn run_auto_detect_games(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let core = self.store.read(cx).core_handle();
+        let (core, manage_playset_id) = {
+            let s = self.store.read(cx);
+            (s.core_handle(), s.manage_playset_id().map(str::to_owned))
+        };
         let store = self.store.clone();
         let snackbar = self.snackbar.clone();
 
         cx.spawn_in(window, async move |_, cx| {
-            let (res, snap) = cx
+            let (res, active_snap, manage_snap) = cx
                 .background_executor()
-                .spawn(async move { lock_and_run(&core, |c| c.discover_games().map_err(Box::new)) })
+                .spawn(async move {
+                    lock_and_run_for_manage(&core, manage_playset_id, |c| {
+                        c.discover_games().map_err(Box::new)
+                    })
+                })
                 .await;
 
             let _ = cx.update(|window, cx| {
-                store.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+                store.update(cx, |s, cx| s.apply_snapshots(active_snap, manage_snap, cx));
                 let msg = match res {
                     Ok(found) if !found.is_empty() => {
                         rust_i18n::t!("home.detect_found", count = found.len()).into_owned()
@@ -1134,6 +1272,10 @@ impl AppShell {
                     .into(),
             ),
         });
+        let (core, manage_playset_id) = {
+            let s = self.store.read(cx);
+            (s.core_handle(), s.manage_playset_id().map(str::to_owned))
+        };
         let store = self.store.clone();
         let snackbar = self.snackbar.clone();
 
@@ -1141,8 +1283,18 @@ impl AppShell {
             if let Ok(Ok(Some(mut paths))) = rx.await
                 && let Some(dir) = paths.pop()
             {
+                let (res, active_snap, manage_snap) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        lock_and_run_for_manage(&core, manage_playset_id, |c| {
+                            c.set_game_dir(dir).map_err(Box::new)
+                        })
+                    })
+                    .await;
+
                 let _ = cx.update(|window, cx| {
-                    let msg = match store.update(cx, |s, cx| s.set_game_dir(dir, cx)) {
+                    store.update(cx, |s, cx| s.apply_snapshots(active_snap, manage_snap, cx));
+                    let msg = match res {
                         Ok(_) => rust_i18n::t!("settings.game_dir_changed").into_owned(),
                         Err(err) => format_core_error(&err),
                     };
@@ -1166,7 +1318,10 @@ impl AppShell {
                     .into(),
             ),
         });
-        let core = self.store.read(cx).core_handle();
+        let (core, manage_playset_id) = {
+            let s = self.store.read(cx);
+            (s.core_handle(), s.manage_playset_id().map(str::to_owned))
+        };
         let store = self.store.clone();
         let snackbar = self.snackbar.clone();
 
@@ -1174,15 +1329,17 @@ impl AppShell {
             if let Ok(Ok(Some(mut paths))) = rx.await
                 && let Some(dir) = paths.pop()
             {
-                let (res, snap) = cx
+                let (res, active_snap, manage_snap) = cx
                     .background_executor()
                     .spawn(async move {
-                        lock_and_run(&core, |c| c.set_backup_dir(dir, true).map_err(Box::new))
+                        lock_and_run_for_manage(&core, manage_playset_id, |c| {
+                            c.set_backup_dir(dir, true).map_err(Box::new)
+                        })
                     })
                     .await;
 
                 let _ = cx.update(|window, cx| {
-                    store.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+                    store.update(cx, |s, cx| s.apply_snapshots(active_snap, manage_snap, cx));
                     let msg = match res {
                         Ok(()) => rust_i18n::t!("settings.backup_dir_changed").into_owned(),
                         Err(err) => format_core_error(&err),
@@ -1247,18 +1404,25 @@ impl AppShell {
     }
 
     fn run_adopt_skins(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let core = self.store.read(cx).core_handle();
+        let (core, manage_playset_id) = {
+            let s = self.store.read(cx);
+            (s.core_handle(), s.manage_playset_id().map(str::to_owned))
+        };
         let store = self.store.clone();
         let snackbar = self.snackbar.clone();
 
         cx.spawn_in(window, async move |_, cx| {
-            let (res, snap) = cx
+            let (res, active_snap, manage_snap) = cx
                 .background_executor()
-                .spawn(async move { adopt_skins_on_core(&core) })
+                .spawn(async move {
+                    lock_and_run_for_manage(&core, manage_playset_id, |c| {
+                        c.adopt_existing_user_skins().map_err(Box::new)
+                    })
+                })
                 .await;
 
             let _ = cx.update(|window, cx| {
-                store.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+                store.update(cx, |s, cx| s.apply_snapshots(active_snap, manage_snap, cx));
                 let msg = match res {
                     Ok(adopted) if !adopted.is_empty() => {
                         rust_i18n::t!("manage.adopt_skins_done", count = adopted.len()).into_owned()
@@ -1275,18 +1439,25 @@ impl AppShell {
     }
 
     fn run_adopt_sights(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let core = self.store.read(cx).core_handle();
+        let (core, manage_playset_id) = {
+            let s = self.store.read(cx);
+            (s.core_handle(), s.manage_playset_id().map(str::to_owned))
+        };
         let store = self.store.clone();
         let snackbar = self.snackbar.clone();
 
         cx.spawn_in(window, async move |_, cx| {
-            let (res, snap) = cx
+            let (res, active_snap, manage_snap) = cx
                 .background_executor()
-                .spawn(async move { adopt_sights_on_core(&core) })
+                .spawn(async move {
+                    lock_and_run_for_manage(&core, manage_playset_id, |c| {
+                        c.adopt_existing_user_sights().map_err(Box::new)
+                    })
+                })
                 .await;
 
             let _ = cx.update(|window, cx| {
-                store.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+                store.update(cx, |s, cx| s.apply_snapshots(active_snap, manage_snap, cx));
                 let msg = match res {
                     Ok(adopted) if !adopted.is_empty() => {
                         rust_i18n::t!("manage.adopt_sights_done", count = adopted.len())
@@ -1304,18 +1475,25 @@ impl AppShell {
     }
 
     fn run_adopt_sounds(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let core = self.store.read(cx).core_handle();
+        let (core, manage_playset_id) = {
+            let s = self.store.read(cx);
+            (s.core_handle(), s.manage_playset_id().map(str::to_owned))
+        };
         let store = self.store.clone();
         let snackbar = self.snackbar.clone();
 
         cx.spawn_in(window, async move |_, cx| {
-            let (res, snap) = cx
+            let (res, active_snap, manage_snap) = cx
                 .background_executor()
-                .spawn(async move { adopt_sounds_on_core(&core) })
+                .spawn(async move {
+                    lock_and_run_for_manage(&core, manage_playset_id, |c| {
+                        c.adopt_existing_sound_mods().map_err(Box::new)
+                    })
+                })
                 .await;
 
             let _ = cx.update(|window, cx| {
-                store.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+                store.update(cx, |s, cx| s.apply_snapshots(active_snap, manage_snap, cx));
                 let msg = match res {
                     Ok(adopted) if !adopted.is_empty() => {
                         rust_i18n::t!("manage.adopt_sounds_done", count = adopted.len())
@@ -1333,18 +1511,25 @@ impl AppShell {
     }
 
     fn run_adopt_missions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let core = self.store.read(cx).core_handle();
+        let (core, manage_playset_id) = {
+            let s = self.store.read(cx);
+            (s.core_handle(), s.manage_playset_id().map(str::to_owned))
+        };
         let store = self.store.clone();
         let snackbar = self.snackbar.clone();
 
         cx.spawn_in(window, async move |_, cx| {
-            let (res, snap) = cx
+            let (res, active_snap, manage_snap) = cx
                 .background_executor()
-                .spawn(async move { adopt_missions_on_core(&core) })
+                .spawn(async move {
+                    lock_and_run_for_manage(&core, manage_playset_id, |c| {
+                        c.adopt_existing_user_missions().map_err(Box::new)
+                    })
+                })
                 .await;
 
             let _ = cx.update(|window, cx| {
-                store.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+                store.update(cx, |s, cx| s.apply_snapshots(active_snap, manage_snap, cx));
                 let msg = match res {
                     Ok(adopted) if !adopted.is_empty() => {
                         rust_i18n::t!("manage.adopt_missions_done", count = adopted.len())
@@ -1377,28 +1562,182 @@ impl AppShell {
         if self.import_in_flight || self.import_session.is_some() {
             return;
         }
-        let Some(next_path) = self.import_queue.pop_front() else {
+        if self.import_queue.is_empty() {
             return;
-        };
+        }
+
+        // Single-file drop: sniff staged and flow through standard handler.
+        if self.import_queue.len() == 1 {
+            let next_path = self.import_queue.pop_front().expect("checked non-empty");
+            self.import_in_flight = true;
+            self.store.update(cx, |s, cx| {
+                s.set_busy_message(Some(rust_i18n::t!("import.sniffing").into_owned()), cx);
+            });
+            let core = self.store.read(cx).core_handle();
+
+            cx.spawn_in(window, async move |weak, cx| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move { sniff_staged_on_core(&core, &next_path) })
+                    .await;
+
+                let _ = weak.update_in(cx, |shell, window, cx| {
+                    shell.import_in_flight = false;
+                    shell.store.update(cx, |s, cx| s.set_busy_message(None, cx));
+                    match res {
+                        Ok(plan) => shell.handle_sniff_result(plan, window, cx),
+                        Err(err) => shell.open_import_error(format_core_error(&err), window, cx),
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
+
+        // Multi-file drop: pop up to 4 paths (matching staging LRU cap), sniff staged on the
+        // background thread, batch-commit consecutive non-interactive ready packages in ONE
+        // save + ONE surface-scoped reconcile + ONE snapshot rebuild, and stop at any item
+        // requiring ImportSheet / Localization Diff Review / error dialog.
+        let batch_len = self.import_queue.len().min(4);
+        let mut batch_paths: Vec<PathBuf> = (0..batch_len)
+            .filter_map(|_| self.import_queue.pop_front())
+            .collect();
 
         self.import_in_flight = true;
         self.store.update(cx, |s, cx| {
-            s.set_busy_message(Some(rust_i18n::t!("import.sniffing").into_owned()), cx);
+            s.set_busy_message(Some(rust_i18n::t!("import.importing").into_owned()), cx);
         });
-        let core = self.store.read(cx).core_handle();
+        let (core, manage_playset_id, target_playset_id, can_enable_target) = {
+            let s = self.store.read(cx);
+            let manage_id = s.manage_playset_id().map(str::to_owned);
+            let (target_id, can_enable) = if s.is_manage_playset_locked() {
+                (None, false)
+            } else {
+                let has = manage_id.is_some();
+                (manage_id.clone(), has)
+            };
+            (s.core_handle(), manage_id, target_id, can_enable)
+        };
 
         cx.spawn_in(window, async move |weak, cx| {
-            let res = cx
+            let outcome = cx
                 .background_executor()
-                .spawn(async move { sniff_on_core(&core, &next_path) })
+                .spawn(async move {
+                    let mut auto_items: Vec<(SniffResult, Vec<String>, CommitImportOptions)> =
+                        Vec::new();
+                    let mut last_auto_kind: Option<ModKind> = None;
+                    let mut deferred_result: Option<crate::store::StoreResult<SniffResult>> = None;
+                    let mut remaining: Vec<PathBuf> = Vec::new();
+
+                    let mut iter = batch_paths.drain(..);
+                    while let Some(path) = iter.next() {
+                        match sniff_staged_on_core(&core, &path) {
+                            Ok(plan) => {
+                                let auto_selection = match &plan.outcome {
+                                    SniffOutcome::Ready { kind, variants, .. }
+                                        if *kind != ModKind::Localization
+                                            && !needs_confirmation_sheet(&plan) =>
+                                    {
+                                        let selected: Vec<String> = variants
+                                            .iter()
+                                            .filter(|v| v.selected_by_default)
+                                            .map(|v| v.id.clone())
+                                            .collect();
+                                        Some((*kind, selected))
+                                    }
+                                    _ => None,
+                                };
+                                if let Some((kind, selected)) = auto_selection {
+                                    let options = CommitImportOptions {
+                                        enable_in_active_playset: can_enable_target,
+                                        target_playset_id: target_playset_id.clone(),
+                                        ..CommitImportOptions::default()
+                                    };
+                                    last_auto_kind = Some(kind);
+                                    auto_items.push((plan, selected, options));
+                                } else {
+                                    deferred_result = Some(Ok(plan));
+                                    remaining.extend(iter);
+                                    break;
+                                }
+                            }
+                            Err(err) => {
+                                deferred_result = Some(Err(err));
+                                remaining.extend(iter);
+                                break;
+                            }
+                        }
+                    }
+
+                    let batch_commit = if !auto_items.is_empty() {
+                        Some(commit_imports_batch_for_manage_on_core(
+                            &core,
+                            manage_playset_id,
+                            auto_items,
+                        ))
+                    } else {
+                        None
+                    };
+
+                    (batch_commit, last_auto_kind, deferred_result, remaining)
+                })
                 .await;
 
             let _ = weak.update_in(cx, |shell, window, cx| {
                 shell.import_in_flight = false;
                 shell.store.update(cx, |s, cx| s.set_busy_message(None, cx));
-                match res {
-                    Ok(plan) => shell.handle_sniff_result(plan, window, cx),
-                    Err(err) => shell.open_import_error(format_core_error(&err), window, cx),
+
+                let (batch_commit, last_auto_kind, deferred_result, remaining) = outcome;
+                for path in remaining.into_iter().rev() {
+                    shell.import_queue.push_front(path);
+                }
+
+                if let Some((res, active_snap, manage_snap)) = batch_commit {
+                    shell
+                        .store
+                        .update(cx, |s, cx| s.apply_snapshots(active_snap, manage_snap, cx));
+                    match res {
+                        Ok(reports) => {
+                            let total_count: usize =
+                                reports.iter().map(|r| r.import_report.imported.len()).sum();
+                            if total_count > 0 {
+                                let msg = if total_count == 1
+                                    && let Some(first) = reports
+                                        .iter()
+                                        .find_map(|r| r.import_report.imported.first())
+                                {
+                                    rust_i18n::t!(
+                                        "import.imported_single",
+                                        name = first.display_name()
+                                    )
+                                    .into_owned()
+                                } else {
+                                    rust_i18n::t!("import.imported_multi", count = total_count)
+                                        .into_owned()
+                                };
+                                if let Some(kind) = last_auto_kind {
+                                    shell.navigate_to_manage(
+                                        Some(ManageCategory::from_mod_kind(kind)),
+                                        cx,
+                                    );
+                                }
+                                shell.show_toast(msg, window, cx);
+                            }
+                        }
+                        Err(err) => {
+                            shell.open_import_error(format_core_error(&err), window, cx);
+                            return;
+                        }
+                    }
+                }
+
+                if let Some(next_res) = deferred_result {
+                    match next_res {
+                        Ok(plan) => shell.handle_sniff_result(plan, window, cx),
+                        Err(err) => shell.open_import_error(format_core_error(&err), window, cx),
+                    }
+                } else {
+                    shell.process_next_import(window, cx);
                 }
             });
         })
@@ -1519,16 +1858,20 @@ impl AppShell {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    let guard = core.lock().expect("WingmanCore mutex poisoned");
-                    guard
-                        .preview_loc_pack_diff(
+                    let mut guard = core.lock().expect("WingmanCore mutex poisoned");
+                    let res = guard
+                        .preview_loc_pack_diff_mut(
                             playset_id.as_deref(),
                             &source_path,
                             None,
                             Some(&default_lang),
                             false,
                         )
-                        .map_err(Box::new)
+                        .map_err(Box::new);
+                    if res.is_err() {
+                        guard.discard_staged_import(&source_path);
+                    }
+                    res
                 })
                 .await;
 
@@ -1537,11 +1880,10 @@ impl AppShell {
                 shell.store.update(cx, |s, cx| s.set_busy_message(None, cx));
                 match res {
                     Ok(preview) => {
-                        shell.route = SidebarRoute::Manage;
+                        shell.set_route(SidebarRoute::Manage, cx);
                         shell.manage.update(cx, |m, cx| {
                             m.open_loc_diff_preview(preview, window, cx);
                         });
-                        cx.notify();
                     }
                     Err(err) => {
                         shell.open_import_error(format_core_error(&err), window, cx);
@@ -1613,21 +1955,30 @@ impl AppShell {
             s.set_busy_message(Some(rust_i18n::t!("import.importing").into_owned()), cx);
         });
         let is_replace = options.replace_existing_id.is_some();
-        let core = self.store.read(cx).core_handle();
+        let (core, manage_playset_id) = {
+            let s = self.store.read(cx);
+            (s.core_handle(), s.manage_playset_id().map(str::to_owned))
+        };
 
         cx.spawn_in(window, async move |weak, cx| {
-            let (res, snap) = cx
+            let (res, active_snap, manage_snap) = cx
                 .background_executor()
-                .spawn(
-                    async move { commit_import_on_core(&core, &plan, selected_variants, options) },
-                )
+                .spawn(async move {
+                    commit_import_for_manage_on_core(
+                        &core,
+                        manage_playset_id,
+                        &plan,
+                        selected_variants,
+                        options,
+                    )
+                })
                 .await;
 
             let _ = weak.update_in(cx, |shell, window, cx| {
                 shell.import_in_flight = false;
                 shell.store.update(cx, |s, cx| {
                     s.set_busy_message(None, cx);
-                    s.apply_snapshot(snap, cx);
+                    s.apply_snapshots(active_snap, manage_snap, cx);
                 });
                 shell.import_session = None;
                 shell.import_preview_lightbox_open = false;
@@ -1805,8 +2156,7 @@ impl AppShell {
         .on_activate(move |_, cx| {
             let _ = weak.update(cx, |shell, cx| {
                 if shell.route != route {
-                    shell.route = route;
-                    cx.notify();
+                    shell.set_route(route, cx);
                 }
             });
         });
@@ -2259,7 +2609,13 @@ impl Render for AppShell {
                 let weak = weak_sheet.clone();
                 Rc::new(move |window, cx| {
                     let _ = weak.update(cx, |shell, cx| {
-                        shell.import_session = None;
+                        if let Some(sess) = shell.import_session.take() {
+                            let core = shell.store.read(cx).core_handle();
+                            let path = sess.plan.source_path;
+                            cx.background_executor()
+                                .spawn(async move { discard_staged_on_core(&core, &path) })
+                                .detach();
+                        }
                         shell.import_preview_lightbox_open = false;
                         shell
                             .import_sheet_state
@@ -2274,7 +2630,13 @@ impl Render for AppShell {
                     let _ = weak.update(cx, |shell, cx| {
                         shell.import_preview_lightbox_open = false;
                         if shell.import_session.as_ref().is_some_and(|s| !s.committing) {
-                            shell.import_session = None;
+                            if let Some(sess) = shell.import_session.take() {
+                                let core = shell.store.read(cx).core_handle();
+                                let path = sess.plan.source_path;
+                                cx.background_executor()
+                                    .spawn(async move { discard_staged_on_core(&core, &path) })
+                                    .detach();
+                            }
                             shell.process_next_import(window, cx);
                         }
                     });
@@ -2340,8 +2702,7 @@ impl Render for AppShell {
                     if let Some(route) = target
                         && shell.route != route
                     {
-                        shell.route = route;
-                        cx.notify();
+                        shell.set_route(route, cx);
                     }
                 }
             }))
