@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -39,6 +39,7 @@ impl ManagedSurface {
 #[serde(rename_all = "snake_case")]
 pub enum DeployMethod {
     Hardlink,
+    Symlink,
     Junction,
     Copy,
     Compiled,
@@ -100,6 +101,10 @@ pub struct DeploymentLedger {
     /// enabling diff-based reconciliation to skip `localization.blk` / CSV rebuilds when unchanged.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub managed_loc_fingerprints: Vec<String>,
+    /// Fingerprint of active custom localization overrides so localization deployment skips
+    /// rebuilds when unrelated state (such as favorites) changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loc_overrides_fingerprint: Option<String>,
 }
 
 impl Default for DeploymentLedger {
@@ -113,6 +118,7 @@ impl Default for DeploymentLedger {
             managed_blk_entries: Vec::new(),
             managed_loc_mod_ids: Vec::new(),
             managed_loc_fingerprints: Vec::new(),
+            loc_overrides_fingerprint: None,
         }
     }
 }
@@ -136,20 +142,30 @@ impl DeploymentLedger {
 
     /// Removes a tracked entry by its relative path.
     pub fn remove_entry(&mut self, relative_path: &Path) -> Option<DeployedEntry> {
-        let normalized = normalize_for_lookup(relative_path);
+        let normalized = normalize_ledger_key(relative_path);
         let pos = self
             .entries
             .iter()
-            .position(|e| normalize_for_lookup(&e.relative_path) == normalized)?;
+            .position(|e| normalize_ledger_key(&e.relative_path) == normalized)?;
         Some(self.entries.remove(pos))
     }
 
     /// Returns `true` if `relative_path` is tracked in this deployment ledger.
     pub fn is_managed_path(&self, relative_path: &Path) -> bool {
-        let normalized = normalize_for_lookup(relative_path);
+        let normalized = normalize_ledger_key(relative_path);
         self.entries
             .iter()
-            .any(|e| normalize_for_lookup(&e.relative_path) == normalized)
+            .any(|e| normalize_ledger_key(&e.relative_path) == normalized)
+    }
+
+    /// Returns a set of normalized lowercase forward-slash relative paths for O(1) membership
+    /// checks across all tracked ledger entries.
+    #[must_use]
+    pub fn managed_path_set(&self) -> HashSet<String> {
+        self.entries
+            .iter()
+            .map(|e| normalize_ledger_key(&e.relative_path))
+            .collect()
     }
 
     /// Iterates over all entries belonging to a specific [`ManagedSurface`].
@@ -171,24 +187,24 @@ impl DeploymentLedger {
     /// Computes which currently managed entries should be removed when transitioning
     /// to a new set of `desired_paths` (passing an empty set produces all entries for Vanilla).
     pub fn stale_entries(&self, desired_paths: &BTreeSet<PathBuf>) -> Vec<&DeployedEntry> {
-        let normalized_desired: BTreeSet<String> = desired_paths
+        let normalized_desired: HashSet<String> = desired_paths
             .iter()
-            .map(|p| normalize_for_lookup(p))
+            .map(|p| normalize_ledger_key(p))
             .collect();
         self.entries
             .iter()
-            .filter(|e| !normalized_desired.contains(&normalize_for_lookup(&e.relative_path)))
+            .filter(|e| !normalized_desired.contains(&normalize_ledger_key(&e.relative_path)))
             .collect()
     }
 
-    /// Replaces all tracked entries in O(N log N) time after validating every relative path
+    /// Replaces all tracked entries in O(N) average time after validating every relative path
     /// (avoiding O(N²) duplicate scans when deploying multi-thousand-file packs).
     pub fn replace_entries(&mut self, entries: Vec<DeployedEntry>) -> Result<(), ConfigError> {
-        let mut seen = BTreeSet::new();
+        let mut seen = HashSet::with_capacity(entries.len());
         let mut validated = Vec::with_capacity(entries.len());
         for mut entry in entries {
             entry.relative_path = validate_relative_path(&entry.relative_path)?;
-            let key = normalize_for_lookup(&entry.relative_path);
+            let key = normalize_ledger_key(&entry.relative_path);
             if seen.insert(key) {
                 validated.push(entry);
             }
@@ -208,6 +224,7 @@ impl DeploymentLedger {
         self.managed_blk_entries.clear();
         self.managed_loc_mod_ids.clear();
         self.managed_loc_fingerprints.clear();
+        self.loc_overrides_fingerprint = None;
         self.active_playset_id = None;
     }
 }
@@ -233,7 +250,10 @@ pub fn validate_relative_path(path: &Path) -> Result<PathBuf, ConfigError> {
     Ok(clean)
 }
 
-fn normalize_for_lookup(path: &Path) -> String {
+/// Normalizes a path into a lowercase forward-slash ledger lookup key
+/// (e.g. `UserSkins\MySkin` -> `userskins/myskin`).
+#[must_use]
+pub fn normalize_ledger_key(path: &Path) -> String {
     path.components()
         .filter_map(|c| match c {
             Component::Normal(s) => Some(s.to_string_lossy().to_lowercase()),
