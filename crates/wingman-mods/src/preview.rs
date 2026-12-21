@@ -19,12 +19,13 @@ pub const MAX_PREVIEW_INPUT_DIM: u32 = 16_384;
 /// Maximum pixel allocation budget during image decoding (512 MiB).
 const MAX_PREVIEW_DECODE_ALLOC_BYTES: u64 = 512 * 1024 * 1024;
 
-/// Maximum long-edge dimension (in pixels) for stored SideSheet & Lightbox preview images
-/// (`1600px` ensures razor-sharp `384×480px` 2× HiDPI SideSheets and Lightbox zoom).
+/// Maximum long-edge dimension (in pixels) for stored SideSheet, `4:5` poster card & Lightbox
+/// preview images (`1600px` ensures razor-sharp `4:5` cards, `384×480px` 2× HiDPI SideSheets,
+/// and Lightbox zoom with a shared GPU texture cache).
 pub const MAX_PREVIEW_LONG_EDGE: u32 = 1600;
 
-/// Maximum long-edge dimension (in pixels) for list card thumbnails (`640px` ensures crisp
-/// `280–345×350px` 4:5 portrait poster cards on 1.5×–2× HiDPI displays).
+/// Maximum long-edge dimension (in pixels) for compact list thumbnails (e.g. `44×44px` Audio row
+/// covers).
 pub const MAX_THUMB_LONG_EDGE: u32 = 640;
 
 /// Maximum bundled preview size read during archive sniffing (16 MiB).
@@ -265,7 +266,9 @@ fn save_preview_from_bytes_with_hint(
     }
 
     let main_img = downscale_if_needed(&decoded, MAX_PREVIEW_LONG_EDGE);
-    let thumb_img = downscale_if_needed(&main_img, MAX_THUMB_LONG_EDGE);
+    // Single-pass downscale directly from `decoded` (never re-resampling `main_img`) to avoid
+    // cumulative softening on compact list thumbnails.
+    let thumb_img = downscale_if_needed(&decoded, MAX_THUMB_LONG_EDGE);
     let dimensions = [main_img.width(), main_img.height()];
 
     let (ext, main_encoded) = encode_webp_or_png(&main_img)?;
@@ -544,8 +547,10 @@ fn downscale_if_needed(img: &DynamicImage, max_long_edge: u32) -> DynamicImage {
     if w <= max_long_edge && h <= max_long_edge {
         return img.clone();
     }
+    // Use crisp bicubic (`CatmullRom`) for very large (>4K) textures instead of soft linear
+    // (`Triangle`), and `Lanczos3` for standard inputs to maximize edge sharpness.
     let filter = if w.max(h) > 4096 {
-        FilterType::Triangle
+        FilterType::CatmullRom
     } else {
         FilterType::Lanczos3
     };
