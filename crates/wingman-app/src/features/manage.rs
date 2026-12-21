@@ -25,15 +25,15 @@ use gpui_material::{
 };
 use gpui_material_symbols::Symbol;
 use wingman_core::{
-    HangarViewItem, LocViewItem, MissionViewItem, ModKind, SightScope, SightViewItem, SkinViewItem,
+    HangarViewItem, LocViewItem, MissionViewItem, ModKind, SightViewItem, SkinViewItem,
     SoundViewItem,
 };
 
-use crate::components::import_sheet::{loc_paradigm_label, sound_domain_label};
+use crate::components::import_sheet::loc_paradigm_label;
 use crate::components::playset_menu::{
     PlaysetMenuActions, PlaysetMenuOptions, render_playset_menu,
 };
-use crate::components::{tonal_pill, tonal_pill_with_id};
+use crate::components::tonal_pill_with_id;
 use crate::icons::symbol_icon;
 use crate::store::{AppStore, ManageCategory, StatusFilter, format_bytes};
 use crate::theme::role_color;
@@ -166,7 +166,6 @@ struct DraggedSound {
     mod_id: String,
     name: String,
     meta_line: String,
-    domain_tags: Vec<String>,
 }
 
 /// Elevated whole-card floating preview displayed directly beneath the cursor while dragging
@@ -174,13 +173,12 @@ struct DraggedSound {
 struct SoundDragPreview {
     name: String,
     meta_line: String,
-    domain_tags: Vec<String>,
     width: Pixels,
 }
 
 impl Render for SoundDragPreview {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut meta_row = div()
+        let meta_row = div()
             .flex()
             .items_center()
             .flex_nowrap()
@@ -194,17 +192,6 @@ impl Render for SoundDragPreview {
                         .color(ColorRole::OnSurfaceVariant),
                 ),
             );
-
-        for tag in &self.domain_tags {
-            meta_row = meta_row.child(tonal_pill(
-                tag,
-                ColorRole::SecondaryContainer,
-                ColorRole::OnSecondaryContainer,
-                false,
-                window,
-                cx,
-            ));
-        }
 
         // Non-interactive visual replica of the right-side controls (reveal, delete, active Switch)
         // so the entire card floats cleanly without registering duplicate element IDs.
@@ -776,8 +763,8 @@ impl ManageView {
             .into_any_element()
     }
 
-    /// Skins Card: ONLY real fields (display name, vehicle IDs / .blk count, byte size,
-    /// reveal, delete, switch).
+    /// Skins Card: ONLY real fields (display name, vehicle IDs, byte size, reveal, delete,
+    /// switch — no `.blk` file count).
     fn render_skin_card(
         &self,
         item: &SkinViewItem,
@@ -786,15 +773,11 @@ impl ManageView {
         cx: &App,
     ) -> AnyElement {
         let rec = &item.record;
-        let subtitle = if !rec.vehicle_ids.is_empty() {
-            rec.vehicle_ids.join(" · ")
-        } else {
-            rust_i18n::t!("manage.skins.blk_count", count = rec.blk_files.len()).into_owned()
-        };
+        let subtitle = (!rec.vehicle_ids.is_empty()).then(|| rec.vehicle_ids.join(" · "));
 
         let badges = vec![
             tonal_pill_with_id(
-                SharedString::from(format!("mission-size-{}", rec.id)),
+                SharedString::from(format!("skin-size-{}", rec.id)),
                 &format_bytes(rec.byte_size),
                 ColorRole::SurfaceContainerHigh,
                 ColorRole::OnSurfaceVariant,
@@ -816,7 +799,7 @@ impl ManageView {
         self.render_grid_card(
             SharedString::from(format!("skin-card-{}", rec.id)),
             rec.display_name.clone(),
-            Some(subtitle),
+            subtitle,
             badges,
             controls,
             item.enabled,
@@ -860,14 +843,9 @@ impl ManageView {
 
         let card_bg = card_container_color(item.enabled, window, cx);
         let can_drag = item.enabled && item.priority_index.is_some() && !state.is_read_only;
-        let meta_line = format!(
-            "{} · {}",
-            rust_i18n::t!("manage.sounds.banks_count", count = rec.bank_files.len()),
-            format_bytes(rec.byte_size)
-        );
-        let domain_labels: Vec<String> = rec.domain_tags.iter().map(sound_domain_label).collect();
+        let meta_line = format_bytes(rec.byte_size);
 
-        let mut meta_row = div()
+        let meta_row = div()
             .flex()
             .items_center()
             .flex_nowrap()
@@ -881,17 +859,6 @@ impl ManageView {
                         .color(ColorRole::OnSurfaceVariant),
                 ),
             );
-
-        for label in &domain_labels {
-            meta_row = meta_row.child(tonal_pill(
-                label,
-                ColorRole::SecondaryContainer,
-                ColorRole::OnSecondaryContainer,
-                false,
-                window,
-                cx,
-            ));
-        }
 
         // Stop MouseDown propagation on the right-side controls so clicking Reveal / Delete /
         // Switch never initiates a card drag.
@@ -952,7 +919,6 @@ impl ManageView {
                 mod_id: rec.id.clone(),
                 name: rec.display_name.clone(),
                 meta_line,
-                domain_tags: domain_labels,
             };
             let weak_view = cx.entity().downgrade();
             let row_bounds_ref = Rc::clone(&self.enabled_row_bounds);
@@ -979,11 +945,9 @@ impl ManageView {
                     });
                     let name = dragged.name.clone();
                     let meta_line = dragged.meta_line.clone();
-                    let domain_tags = dragged.domain_tags.clone();
                     cx.new(|_| SoundDragPreview {
                         name,
                         meta_line,
-                        domain_tags,
                         width: preview_width,
                     })
                 },
@@ -1014,8 +978,9 @@ impl ManageView {
         wrapper.child(row_body).into_any_element()
     }
 
-    /// Sights Card: ONLY real fields (display name, .blk filename or count, real scope,
-    /// byte size, reveal, delete, switch).
+    /// Sights Card: ONLY clean real fields (display name, single `.blk` filename when
+    /// applicable, byte size, reveal, delete, switch — no `.blk` file count or scope/vehicle
+    /// badges).
     fn render_sight_card(
         &self,
         item: &SightViewItem,
@@ -1025,46 +990,9 @@ impl ManageView {
     ) -> AnyElement {
         let rec = &item.record;
 
-        let blk_subtitle = if rec.blk_files.len() == 1 {
-            rec.blk_files[0].clone()
-        } else {
-            rust_i18n::t!("manage.sights.blk_count", count = rec.blk_files.len()).into_owned()
-        };
-
-        let (scope_label, is_universal) = match &rec.scope {
-            SightScope::AllTanks => (rust_i18n::t!("manage.sights.all_tanks").into_owned(), true),
-            SightScope::Vehicles(vs) => {
-                if vs.len() <= 2 {
-                    (vs.join(", "), false)
-                } else {
-                    (
-                        rust_i18n::t!("manage.sights.vehicles_count", count = vs.len())
-                            .into_owned(),
-                        false,
-                    )
-                }
-            }
-        };
+        let blk_subtitle = (rec.blk_files.len() == 1).then(|| rec.blk_files[0].clone());
 
         let badges = vec![
-            tonal_pill_with_id(
-                SharedString::from(format!("sight-scope-{}", rec.id)),
-                &scope_label,
-                if is_universal {
-                    ColorRole::PrimaryContainer
-                } else {
-                    ColorRole::SecondaryContainer
-                },
-                if is_universal {
-                    ColorRole::OnPrimaryContainer
-                } else {
-                    ColorRole::OnSecondaryContainer
-                },
-                !is_universal,
-                window,
-                cx,
-            )
-            .into_any_element(),
             tonal_pill_with_id(
                 SharedString::from(format!("sight-size-{}", rec.id)),
                 &format_bytes(rec.byte_size),
@@ -1088,7 +1016,7 @@ impl ManageView {
         self.render_grid_card(
             SharedString::from(format!("sight-card-{}", rec.id)),
             rec.display_name.clone(),
-            Some(blk_subtitle),
+            blk_subtitle,
             badges,
             controls,
             item.enabled,
@@ -1152,8 +1080,8 @@ impl ManageView {
     }
 
     /// Hangars Card: ONLY clean real fields (display name, entry `.blk` filename, byte size,
-    /// optional custom-assets pill when `has_custom_content`, reveal, delete, switch — backend
-    /// enforces single-active hangar per playset).
+    /// reveal, delete, switch — no custom-assets tag; backend enforces single-active hangar per
+    /// playset).
     fn render_hangar_card(
         &self,
         item: &HangarViewItem,
@@ -1163,7 +1091,7 @@ impl ManageView {
     ) -> AnyElement {
         let rec = &item.record;
 
-        let mut badges = vec![
+        let badges = vec![
             tonal_pill_with_id(
                 SharedString::from(format!("hangar-size-{}", rec.id)),
                 &format_bytes(rec.byte_size),
@@ -1175,21 +1103,6 @@ impl ManageView {
             )
             .into_any_element(),
         ];
-
-        if rec.has_custom_content {
-            badges.push(
-                tonal_pill_with_id(
-                    SharedString::from(format!("hangar-custom-{}", rec.id)),
-                    &rust_i18n::t!("manage.hangars.custom_assets"),
-                    ColorRole::SecondaryContainer,
-                    ColorRole::OnSecondaryContainer,
-                    false,
-                    window,
-                    cx,
-                )
-                .into_any_element(),
-            );
-        }
 
         let controls = self.render_card_controls(
             ModKind::Hangar,
@@ -1211,8 +1124,9 @@ impl ManageView {
         )
     }
 
-    /// Missions Card: ONLY clean real fields (display name, `.blk` count or single `.blk`
-    /// filename, byte size, reveal, delete, switch — no redundant localization badge).
+    /// Missions Card: ONLY clean real fields (display name, single `.blk` filename when
+    /// applicable, byte size, reveal, delete, switch — no `.blk` file count or redundant
+    /// localization badge).
     fn render_mission_card(
         &self,
         item: &MissionViewItem,
@@ -1222,11 +1136,7 @@ impl ManageView {
     ) -> AnyElement {
         let rec = &item.record;
 
-        let blk_subtitle = if rec.mission_blks.len() == 1 {
-            rec.mission_blks[0].clone()
-        } else {
-            rust_i18n::t!("manage.missions.blk_count", count = rec.mission_blks.len()).into_owned()
-        };
+        let blk_subtitle = (rec.mission_blks.len() == 1).then(|| rec.mission_blks[0].clone());
 
         let badges = vec![
             tonal_pill_with_id(
@@ -1252,7 +1162,7 @@ impl ManageView {
         self.render_grid_card(
             SharedString::from(format!("mission-card-{}", rec.id)),
             rec.display_name.clone(),
-            Some(blk_subtitle),
+            blk_subtitle,
             badges,
             controls,
             item.enabled,

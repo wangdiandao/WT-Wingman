@@ -94,23 +94,6 @@ manage:
   delete_mod_desc: "确定从库中永久删除「%{name}」？"
   delete_mod_confirm: "删除"
   deleted_mod_toast: "已删除：%{name}"
-  skins:
-    blk_count: "%{count} .blk"
-  sounds:
-    banks_count: "%{count} .bank"
-    domain:
-      crew: "车组语音"
-      radio: "无线电"
-      weapons: "武器音效"
-      engines: "引擎音效"
-      effects: "特效音"
-      ui: "界面音效"
-      music: "音乐"
-      ambient: "环境音"
-  sights:
-    all_tanks: "全载具"
-    vehicles_count: "%{count} 载具"
-    blk_count: "%{count} .blk"
   loc:
     paradigm:
       modular_blk: "localization.blk"
@@ -118,10 +101,6 @@ manage:
       multi_variant: "CSV"
       pack_json: "pack.json"
       custom: "覆盖层"
-  hangars:
-    custom_assets: "自定义地图"
-  missions:
-    blk_count: "%{count} .blk"
 
 import:
   drop_title: "松开以导入 Mod"

@@ -94,23 +94,6 @@ manage:
   delete_mod_desc: "Permanently remove \"%{name}\" from your library?"
   delete_mod_confirm: "Delete"
   deleted_mod_toast: "Deleted: %{name}"
-  skins:
-    blk_count: "%{count} .blk"
-  sounds:
-    banks_count: "%{count} .bank"
-    domain:
-      crew: "Crew"
-      radio: "Radio"
-      weapons: "Weapons"
-      engines: "Engines"
-      effects: "Effects"
-      ui: "UI"
-      music: "Music"
-      ambient: "Ambient"
-  sights:
-    all_tanks: "All vehicles"
-    vehicles_count: "%{count} vehicles"
-    blk_count: "%{count} .blk"
   loc:
     paradigm:
       modular_blk: "localization.blk"
@@ -118,10 +101,6 @@ manage:
       multi_variant: "CSV"
       pack_json: "pack.json"
       custom: "Overlay"
-  hangars:
-    custom_assets: "Custom assets"
-  missions:
-    blk_count: "%{count} .blk"
 
 import:
   drop_title: "Drop to import mods"

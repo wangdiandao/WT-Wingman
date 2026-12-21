@@ -21,6 +21,7 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 ### UI & UX
 
+- Removed redundant `.bank` / `.blk` file counts, Sound domain tags, Hangar custom-assets tags, and Sight target-scope / vehicle badges from Manage resource cards and Import Sheet variant summaries.
 - Wired `wingman-app` to `wingman-core` and removed all mock data, adding the sniffing Import Sheet, 6-category Manage workspace (`Skins`, `Sounds`, `Sights`, `Localization`, `Hangars`, `Missions`), and Playset management menu.
 - Decoupled Manage's edited playset from Home's active playset (with read-only Vanilla Mode viewing), added whole-card floating drag-and-drop sound reordering with smooth slide animations, unified fixed-height mod cards, and moved notifications to a floating bottom-right snackbar.
 - Added Appearance theme settings (`System` / `Light` / `Dark`), bottom-pinned Settings navigation, and a live running-state Home Hero card with a soft muted sage-green accent when War Thunder is running.
