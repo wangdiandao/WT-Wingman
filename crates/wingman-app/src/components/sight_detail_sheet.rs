@@ -3,9 +3,10 @@
 //!
 //! Features:
 //! - Shared prev/next navigation, favorite star, and inline enable toggle
-//! - Stacked vertical visual preview: standard Cover Image (`render_preview_pane`) directly above
-//!   the live GPU vector Reticle Preview (`render_sight_canvas` with full-window Reticle Lightbox
-//!   and always-visible multi-`.blk` switcher across `Loading`, `Ready`, and `Error` states)
+//! - Top connected segmented switcher (`Preview` / `Sight`) switching cleanly between the uniform
+//!   `4:5` (`384×480px`) Cover Image (`render_preview_pane`) and the live GPU vector Reticle
+//!   Preview (`render_sight_canvas` with full-window Reticle Lightbox and always-visible
+//!   multi-`.blk` switcher across `Loading`, `Ready`, and `Error` states)
 //! - Unified search-dropdown + bounded clickable capsule target selector for both structured
 //!   `UserSights/<target>/` packs and bare `.blk` sights
 //! - Custom tags & optional source URL metadata
@@ -20,8 +21,9 @@ use gpui::{
 };
 use gpui_material::theme::ColorRole;
 use gpui_material::{
-    Banner, Button, ControlSize, DialogCloseReason, DialogState, Scrollbar, SemanticTone, Sheet,
-    SheetEdge, SheetMode, SheetPlacement, Text, TextField, TextFieldState,
+    Banner, Button, ButtonGroup, ButtonGroupItem, ButtonGroupSelection, ButtonGroupWidth,
+    ControlSize, DialogCloseReason, DialogState, Scrollbar, SemanticTone, Sheet, SheetEdge,
+    SheetMode, SheetPlacement, Text, TextField, TextFieldState,
 };
 use gpui_material_symbols::Symbol;
 use wingman_core::{SightDetails, SightGeometry, SightRecord, SightScope};
@@ -46,6 +48,32 @@ const MAX_DROPDOWN_RESULTS: usize = 12;
 /// Maximum applied target capsules rendered before collapsing behind a `+N more` expand button.
 const MAX_COLLAPSED_APPLIED_TARGETS: usize = 24;
 
+/// Active preview tab inside the Sight Detail `SideSheet` (`Preview` / `Sight`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SightPreviewMode {
+    /// Uniform `4:5` (`384×480px`) cover image preview (or compact `40px` add-cover strip).
+    Preview,
+    /// Native GPUI Canvas reticle preview (`260px` optics frame + multi-`.blk` switcher + Lightbox).
+    Reticle,
+}
+
+impl SightPreviewMode {
+    fn as_id(self) -> &'static str {
+        match self {
+            Self::Preview => "preview",
+            Self::Reticle => "reticle",
+        }
+    }
+
+    fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "preview" => Some(Self::Preview),
+            "reticle" => Some(Self::Reticle),
+            _ => None,
+        }
+    }
+}
+
 /// Active Sight Detail inspection/edit session owned locally by `ManageView`.
 #[derive(Debug, Clone)]
 pub struct SightDetailSession {
@@ -57,6 +85,8 @@ pub struct SightDetailSession {
     pub byte_size: u64,
     /// Available `.blk` relative paths inside the managed sight for multi-`.blk` reticle preview.
     pub blk_files: Vec<String>,
+    /// Active top segmented preview tab (`Preview` when a cover exists, `Reticle` otherwise).
+    pub preview_mode: SightPreviewMode,
     /// Interactive optics state (day/night backdrop, illumination, selected `.blk` index).
     pub canvas_state: SightCanvasState,
     /// Lazily loaded [`SightGeometry`] for the currently selected `.blk` file.
@@ -127,11 +157,18 @@ impl SightDetailSession {
             record.blk_files.clone()
         };
 
+        let preview_mode = if record.preview_image.is_some() {
+            SightPreviewMode::Preview
+        } else {
+            SightPreviewMode::Reticle
+        };
+
         Self {
             sight_id: record.id.clone(),
             display_name: record.display_name.clone(),
             byte_size: record.byte_size,
             blk_files,
+            preview_mode,
             canvas_state: SightCanvasState::default(),
             geometry: None,
             geometry_loading: true,
@@ -187,11 +224,16 @@ pub type DetailTargetFn = Rc<dyn Fn(String, &mut Window, &mut App)>;
 /// Callback invoked when the detail sheet closes.
 pub type DetailClosedFn = Rc<dyn Fn(DialogCloseReason, &mut Window, &mut App)>;
 
+/// Callback invoked when switching the Sight Detail preview tab (`Preview` / `Sight`).
+pub type SightPreviewModeFn = Rc<dyn Fn(SightPreviewMode, &mut Window, &mut App)>;
+
 /// Callbacks wired from `ManageView` into the Sight Detail `SideSheet`.
 #[derive(Clone)]
 pub struct SightDetailCallbacks {
     /// Shared metadata, navigation, cover preview, tags, and source URL callbacks.
     pub meta: DetailMetaCallbacks,
+    /// Switches between the `Preview` cover tab and the `Sight` reticle canvas tab.
+    pub on_preview_mode_change: SightPreviewModeFn,
     /// Updates day/night backdrop, illumination, or selected `.blk` index in `SightCanvasState`.
     pub on_canvas_state_change: SightCanvasStateChangeFn,
     /// Opens the full-window Reticle Lightbox for the currently loaded reticle preview.
@@ -310,15 +352,63 @@ fn render_body(
         && draft_name != sess.display_name;
     let on_rename = Rc::clone(&callbacks.on_rename);
 
-    let mut canvas_props = SightCanvasProps::with_content(
-        "sight-detail-canvas",
-        sess.canvas_content(),
-        sess.canvas_state,
-        &sess.blk_files,
-    );
-    canvas_props.height_px = SIGHT_CANVAS_HEIGHT_PX;
-    canvas_props.labels = localized_sight_canvas_labels();
-    canvas_props.on_open_lightbox = Some(Rc::clone(&callbacks.on_open_reticle_lightbox));
+    let on_mode_change = Rc::clone(&callbacks.on_preview_mode_change);
+    let preview_switcher = ButtonGroup::connected(
+        "sight-detail-preview-mode",
+        rust_i18n::t!("detail_ux.sight_tab_preview").into_owned(),
+        [
+            ButtonGroupItem::new(
+                SightPreviewMode::Preview.as_id(),
+                rust_i18n::t!("detail_ux.sight_tab_preview").into_owned(),
+            ),
+            ButtonGroupItem::new(
+                SightPreviewMode::Reticle.as_id(),
+                rust_i18n::t!("detail_ux.sight_tab_reticle").into_owned(),
+            ),
+        ],
+    )
+    .size(ControlSize::Small)
+    .width(ButtonGroupWidth::Fill)
+    .sliding_indicator(true)
+    .selection(
+        ButtonGroupSelection::SingleRequired,
+        [SharedString::from(sess.preview_mode.as_id())],
+    )
+    .on_change(move |selection, window, cx| {
+        if let Some(first) = selection.into_iter().next()
+            && let Some(next) = SightPreviewMode::from_id(first.as_ref())
+        {
+            on_mode_change(next, window, cx);
+        }
+    });
+
+    let active_preview_el = match sess.preview_mode {
+        SightPreviewMode::Preview => render_detail_preview_pane(
+            "sight-detail-preview",
+            meta,
+            false,
+            &callbacks.meta,
+            window,
+            cx,
+        ),
+        SightPreviewMode::Reticle => {
+            let mut canvas_props = SightCanvasProps::with_content(
+                "sight-detail-canvas",
+                sess.canvas_content(),
+                sess.canvas_state,
+                &sess.blk_files,
+            );
+            canvas_props.height_px = SIGHT_CANVAS_HEIGHT_PX;
+            canvas_props.labels = localized_sight_canvas_labels();
+            canvas_props.on_open_lightbox = Some(Rc::clone(&callbacks.on_open_reticle_lightbox));
+            render_sight_canvas(
+                canvas_props,
+                Some(Rc::clone(&callbacks.on_canvas_state_change)),
+                window,
+                cx,
+            )
+        }
+    };
 
     let mut content = div()
         .w_full()
@@ -334,22 +424,15 @@ fn render_body(
             window,
             cx,
         ))
-        // 1. Standard Cover Image directly at the top (identical to all other resource sheets)
-        .child(render_detail_preview_pane(
-            "sight-detail-preview",
-            meta,
-            false,
-            &callbacks.meta,
-            window,
-            cx,
-        ))
-        // 2. Live GPU vector Reticle Preview stacked cleanly directly below the Cover Image
-        .child(render_sight_canvas(
-            canvas_props,
-            Some(Rc::clone(&callbacks.on_canvas_state_change)),
-            window,
-            cx,
-        ));
+        .child(
+            div()
+                .w_full()
+                .p(px(3.))
+                .rounded_full()
+                .bg(role_color(ColorRole::SurfaceContainerHigh, window, cx))
+                .child(preview_switcher),
+        )
+        .child(active_preview_el);
 
     // Header summary + inline rename card
     content = content.child(

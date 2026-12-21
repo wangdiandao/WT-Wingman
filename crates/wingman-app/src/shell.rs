@@ -1934,6 +1934,7 @@ impl AppShell {
             &self.create_playset_dialog,
             rust_i18n::t!("playset.create_title").into_owned(),
         )
+        .width(px(440.))
         .icon(symbol_icon(Symbol::LAYERS).size(px(24.)))
         .body(body)
         .confirm(
@@ -1964,6 +1965,7 @@ impl AppShell {
             &self.rename_playset_dialog,
             rust_i18n::t!("playset.rename_title").into_owned(),
         )
+        .width(px(440.))
         .icon(symbol_icon(Symbol::EDIT).size(px(24.)))
         .body(div().w_full().pt(px(4.)).child(field))
         .confirm(
@@ -1994,6 +1996,7 @@ impl AppShell {
             &self.duplicate_playset_dialog,
             rust_i18n::t!("import_playset.duplicate_dialog_title").into_owned(),
         )
+        .width(px(440.))
         .icon(symbol_icon(Symbol::CONTENT_COPY).size(px(24.)))
         .body(div().w_full().pt(px(4.)).child(field))
         .confirm(
@@ -2019,6 +2022,7 @@ impl AppShell {
             &self.delete_playset_dialog,
             rust_i18n::t!("playset.delete_title").into_owned(),
         )
+        .width(px(440.))
         .icon(symbol_icon(Symbol::DELETE).size(px(24.)))
         .description(rust_i18n::t!("playset.delete_desc", name = name).into_owned())
         .confirm_tone(SemanticTone::Danger)
@@ -2043,6 +2047,7 @@ impl AppShell {
             &self.delete_mod_dialog,
             rust_i18n::t!("manage.delete_mod_title").into_owned(),
         )
+        .width(px(440.))
         .icon(symbol_icon(Symbol::DELETE).size(px(24.)))
         .description(rust_i18n::t!("manage.delete_mod_desc", name = name).into_owned())
         .confirm_tone(SemanticTone::Danger)
@@ -2062,6 +2067,7 @@ impl AppShell {
             rust_i18n::t!("import.error_title").into_owned(),
             self.import_error_message.clone(),
         )
+        .width(px(440.))
         .icon(symbol_icon(Symbol::WARNING).size(px(24.)))
         .on_confirm(rust_i18n::t!("material.confirm").into_owned(), |_, _| {})
         .on_closed(move |_, window, cx| {

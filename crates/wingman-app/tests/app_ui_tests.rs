@@ -5831,24 +5831,25 @@ fn manage_vertical_cards_favorite_sight_stacked_lightbox_and_optimistic_sound_sw
         );
 
         // Clicking whole card (accessible Role::Button trigger) opens Skin Detail Sheet, and NO DDS resolution/format pill exists
+        // Render one extra frame so measured_grid_width settles to exact 4:5 poster proportions
+        window.render_frame(cx);
         let card_bounds = window
             .find(SharedString::from(format!("skin-card-{skin_id}")))
+            .bounds();
+        let preview_bounds = window
+            .find(SharedString::from(format!("skin-card-{skin_id}-open")))
             .bounds();
         assert!(
             card_bounds.size.height > card_bounds.size.width,
             "WT Live portrait poster card must be taller than wide; got {:?}",
             card_bounds.size
         );
+        let preview_ratio = f32::from(preview_bounds.size.width) / f32::from(preview_bounds.size.height);
         assert!(
-            f32::from(card_bounds.size.height) >= 460.0,
-            "WT Live 4:5 portrait poster card height should be ~462px; got {:?}",
-            card_bounds.size.height
-        );
-        assert!(
-            window
-                .try_find(SharedString::from(format!("skin-card-{skin_id}-open")))
-                .is_some(),
-            "Vertical skin card must expose accessible Role::Button open trigger"
+            (preview_ratio - 0.80).abs() <= 0.02,
+            "WT Live poster card preview must match SideSheet exact 4:5 (0.80) ratio; got {:.3} ({:?})",
+            preview_ratio,
+            preview_bounds.size
         );
         window.click(SharedString::from(format!("skin-card-{skin_id}-open")), cx);
         window.render_frame(cx);
@@ -5914,8 +5915,8 @@ fn manage_vertical_cards_favorite_sight_stacked_lightbox_and_optimistic_sound_sw
     .unwrap();
     cx.run_until_parked();
 
-    // 3. Sights: instant optimistic open, stacked Cover + Reticle (no segmented tab),
-    //    graceful error frame with always-visible .blk switcher, and Reticle Lightbox open/close
+    // 3. Sights: instant optimistic open, top Preview/Sight segmented switcher (defaults to Sight
+    //    when no cover exists), graceful error frame with always-visible .blk switcher, and Reticle Lightbox
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         window.click("sound-detail-close", cx);
@@ -5924,7 +5925,7 @@ fn manage_vertical_cards_favorite_sight_stacked_lightbox_and_optimistic_sound_sw
         window.render_frame(cx);
 
         window.click(
-            SharedString::from(format!("sight-card-{sight_id}-body")),
+            SharedString::from(format!("sight-card-{sight_id}-open")),
             cx,
         );
         window.render_frame(cx);
@@ -5933,12 +5934,47 @@ fn manage_vertical_cards_favorite_sight_stacked_lightbox_and_optimistic_sound_sw
             window.try_find("wingman-sight-detail-sheet").is_some(),
             "Sight Detail SideSheet must open immediately without waiting on disk I/O"
         );
-        // Both Cover pane and Reticle frame render stacked vertically (no segmented tab)
-        let cover_bounds = window.find("sight-detail-preview-empty-strip").bounds();
-        let reticle_bounds = window.find("sight-detail-canvas-canvas-frame").bounds();
+        // No cover yet -> defaults to Sight (Reticle) tab
         assert!(
-            cover_bounds.origin.y < reticle_bounds.origin.y,
-            "Sight Detail must stack Cover Image pane directly above Reticle Preview"
+            window
+                .try_find("sight-detail-canvas-canvas-frame")
+                .is_some(),
+            "Sight Detail without cover must default to Sight (reticle) tab"
+        );
+        assert!(
+            window
+                .try_find("sight-detail-preview-empty-strip")
+                .is_none(),
+            "Preview pane must stay hidden while Sight tab is active"
+        );
+        // Switch top segmented control to Preview (`预览图`) -> shows cover pane / add-cover strip
+        window.click(
+            (ElementId::from("sight-detail-preview-mode"), "preview"),
+            cx,
+        );
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find("sight-detail-preview-empty-strip")
+                .is_some(),
+            "Preview tab must display cover preview / add-cover strip"
+        );
+        assert!(
+            window
+                .try_find("sight-detail-canvas-canvas-frame")
+                .is_none(),
+            "Sight canvas must hide when Preview tab is active"
+        );
+        // Switch back to Sight (`炮镜`)
+        window.click(
+            (ElementId::from("sight-detail-preview-mode"), "reticle"),
+            cx,
+        );
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find("sight-detail-canvas-canvas-frame")
+                .is_some()
         );
     })
     .unwrap();
@@ -5991,6 +6027,20 @@ fn manage_vertical_cards_favorite_sight_stacked_lightbox_and_optimistic_sound_sw
         assert!(
             window.try_find("wingman-sight-detail-sheet").is_some(),
             "Closing Reticle Lightbox must keep Sight Detail SideSheet open"
+        );
+        window.click("sight-detail-close", cx);
+        window.render_frame(cx);
+
+        // 4. Widened New Playset dialog (>= 420px desktop modal width)
+        window.click("manage-playset-menu-trigger", cx);
+        window.render_frame(cx);
+        window.click("manage-playset-menu-new", cx);
+        window.render_frame(cx);
+        let dlg_bounds = window.find("create-playset-dialog").bounds();
+        assert!(
+            f32::from(dlg_bounds.size.width) >= 420.0,
+            "New Playset modal dialog must render at widened ~440px desktop width; got {:?}",
+            dlg_bounds.size.width
         );
     })
     .unwrap();

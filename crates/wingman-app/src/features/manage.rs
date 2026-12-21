@@ -54,7 +54,7 @@ use crate::components::sight_canvas::{
     SightCanvasState, SightLightboxProps, render_sight_lightbox,
 };
 use crate::components::sight_detail_sheet::{
-    SightDetailCallbacks, SightDetailSession, render_sight_detail_sheet,
+    SightDetailCallbacks, SightDetailSession, SightPreviewMode, render_sight_detail_sheet,
 };
 use crate::components::skin_detail_sheet::{
     SkinDetailCallbacks, SkinDetailSession, render_skin_detail_sheet,
@@ -83,21 +83,17 @@ use crate::theme::{role_color, warning_dot_color};
 
 /// Header row height inside every WT Live-style `4:5` vertical poster card (`40px`).
 const GRID_CARD_HEADER_HEIGHT_PX: f32 = 40.0;
-/// Fixed uniform full-bleed `4:5` vertical preview frame height inside every poster card (`350px`,
-/// `280 × 350px` at default desktop 3-column width).
-const GRID_CARD_PREVIEW_HEIGHT_PX: f32 = 350.0;
 /// Single-line vehicle / `.blk` info row height directly below the preview frame (`28px`).
 const GRID_CARD_INFO_HEIGHT_PX: f32 = 28.0;
 /// Bottom footer action bar height with subtle top divider (`44px`).
 const GRID_CARD_FOOTER_HEIGHT_PX: f32 = 44.0;
-/// Total inner height of every vertical poster grid card (`40 + 350 + 28 + 44 = 462px`).
-const GRID_CARD_INNER_HEIGHT_PX: f32 = GRID_CARD_HEADER_HEIGHT_PX
-    + GRID_CARD_PREVIEW_HEIGHT_PX
-    + GRID_CARD_INFO_HEIGHT_PX
-    + GRID_CARD_FOOTER_HEIGHT_PX;
-/// Minimum window viewport width in pixels to render 3-column poster card grids (`~780px+` content
-/// width with sidebar expanded; falls back to 2 columns below this).
-const GRID_THREE_COL_MIN_WIDTH_PX: f32 = 960.0;
+/// Gap between adjacent poster cards in the Manage grid (`14px`).
+const GRID_CARD_GAP_PX: f32 = 14.0;
+/// Minimum measured grid container width in pixels to render 3-column poster card grids (falls
+/// back to 2 columns below `780px`).
+const GRID_THREE_COL_MIN_CONTAINER_WIDTH_PX: f32 = 780.0;
+/// Minimum clamped card width used when deriving the dynamic `4:5` preview height (`200px`).
+const GRID_CARD_MIN_WIDTH_PX: f32 = 200.0;
 /// Total height of every compact 1-per-row sound list item and lifted drag placeholder (`64px`).
 const SOUND_ROW_HEIGHT_PX: f32 = 64.0;
 /// Inner height of every sound `Card::elevated` (`62px` inner + `2px` card border = `64px` total).
@@ -432,6 +428,10 @@ pub struct ManageView {
     vehicle_filter: Option<String>,
     playset_menu_open: bool,
     scroll: ScrollHandle,
+    /// Last prepainted width of the Manage grid container in logical pixels (`0.0` before frame 1),
+    /// used to compute exact `4:5` (`preview_h = round(card_w * 5 / 4)`) poster heights at every
+    /// window width and sidebar state.
+    measured_grid_width: f32,
     playset_actions: PlaysetMenuActions,
     callbacks: ManageCallbacks,
     localization: Entity<LocalizationView>,
@@ -614,6 +614,7 @@ impl ManageView {
             vehicle_filter: None,
             playset_menu_open: false,
             scroll: ScrollHandle::new(),
+            measured_grid_width: 0.0,
             playset_actions,
             callbacks,
             localization,
@@ -1022,13 +1023,20 @@ impl ManageView {
                 view.detail_preview_busy = false;
                 store.update(cx, |s, cx| s.apply_snapshot(snap, cx));
                 match res {
-                    Ok(_) => on_toast(
-                        rust_i18n::t!("detail_ux.preview_updated_toast")
-                            .into_owned()
-                            .into(),
-                        window,
-                        cx,
-                    ),
+                    Ok(_) => {
+                        if kind == ModKind::Sight
+                            && let Some(sess) = view.sight_detail_session.as_mut()
+                        {
+                            sess.preview_mode = SightPreviewMode::Preview;
+                        }
+                        on_toast(
+                            rust_i18n::t!("detail_ux.preview_updated_toast")
+                                .into_owned()
+                                .into(),
+                            window,
+                            cx,
+                        );
+                    }
                     Err(err) => on_toast(format_core_error(&err).into(), window, cx),
                 }
                 cx.notify();
@@ -1063,13 +1071,20 @@ impl ManageView {
                 view.detail_preview_busy = false;
                 store.update(cx, |s, cx| s.apply_snapshot(snap, cx));
                 match res {
-                    Ok(_) => on_toast(
-                        rust_i18n::t!("detail_ux.preview_updated_toast")
-                            .into_owned()
-                            .into(),
-                        window,
-                        cx,
-                    ),
+                    Ok(_) => {
+                        if kind == ModKind::Sight
+                            && let Some(sess) = view.sight_detail_session.as_mut()
+                        {
+                            sess.preview_mode = SightPreviewMode::Preview;
+                        }
+                        on_toast(
+                            rust_i18n::t!("detail_ux.preview_updated_toast")
+                                .into_owned()
+                                .into(),
+                            window,
+                            cx,
+                        );
+                    }
                     Err(err) => on_toast(format_core_error(&err).into(), window, cx),
                 }
                 cx.notify();
@@ -3335,6 +3350,7 @@ impl ManageView {
         controls: impl IntoElement,
         on_card_click: Option<ManageActionFn>,
         enabled: bool,
+        preview_height_px: f32,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -3515,7 +3531,7 @@ impl ManageView {
             .role(Role::Button)
             .accessibility_label(open_a11y)
             .w_full()
-            .h(px(GRID_CARD_PREVIEW_HEIGHT_PX))
+            .h(px(preview_height_px))
             .flex_shrink_0()
             .overflow_hidden()
             .bg(role_color(ColorRole::SurfaceContainerHighest, window, cx))
@@ -3599,11 +3615,15 @@ impl ManageView {
                     .child(controls),
             );
 
+        let card_inner_height_px = GRID_CARD_HEADER_HEIGHT_PX
+            + preview_height_px
+            + GRID_CARD_INFO_HEIGHT_PX
+            + GRID_CARD_FOOTER_HEIGHT_PX;
         let body = div()
             .id(body_id)
             .group(group_name)
             .w_full()
-            .h(px(GRID_CARD_INNER_HEIGHT_PX))
+            .h(px(card_inner_height_px))
             .flex()
             .flex_col()
             .gap(px(0.))
@@ -3644,6 +3664,7 @@ impl ManageView {
         &self,
         item: &SkinViewItem,
         state: CardInteractionState,
+        preview_height_px: f32,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -3719,6 +3740,7 @@ impl ManageView {
             controls,
             Some(on_card),
             item.enabled,
+            preview_height_px,
             window,
             cx,
         )
@@ -4096,6 +4118,7 @@ impl ManageView {
         item: &SightViewItem,
         vehicle_names: &BTreeMap<String, String>,
         state: CardInteractionState,
+        preview_height_px: f32,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -4167,6 +4190,7 @@ impl ManageView {
             controls,
             Some(on_card),
             item.enabled,
+            preview_height_px,
             window,
             cx,
         )
@@ -4179,6 +4203,7 @@ impl ManageView {
         &self,
         item: &HangarViewItem,
         state: CardInteractionState,
+        preview_height_px: f32,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -4250,6 +4275,7 @@ impl ManageView {
             controls,
             Some(on_card),
             item.enabled,
+            preview_height_px,
             window,
             cx,
         )
@@ -4262,6 +4288,7 @@ impl ManageView {
         &self,
         item: &MissionViewItem,
         state: CardInteractionState,
+        preview_height_px: f32,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -4333,6 +4360,7 @@ impl ManageView {
             controls,
             Some(on_card),
             item.enabled,
+            preview_height_px,
             window,
             cx,
         )
@@ -4679,6 +4707,7 @@ impl ManageView {
             &self.batch_delete_dialog,
             rust_i18n::t!("detail_ux.batch_delete_title").into_owned(),
         )
+        .width(px(440.))
         .icon(symbol_icon(Symbol::DELETE).size(px(24.)))
         .description(rust_i18n::t!("detail_ux.batch_delete_desc", count = count).into_owned())
         .confirm_tone(SemanticTone::Danger)
@@ -4843,6 +4872,10 @@ impl Render for ManageView {
         let mut visible_ids: Vec<String> = Vec::new();
         let mut any_selected_delete_locked = false;
 
+        let (grid_cols, grid_preview_height_px) = compute_grid_metrics(
+            self.measured_grid_width,
+            f32::from(window.viewport_size().width),
+        );
         let (total_in_cat, items): (usize, ManageItems) = match self.category {
             ManageCategory::Skins => {
                 let active_ids: BTreeSet<&str> = if game_running {
@@ -4917,7 +4950,13 @@ impl Render for ManageView {
                                         || (game_running
                                             && active_ids.contains(item.record.id.as_str())),
                                 };
-                                self.render_skin_card(item, state, window, cx)
+                                self.render_skin_card(
+                                    item,
+                                    state,
+                                    grid_preview_height_px,
+                                    window,
+                                    cx,
+                                )
                             })
                             .collect(),
                     ),
@@ -5100,7 +5139,14 @@ impl Render for ManageView {
                                         || (game_running
                                             && active_ids.contains(item.record.id.as_str())),
                                 };
-                                self.render_sight_card(item, &ov.vehicle_names, state, window, cx)
+                                self.render_sight_card(
+                                    item,
+                                    &ov.vehicle_names,
+                                    state,
+                                    grid_preview_height_px,
+                                    window,
+                                    cx,
+                                )
                             })
                             .collect(),
                     ),
@@ -5148,7 +5194,13 @@ impl Render for ManageView {
                                         || (game_running
                                             && active_hangar_id == Some(item.record.id.as_str())),
                                 };
-                                self.render_hangar_card(item, state, window, cx)
+                                self.render_hangar_card(
+                                    item,
+                                    state,
+                                    grid_preview_height_px,
+                                    window,
+                                    cx,
+                                )
                             })
                             .collect(),
                     ),
@@ -5214,7 +5266,13 @@ impl Render for ManageView {
                                         || (game_running
                                             && active_ids.contains(item.record.id.as_str())),
                                 };
-                                self.render_mission_card(item, state, window, cx)
+                                self.render_mission_card(
+                                    item,
+                                    state,
+                                    grid_preview_height_px,
+                                    window,
+                                    cx,
+                                )
                             })
                             .collect(),
                     ),
@@ -5286,13 +5344,30 @@ impl Render for ManageView {
         } else {
             match items {
                 ManageItems::Grid(cards) => {
-                    let cols =
-                        if f32::from(window.viewport_size().width) >= GRID_THREE_COL_MIN_WIDTH_PX {
-                            3usize
-                        } else {
-                            2usize
-                        };
-                    let mut col = div().w_full().flex().flex_col().gap(px(14.));
+                    let cols = grid_cols;
+                    let weak_measure = cx.entity().downgrade();
+                    let prev_measured = self.measured_grid_width;
+                    let mut col = div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(GRID_CARD_GAP_PX))
+                        .on_children_prepainted(move |bounds, window, cx| {
+                            if let Some(first_row) = bounds.first() {
+                                let measured = f32::from(first_row.size.width);
+                                if measured > 120.0 && (measured - prev_measured).abs() > 1.0 {
+                                    let weak = weak_measure.clone();
+                                    window.defer(cx, move |_, cx| {
+                                        let _ = weak.update(cx, |view, cx| {
+                                            if (view.measured_grid_width - measured).abs() > 1.0 {
+                                                view.measured_grid_width = measured;
+                                                cx.notify();
+                                            }
+                                        });
+                                    });
+                                }
+                            }
+                        });
                     let mut iter = cards.into_iter();
                     loop {
                         let mut row_cards = Vec::with_capacity(cols);
@@ -5307,7 +5382,11 @@ impl Render for ManageView {
                             break;
                         }
                         let missing = cols - row_cards.len();
-                        let mut row = div().w_full().flex().items_stretch().gap(px(14.));
+                        let mut row = div()
+                            .w_full()
+                            .flex()
+                            .items_stretch()
+                            .gap(px(GRID_CARD_GAP_PX));
                         for card in row_cards {
                             row = row.child(div().flex_1().min_w_0().child(card));
                         }
@@ -5483,6 +5562,17 @@ impl Render for ManageView {
             .map(|s| s.sight_id.clone());
         let sight_detail_callbacks = SightDetailCallbacks {
             meta: shared_meta_callbacks.clone(),
+            on_preview_mode_change: {
+                let weak = weak_detail.clone();
+                Rc::new(move |mode, _, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        if let Some(sess) = view.sight_detail_session.as_mut() {
+                            sess.preview_mode = mode;
+                            cx.notify();
+                        }
+                    });
+                })
+            },
             on_canvas_state_change: {
                 let weak = weak_detail.clone();
                 Rc::new(move |next_state, window, cx| {
@@ -6229,6 +6319,23 @@ fn sort_records<'a, T>(
                 .then_with(|| name_a.to_lowercase().cmp(&name_b.to_lowercase())),
         }
     });
+}
+
+fn compute_grid_metrics(measured_width: f32, viewport_width: f32) -> (usize, f32) {
+    let container_w = if measured_width > 120.0 {
+        measured_width
+    } else {
+        (viewport_width - 252.0).clamp(480.0, 1064.0)
+    };
+    let cols = if container_w >= GRID_THREE_COL_MIN_CONTAINER_WIDTH_PX {
+        3usize
+    } else {
+        2usize
+    };
+    let card_w = ((container_w - GRID_CARD_GAP_PX * (cols - 1) as f32) / cols as f32)
+        .max(GRID_CARD_MIN_WIDTH_PX);
+    let preview_h = (card_w * 5.0 / 4.0).round();
+    (cols, preview_h)
 }
 
 fn card_container_color(enabled: bool, window: &Window, cx: &App) -> gpui::Hsla {

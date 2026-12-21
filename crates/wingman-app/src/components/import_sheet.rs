@@ -484,8 +484,8 @@ fn render_sheet_body(
             .gap(px(8.));
 
         if sight_geom.is_some() && preview_source.is_some() {
-            let on_reticle = Rc::clone(&callbacks.on_set_preview_mode);
             let on_screenshot = Rc::clone(&callbacks.on_set_preview_mode);
+            let on_reticle = Rc::clone(&callbacks.on_set_preview_mode);
             preview_block = preview_block.child(
                 div()
                     .id("import-preview-mode-toggle")
@@ -495,17 +495,6 @@ fn render_sheet_body(
                     .gap(px(8.))
                     .child(
                         Chip::filter(
-                            "import-preview-mode-reticle",
-                            rust_i18n::t!("import_playset.preview_mode_reticle").into_owned(),
-                        )
-                        .tonal(true)
-                        .selected(sess.preview_mode == ImportPreviewMode::Reticle)
-                        .on_change(move |_, window, cx| {
-                            on_reticle(ImportPreviewMode::Reticle, window, cx);
-                        }),
-                    )
-                    .child(
-                        Chip::filter(
                             "import-preview-mode-screenshot",
                             rust_i18n::t!("import_playset.preview_mode_screenshot").into_owned(),
                         )
@@ -513,6 +502,17 @@ fn render_sheet_body(
                         .selected(sess.preview_mode == ImportPreviewMode::Screenshot)
                         .on_change(move |_, window, cx| {
                             on_screenshot(ImportPreviewMode::Screenshot, window, cx);
+                        }),
+                    )
+                    .child(
+                        Chip::filter(
+                            "import-preview-mode-reticle",
+                            rust_i18n::t!("import_playset.preview_mode_reticle").into_owned(),
+                        )
+                        .tonal(true)
+                        .selected(sess.preview_mode == ImportPreviewMode::Reticle)
+                        .on_change(move |_, window, cx| {
+                            on_reticle(ImportPreviewMode::Reticle, window, cx);
                         }),
                     )
                     .test_support(),

@@ -3238,6 +3238,7 @@ impl Render for LocalizationView {
             &self.reset_all_dialog,
             rust_i18n::t!("loc_editor.reset_all_title").into_owned(),
         )
+        .width(px(440.))
         .icon(symbol_icon(Symbol::RESTART_ALT).size(px(24.)))
         .description(
             rust_i18n::t!("loc_editor.reset_all_desc", count = modified_count).into_owned(),
