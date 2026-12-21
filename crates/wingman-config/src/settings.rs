@@ -239,6 +239,16 @@ impl SyncableConfig {
         Ok(self.playsets.last().expect("just pushed"))
     }
 
+    /// Duplicates an existing playset under a new unique name and ID, returning an owned clone of
+    /// the newly created [`Playset`].
+    pub fn duplicate_playset(
+        &mut self,
+        source_id: &str,
+        new_name: impl AsRef<str>,
+    ) -> Result<Playset, ConfigError> {
+        self.clone_playset(source_id, new_name).cloned()
+    }
+
     /// Deletes a playset by ID. If it was active, falls back cleanly to Vanilla (`None`).
     pub fn delete_playset(&mut self, id: &str) -> Result<Playset, ConfigError> {
         self.delete_playset_with_fallback(id, DeleteActiveFallback::Vanilla)

@@ -22,6 +22,7 @@ pub use ledger::{
 pub use library::{
     HangarRecord, LIBRARY_SCHEMA_VERSION, LocModRecord, LocParadigm, MissionRecord, ModKind,
     ModLibrary, SightRecord, SightScope, SkinRecord, SoundDomainTag, SoundModRecord,
+    normalize_mod_tags, normalize_source_url,
 };
 pub use paths::{
     DATA_DIR_ENV, DEBUG_DATA_DIR_NAME, DEFAULT_DATA_DIR_NAME, DataPaths, backups_dir_for,
@@ -568,6 +569,11 @@ mod tests {
             vehicle_ids: vec!["j_35d".into()],
             blk_files: vec!["j_35d.blk".into()],
             missing_textures: vec![],
+            preview_image: None,
+            preview_dimensions: None,
+            favorite: false,
+            tags: vec![],
+            source_url: None,
         });
         store.library.upsert_sound(SoundModRecord {
             id: "snd-1".into(),
@@ -578,6 +584,11 @@ mod tests {
             bank_files: vec!["_crew_dialogs_ground_zh.bank".into()],
             domain_tags: vec![SoundDomainTag::Crew],
             verified_game_version: None,
+            preview_image: None,
+            preview_dimensions: None,
+            favorite: false,
+            tags: vec![],
+            source_url: None,
         });
         store.library.upsert_sight(SightRecord {
             id: "sight-1".into(),
@@ -589,6 +600,11 @@ mod tests {
             scope: SightScope::AllTanks,
             has_usersights_structure: false,
             selected_targets: None,
+            preview_image: None,
+            preview_dimensions: None,
+            favorite: false,
+            tags: vec![],
+            source_url: None,
         });
         store.library.upsert_loc(LocModRecord {
             id: "loc-1".into(),
@@ -613,6 +629,11 @@ mod tests {
             mission_blk: Some("testsite_hangar_mission.blk".into()),
             has_custom_content: false,
             file_count: 2,
+            preview_image: None,
+            preview_dimensions: None,
+            favorite: false,
+            tags: vec![],
+            source_url: None,
         });
         store.library.upsert_hangar(HangarRecord {
             id: "hangar-2".into(),
@@ -624,6 +645,11 @@ mod tests {
             mission_blk: None,
             has_custom_content: true,
             file_count: 5,
+            preview_image: None,
+            preview_dimensions: None,
+            favorite: false,
+            tags: vec![],
+            source_url: None,
         });
         store.library.upsert_mission(MissionRecord {
             id: "mission-1".into(),
@@ -635,6 +661,11 @@ mod tests {
             has_loc_csv: true,
             has_custom_content: false,
             file_count: 4,
+            preview_image: None,
+            preview_dimensions: None,
+            favorite: false,
+            tags: vec![],
+            source_url: None,
         });
         assert_eq!(store.library.total_byte_size(), 460_000);
 
@@ -741,5 +772,144 @@ playsets = []
         assert_eq!(ledger.entries[0].source_path, None);
         assert_eq!(ledger.entries[0].source_mtime_secs, None);
         assert!(ledger.managed_loc_mod_ids.is_empty());
+    }
+
+    #[test]
+    fn preview_paths_validation_metadata_backcompat_and_duplicate_playset() {
+        let dir = TempDir::new().unwrap();
+        let paths = DataPaths::from_root(dir.path().join("WT-Wingman-Data"));
+        paths.ensure_dirs().unwrap();
+        assert!(paths.previews_dir().is_dir());
+
+        // Safe relative preview path resolves inside previews_dir
+        let ok_path = paths.preview_file("skins/skin-1.webp").unwrap();
+        assert_eq!(
+            ok_path,
+            paths.previews_dir().join("skins").join("skin-1.webp")
+        );
+
+        // Path traversal & absolute paths are rejected
+        assert!(matches!(
+            paths.preview_file("../escape.webp"),
+            Err(ConfigError::UnsafeRelativePath(_))
+        ));
+        assert!(matches!(
+            paths.preview_file("skins/../../escape.webp"),
+            Err(ConfigError::UnsafeRelativePath(_))
+        ));
+        assert!(matches!(
+            paths.preview_file(r"C:\Windows\evil.png"),
+            Err(ConfigError::UnsafeRelativePath(_))
+        ));
+        assert!(matches!(
+            paths.preview_file(""),
+            Err(ConfigError::UnsafeRelativePath(_))
+        ));
+
+        // Legacy library.json without preview/favorite/tags/source_url deserializes cleanly
+        let legacy_lib_json = r#"{
+            "schema_version": 1,
+            "skins": [{
+                "id": "skin-old",
+                "display_name": "Old Skin",
+                "stored_path": "library/skins/skin-old",
+                "byte_size": 100,
+                "imported_at": 1700000000
+            }],
+            "sounds": [{
+                "id": "snd-old",
+                "display_name": "Old Sound",
+                "stored_path": "library/sounds/snd-old",
+                "byte_size": 200,
+                "imported_at": 1700000000
+            }],
+            "sights": [{
+                "id": "sight-old",
+                "display_name": "Old Sight",
+                "stored_path": "library/sights/sight-old",
+                "byte_size": 50,
+                "imported_at": 1700000000,
+                "scope": { "kind": "all_tanks" }
+            }],
+            "hangars": [{
+                "id": "hangar-old",
+                "display_name": "Old Hangar",
+                "stored_path": "library/hangars/hangar-old",
+                "byte_size": 300,
+                "imported_at": 1700000000,
+                "entry_blk": "old.blk"
+            }],
+            "missions": [{
+                "id": "mission-old",
+                "display_name": "Old Mission",
+                "stored_path": "library/missions/mission-old",
+                "byte_size": 400,
+                "imported_at": 1700000000
+            }]
+        }"#;
+        let parsed: ModLibrary = serde_json::from_str(legacy_lib_json).unwrap();
+        assert_eq!(parsed.skins[0].preview_image, None);
+        assert_eq!(parsed.skins[0].preview_dimensions, None);
+        assert!(!parsed.skins[0].favorite);
+        assert!(parsed.skins[0].tags.is_empty());
+        assert_eq!(parsed.skins[0].source_url, None);
+        assert!(!parsed.sounds[0].favorite);
+        assert!(!parsed.sights[0].favorite);
+        assert!(!parsed.hangars[0].favorite);
+        assert!(!parsed.missions[0].favorite);
+
+        // Default optional fields are omitted when serializing
+        let serialized = serde_json::to_string(&parsed).unwrap();
+        assert!(!serialized.contains("\"preview_image\""));
+        assert!(!serialized.contains("\"preview_dimensions\""));
+        assert!(!serialized.contains("\"favorite\""));
+        assert!(!serialized.contains("\"tags\""));
+        assert!(!serialized.contains("\"source_url\""));
+
+        // Tag & URL normalization helpers
+        assert_eq!(
+            normalize_mod_tags(vec![
+                "  Anime ".into(),
+                "".into(),
+                "anime".into(),
+                "8K".into(),
+                " 8k ".into(),
+            ]),
+            vec!["Anime", "8K"]
+        );
+        assert_eq!(
+            normalize_source_url(Some("  https://live.warthunder.com/post/123/en/ ".into()))
+                .unwrap(),
+            Some("https://live.warthunder.com/post/123/en/".into())
+        );
+        assert_eq!(normalize_source_url(Some("   ".into())).unwrap(), None);
+        assert!(matches!(
+            normalize_source_url(Some("ftp://example.com/file".into())),
+            Err(ConfigError::InvalidSourceUrl(_))
+        ));
+        assert!(matches!(
+            normalize_source_url(Some("javascript:alert(1)".into())),
+            Err(ConfigError::InvalidSourceUrl(_))
+        ));
+
+        // duplicate_playset clones all fields into a new unique ID
+        let mut cfg = SyncableConfig::default();
+        let src_id = cfg.create_playset("Base").unwrap().id.clone();
+        {
+            let ps = cfg.get_playset_mut(&src_id).unwrap();
+            ps.set_skin_enabled("skin-1", true);
+            ps.set_sound_enabled("snd-1", true);
+            ps.set_sound_bank_disabled("snd-1", "crew.bank", true);
+            ps.set_hangar_enabled("hangar-1", true);
+            ps.set_mission_enabled("mission-1", true);
+        }
+        let dup = cfg.duplicate_playset(&src_id, "Base Copy").unwrap();
+        assert_ne!(dup.id, src_id);
+        assert_eq!(dup.name, "Base Copy");
+        assert_eq!(dup.enabled_skins, vec!["skin-1"]);
+        assert_eq!(dup.enabled_sounds, vec!["snd-1"]);
+        assert!(dup.is_sound_bank_disabled("snd-1", "crew.bank"));
+        assert_eq!(dup.enabled_hangar.as_deref(), Some("hangar-1"));
+        assert_eq!(dup.enabled_missions, vec!["mission-1"]);
     }
 }

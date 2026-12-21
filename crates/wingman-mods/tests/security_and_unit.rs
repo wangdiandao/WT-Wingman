@@ -340,6 +340,11 @@ fn sound_domain_classification_and_conflict_resolution_and_process_guard() {
         bank_files: vec!["aircraft_gui.bank".into(), "music.bank".into()],
         domain_tags: vec![SoundDomainTag::Ui, SoundDomainTag::Music],
         verified_game_version: None,
+        preview_image: None,
+        preview_dimensions: None,
+        favorite: false,
+        tags: vec![],
+        source_url: None,
     });
     lib.upsert_sound(SoundModRecord {
         id: "snd-b".into(),
@@ -353,6 +358,11 @@ fn sound_domain_classification_and_conflict_resolution_and_process_guard() {
         ],
         domain_tags: vec![SoundDomainTag::Ui, SoundDomainTag::Crew],
         verified_game_version: None,
+        preview_image: None,
+        preview_dimensions: None,
+        favorite: false,
+        tags: vec![],
+        source_url: None,
     });
 
     let graph = compute_sound_conflicts(&["snd-a".into(), "snd-b".into()], &lib, &BTreeMap::new());
@@ -496,6 +506,11 @@ fn diff_reconcile_keeps_unchanged_mods_and_skips_unchanged_config_and_loc() {
         vehicle_ids: vec!["a".into()],
         blk_files: vec!["a.blk".into()],
         missing_textures: vec![],
+        preview_image: None,
+        preview_dimensions: None,
+        favorite: false,
+        tags: vec![],
+        source_url: None,
     });
     library.upsert_skin(SkinRecord {
         id: "skin2".into(),
@@ -507,6 +522,11 @@ fn diff_reconcile_keeps_unchanged_mods_and_skips_unchanged_config_and_loc() {
         vehicle_ids: vec!["b".into()],
         blk_files: vec!["b.blk".into()],
         missing_textures: vec![],
+        preview_image: None,
+        preview_dimensions: None,
+        favorite: false,
+        tags: vec![],
+        source_url: None,
     });
     library.upsert_sound(SoundModRecord {
         id: "sound1".into(),
@@ -517,6 +537,11 @@ fn diff_reconcile_keeps_unchanged_mods_and_skips_unchanged_config_and_loc() {
         bank_files: vec!["crew.bank".into()],
         domain_tags: vec![SoundDomainTag::Crew],
         verified_game_version: None,
+        preview_image: None,
+        preview_dimensions: None,
+        favorite: false,
+        tags: vec![],
+        source_url: None,
     });
     library.upsert_sight(SightRecord {
         id: "sight1".into(),
@@ -528,6 +553,11 @@ fn diff_reconcile_keeps_unchanged_mods_and_skips_unchanged_config_and_loc() {
         scope: SightScope::AllTanks,
         has_usersights_structure: false,
         selected_targets: None,
+        preview_image: None,
+        preview_dimensions: None,
+        favorite: false,
+        tags: vec![],
+        source_url: None,
     });
     library.upsert_loc(LocModRecord {
         id: "loc1".into(),
@@ -725,4 +755,149 @@ fn crc32_simple(data: &[u8]) -> u32 {
         }
     }
     !crc
+}
+
+#[test]
+fn skin_resolution_summary_and_duplicate_match_detection() {
+    use wingman_config::{HangarRecord, MissionRecord};
+    use wingman_mods::{
+        DdsTextureInfo, DuplicateMatchReason, SkinDetails, detect_existing_matches,
+    };
+
+    let details = SkinDetails {
+        deploy_folder_name: "J35".into(),
+        vehicle_ids: vec!["j_35d".into()],
+        blk_files: vec!["j_35d.blk".into()],
+        dds_textures: vec![DdsTextureInfo {
+            file_name: "j_35d_c.dds".into(),
+            width: 8192,
+            height: 8192,
+            format: "BC7".into(),
+            byte_size: 64_000_000,
+        }],
+        tga_texture_count: 0,
+        missing_textures: vec![],
+        extension_mismatches: vec![],
+        total_replacements: 1,
+    };
+    assert_eq!(
+        details.resolution_format_summary().as_deref(),
+        Some("8K · BC7")
+    );
+
+    // Sound bank overlap duplicate detection
+    let tmp = TempDir::new().unwrap();
+    let snd_dir = tmp.path().join("CrewVoiceV2");
+    fs::create_dir_all(&snd_dir).unwrap();
+    fs::write(snd_dir.join("_crew_dialogs_ground_zh.bank"), b"A").unwrap();
+    fs::write(snd_dir.join("dialogs_chat_zh.bank"), b"B").unwrap();
+    let sniffed_snd = sniff_path(&snd_dir).unwrap();
+
+    let mut lib = ModLibrary::default();
+    lib.upsert_sound(SoundModRecord {
+        id: "snd-old".into(),
+        display_name: "Old Crew Pack".into(),
+        stored_path: PathBuf::from("/lib/snd-old"),
+        byte_size: 10,
+        imported_at: 1,
+        bank_files: vec![
+            "_crew_dialogs_ground_zh.bank".into(),
+            "dialogs_chat_zh.bank".into(),
+        ],
+        domain_tags: vec![SoundDomainTag::Crew],
+        verified_game_version: None,
+        preview_image: None,
+        preview_dimensions: None,
+        favorite: false,
+        tags: vec![],
+        source_url: None,
+    });
+    let snd_matches = detect_existing_matches(&sniffed_snd, &lib);
+    assert_eq!(snd_matches.len(), 1);
+    assert_eq!(
+        snd_matches[0].reason,
+        DuplicateMatchReason::HighBankOverlap {
+            shared_banks: 2,
+            total_incoming_banks: 2,
+        }
+    );
+
+    // Hangar entry_blk duplicate detection
+    let hangar_dir = tmp.path().join("IslandV2");
+    fs::create_dir_all(&hangar_dir).unwrap();
+    fs::write(
+        hangar_dir.join("island_hangar.blk"),
+        "level:t=\"levels/hangar_military_base.bin\"\ncameraPlanes:p2=0.1, 10000\n",
+    )
+    .unwrap();
+    let sniffed_hangar = sniff_path(&hangar_dir).unwrap();
+    lib.upsert_hangar(HangarRecord {
+        id: "hangar-old".into(),
+        display_name: "Original Island".into(),
+        stored_path: PathBuf::from("/lib/hangar-old"),
+        byte_size: 100,
+        imported_at: 1,
+        entry_blk: "island_hangar.blk".into(),
+        mission_blk: None,
+        has_custom_content: false,
+        file_count: 1,
+        preview_image: None,
+        preview_dimensions: None,
+        favorite: false,
+        tags: vec![],
+        source_url: None,
+    });
+    let hangar_matches = detect_existing_matches(&sniffed_hangar, &lib);
+    assert_eq!(hangar_matches.len(), 1);
+    assert_eq!(
+        hangar_matches[0].reason,
+        DuplicateMatchReason::SameHangarEntryBlk
+    );
+
+    // Mission blk duplicate detection
+    let mission_dir = tmp.path().join("PolygonUpdate");
+    fs::create_dir_all(&mission_dir).unwrap();
+    fs::write(
+        mission_dir.join("polygon.blk"),
+        "mission_settings{\n  mission{\n    name:t=\"polygon\"\n  }\n}\ntriggers{}\n",
+    )
+    .unwrap();
+    let sniffed_mission = sniff_path(&mission_dir).unwrap();
+    lib.upsert_mission(MissionRecord {
+        id: "mission-old".into(),
+        display_name: "Old Polygon".into(),
+        stored_path: PathBuf::from("/lib/mission-old"),
+        byte_size: 100,
+        imported_at: 1,
+        mission_blks: vec!["polygon.blk".into()],
+        has_loc_csv: false,
+        has_custom_content: false,
+        file_count: 1,
+        preview_image: None,
+        preview_dimensions: None,
+        favorite: false,
+        tags: vec![],
+        source_url: None,
+    });
+    let mission_matches = detect_existing_matches(&sniffed_mission, &lib);
+    assert_eq!(mission_matches.len(), 1);
+    assert_eq!(
+        mission_matches[0].reason,
+        DuplicateMatchReason::SameMissionBlk
+    );
+
+    // Skin sniffer ignores PNG explicitly referenced by skin .blk replace_tex
+    let skin_dir = tmp.path().join("SkinRefTex");
+    fs::create_dir_all(&skin_dir).unwrap();
+    fs::write(
+        skin_dir.join("yak_3.blk"),
+        "name:t=\"user\"\nreplace_tex{\n  from:t=\"yak_3_c*\"\n  to:t=\"yak_3_c.png\"\n}\n",
+    )
+    .unwrap();
+    fs::write(skin_dir.join("yak_3_c.png"), b"FAKEPNGDATA").unwrap();
+    let sniffed_skin = sniff_path(&skin_dir).unwrap();
+    assert!(
+        sniffed_skin.preview_bytes.is_none(),
+        "skin texture referenced by .blk must not be mistaken for a preview image"
+    );
 }

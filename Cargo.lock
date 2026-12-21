@@ -7683,6 +7683,7 @@ name = "wingman-mods"
 version = "0.1.0"
 dependencies = [
  "encoding_rs",
+ "image",
  "serde",
  "serde_json",
  "sevenz-rust2",

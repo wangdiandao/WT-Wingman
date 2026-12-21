@@ -184,8 +184,20 @@ impl DataPaths {
         self.root.join("backups")
     }
 
-    /// Ensures the root, `library/{skins,sounds,sights,hangars,missions}`, and `backups/`
-    /// directories exist on disk. Does NOT create legacy `library/loc_*` directories.
+    /// Managed preview images directory (`<root>/previews`), strictly outside `<WT_ROOT>`.
+    pub fn previews_dir(&self) -> PathBuf {
+        self.root.join("previews")
+    }
+
+    /// Resolves a preview file relative to [`Self::previews_dir`], rejecting path traversal
+    /// (`..`), absolute paths, or Windows drive prefixes.
+    pub fn preview_file(&self, rel_path: &str) -> Result<PathBuf, crate::ConfigError> {
+        let clean = crate::ledger::validate_relative_path(Path::new(rel_path))?;
+        Ok(self.previews_dir().join(clean))
+    }
+
+    /// Ensures the root, `library/{skins,sounds,sights,hangars,missions}`, `previews/`, and
+    /// `backups/` directories exist on disk. Does NOT create legacy `library/loc_*` directories.
     pub fn ensure_dirs(&self) -> Result<(), crate::ConfigError> {
         for dir in [
             self.root.clone(),
@@ -195,6 +207,7 @@ impl DataPaths {
             self.sights_dir(),
             self.hangars_dir(),
             self.missions_dir(),
+            self.previews_dir(),
             self.backups_dir(),
         ] {
             std::fs::create_dir_all(&dir).map_err(|e| crate::ConfigError::io(&dir, e))?;

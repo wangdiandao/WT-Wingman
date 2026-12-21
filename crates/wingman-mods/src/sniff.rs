@@ -4,16 +4,19 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use wingman_blk::{
-    BlkKind, HangarBlkInfo, MissionBlkInfo, SightBlkInfo, SkinBlkInfo, classify_blk_bytes,
+    BlkKind, HangarBlkInfo, MissionBlkInfo, SightBlkInfo, SightGeometry, SkinBlkInfo,
+    classify_blk_bytes, parse_sight_geometry_from_bytes,
 };
 pub use wingman_config::ModKind;
-use wingman_config::{LocParadigm, SightScope, SoundDomainTag};
+use wingman_config::{LocParadigm, ModLibrary, SightScope, SoundDomainTag};
 use wingman_loc::{LocError, inspect_loc_directory};
 
 use crate::archive::{
     ArchiveFormat, ExtractBudget, ExtractedFile, ExtractedSource, extract_source,
 };
 use crate::error::ModsError;
+use crate::preview::MAX_SNIFF_PREVIEW_BYTES;
+use crate::skin::sanitize_deploy_folder_name;
 use crate::sound::classify_bank_domains;
 
 /// Reason why a source was rejected by security or safety checks.
@@ -160,8 +163,43 @@ pub enum SniffOutcome {
     Unrecognized,
 }
 
-/// Complete structured inspection result for an archive, folder, or single file.
+/// Reason an existing managed mod matched a newly sniffed package as a likely duplicate or update.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum DuplicateMatchReason {
+    /// Normalized display name matches an existing mod of the same category.
+    SameDisplayName,
+    /// Skin deploy folder name matches an existing managed skin.
+    SameDeployFolder,
+    /// Skin shares at least one vehicle ID and has a similar name.
+    SameVehicleAndSimilarName,
+    /// Hangar shares the same root `entry_blk` filename.
+    SameHangarEntryBlk,
+    /// Sound mod shares a substantial overlap (`>= 50%`) of `.bank` filenames.
+    HighBankOverlap {
+        shared_banks: usize,
+        total_incoming_banks: usize,
+    },
+    /// Mission package shares one or more mission `.blk` filenames.
+    SameMissionBlk,
+    /// Sight package shares one or more `.blk` filenames.
+    SameSightBlk,
+}
+
+/// Existing library mod that appears to match a newly sniffed package (candidate for in-place
+/// update / replacement).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExistingModMatch {
+    /// Existing mod ID in [`ModLibrary`].
+    pub mod_id: String,
+    /// Current display name of the existing mod.
+    pub display_name: String,
+    /// Primary reason this existing mod matched.
+    pub reason: DuplicateMatchReason,
+}
+
+/// Complete structured inspection result for an archive, folder, or single file.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SniffResult {
     pub source_path: PathBuf,
     pub display_name: String,
@@ -170,6 +208,18 @@ pub struct SniffResult {
     pub warnings: Vec<SniffWarning>,
     pub total_files: usize,
     pub total_bytes: u64,
+    /// Optional bundled preview image bytes extracted during sniffing (capped at 16 MiB) for
+    /// instant pre-import UI display and auto-saving into `<data_root>/previews/`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_bytes: Option<Vec<u8>>,
+    /// Optional parsed sight reticle geometry (for [`ModKind::Sight`] packages) enabling live
+    /// Canvas reticle preview in the import confirmation UI before committing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_sight_geometry: Option<SightGeometry>,
+    /// Existing mods in the library that match this package (populated by `WingmanCore::sniff_path`
+    /// or [`detect_existing_matches`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub existing_matches: Vec<ExistingModMatch>,
 }
 
 /// Alias matching planning/UI terminology for a sniffed import plan.
@@ -226,6 +276,9 @@ pub fn sniff_extracted(extracted: &ExtractedSource) -> SniffResult {
             warnings,
             total_files,
             total_bytes,
+            preview_bytes: None,
+            preview_sight_geometry: None,
+            existing_matches: Vec::new(),
         };
     }
 
@@ -272,6 +325,8 @@ pub fn sniff_extracted(extracted: &ExtractedSource) -> SniffResult {
             &classified_blks,
             &extracted.files,
         );
+        let preview_bytes =
+            read_bundled_preview_bytes(&extracted.files, None, true, &BTreeSet::new());
         return SniffResult {
             source_path: extracted.source_path.clone(),
             display_name,
@@ -284,6 +339,9 @@ pub fn sniff_extracted(extracted: &ExtractedSource) -> SniffResult {
             warnings,
             total_files,
             total_bytes,
+            preview_bytes,
+            preview_sight_geometry: None,
+            existing_matches: Vec::new(),
         };
     }
 
@@ -298,6 +356,8 @@ pub fn sniff_extracted(extracted: &ExtractedSource) -> SniffResult {
 
     if !mission_blks.is_empty() {
         let variant = build_mission_variant(&display_name, &extracted.files);
+        let preview_bytes =
+            read_bundled_preview_bytes(&extracted.files, None, true, &BTreeSet::new());
         return SniffResult {
             source_path: extracted.source_path.clone(),
             display_name,
@@ -310,6 +370,9 @@ pub fn sniff_extracted(extracted: &ExtractedSource) -> SniffResult {
             warnings,
             total_files,
             total_bytes,
+            preview_bytes,
+            preview_sight_geometry: None,
+            existing_matches: Vec::new(),
         };
     }
 
@@ -317,6 +380,16 @@ pub fn sniff_extracted(extracted: &ExtractedSource) -> SniffResult {
     if !bank_files.is_empty() {
         let (variants, mutually_exclusive) =
             build_sound_variants(&display_name, &bank_files, &extracted.files);
+        let preferred_preview = variants
+            .iter()
+            .find(|v| v.selected_by_default)
+            .or_else(|| variants.first())
+            .and_then(|v| match &v.metadata {
+                VariantMetadata::Sound { preview_image, .. } => preview_image.as_deref(),
+                _ => None,
+            });
+        let preview_bytes =
+            read_bundled_preview_bytes(&extracted.files, preferred_preview, true, &BTreeSet::new());
         return SniffResult {
             source_path: extracted.source_path.clone(),
             display_name,
@@ -329,6 +402,9 @@ pub fn sniff_extracted(extracted: &ExtractedSource) -> SniffResult {
             warnings,
             total_files,
             total_bytes,
+            preview_bytes,
+            preview_sight_geometry: None,
+            existing_matches: Vec::new(),
         };
     }
 
@@ -342,8 +418,28 @@ pub fn sniff_extracted(extracted: &ExtractedSource) -> SniffResult {
         .collect();
 
     if !skin_blks.is_empty() {
-        let variants =
-            build_skin_variants(&display_name, &skin_blks, &extracted.files, &mut warnings);
+        let referenced_tex_lower = collect_referenced_skin_textures_lower(&skin_blks);
+        let variants = build_skin_variants(
+            &display_name,
+            &skin_blks,
+            &extracted.files,
+            &referenced_tex_lower,
+            &mut warnings,
+        );
+        let preferred_preview = variants
+            .iter()
+            .find(|v| v.selected_by_default)
+            .or_else(|| variants.first())
+            .and_then(|v| match &v.metadata {
+                VariantMetadata::Skin { preview_image, .. } => preview_image.as_deref(),
+                _ => None,
+            });
+        let preview_bytes = read_bundled_preview_bytes(
+            &extracted.files,
+            preferred_preview,
+            true,
+            &referenced_tex_lower,
+        );
         return SniffResult {
             source_path: extracted.source_path.clone(),
             display_name,
@@ -356,6 +452,9 @@ pub fn sniff_extracted(extracted: &ExtractedSource) -> SniffResult {
             warnings,
             total_files,
             total_bytes,
+            preview_bytes,
+            preview_sight_geometry: None,
+            existing_matches: Vec::new(),
         };
     }
 
@@ -370,6 +469,14 @@ pub fn sniff_extracted(extracted: &ExtractedSource) -> SniffResult {
 
     if !sight_blks.is_empty() {
         let variant = build_sight_variant(&display_name, &blk_files, &sight_blks, &mut warnings);
+        let preview_bytes =
+            read_bundled_preview_bytes(&extracted.files, None, true, &BTreeSet::new());
+        let preview_sight_geometry = sight_blks
+            .first()
+            .map(|(f, _)| *f)
+            .or_else(|| blk_files.first().copied())
+            .and_then(|f| fs::read(&f.disk_path).ok())
+            .and_then(|bytes| parse_sight_geometry_from_bytes(&bytes).ok());
         return SniffResult {
             source_path: extracted.source_path.clone(),
             display_name,
@@ -382,6 +489,9 @@ pub fn sniff_extracted(extracted: &ExtractedSource) -> SniffResult {
             warnings,
             total_files,
             total_bytes,
+            preview_bytes,
+            preview_sight_geometry,
+            existing_matches: Vec::new(),
         };
     }
 
@@ -400,6 +510,9 @@ pub fn sniff_extracted(extracted: &ExtractedSource) -> SniffResult {
             warnings,
             total_files,
             total_bytes,
+            preview_bytes: None,
+            preview_sight_geometry: None,
+            existing_matches: Vec::new(),
         };
     }
 
@@ -441,6 +554,9 @@ pub fn sniff_extracted(extracted: &ExtractedSource) -> SniffResult {
                     warnings,
                     total_files,
                     total_bytes,
+                    preview_bytes: None,
+                    preview_sight_geometry: None,
+                    existing_matches: Vec::new(),
                 };
             }
             Err(LocError::OnlyMissionCsvsFound { count }) => {
@@ -455,6 +571,9 @@ pub fn sniff_extracted(extracted: &ExtractedSource) -> SniffResult {
                     warnings,
                     total_files,
                     total_bytes,
+                    preview_bytes: None,
+                    preview_sight_geometry: None,
+                    existing_matches: Vec::new(),
                 };
             }
             Err(_) => {}
@@ -469,6 +588,9 @@ pub fn sniff_extracted(extracted: &ExtractedSource) -> SniffResult {
         warnings,
         total_files,
         total_bytes,
+        preview_bytes: None,
+        preview_sight_geometry: None,
+        existing_matches: Vec::new(),
     }
 }
 
@@ -768,7 +890,8 @@ fn build_sound_variants(
         }
     }
 
-    let root_preview = find_preview_image(all_files, "");
+    let empty_excluded = BTreeSet::new();
+    let root_preview = find_preview_image(all_files, "", &empty_excluded);
 
     if has_duplicate_banks_across_dirs && by_dir.len() > 1 {
         let total_variants = by_dir.len();
@@ -783,7 +906,8 @@ fn build_sound_variants(
 
             let domain_tags = classify_bank_domains(&banks);
             let byte_size: u64 = files.iter().map(|f| f.byte_size).sum();
-            let preview = find_preview_image(all_files, &dir).or_else(|| root_preview.clone());
+            let preview = find_preview_image(all_files, &dir, &empty_excluded)
+                .or_else(|| root_preview.clone());
 
             let label = dir
                 .rsplit('/')
@@ -827,7 +951,7 @@ fn build_sound_variants(
 
     let domain_tags = classify_bank_domains(&banks);
     let byte_size: u64 = bank_files.iter().map(|f| f.byte_size).sum();
-    let preview = find_preview_image(all_files, &common_dir).or(root_preview);
+    let preview = find_preview_image(all_files, &common_dir, &empty_excluded).or(root_preview);
 
     let variant = ImportVariant {
         id: "sound-0".to_string(),
@@ -850,6 +974,7 @@ fn build_skin_variants(
     display_name: &str,
     skin_blks: &[(&ExtractedFile, &SkinBlkInfo)],
     all_files: &[ExtractedFile],
+    referenced_tex_lower: &BTreeSet<String>,
     warnings: &mut Vec<SniffWarning>,
 ) -> Vec<ImportVariant> {
     // Group skin `.blk` files by their immediate directory.
@@ -935,7 +1060,7 @@ fn build_skin_variants(
         };
 
         let byte_size: u64 = dir_files.iter().map(|f| f.byte_size).sum();
-        let preview = find_preview_image(all_files, &dir);
+        let preview = find_preview_image(all_files, &dir, referenced_tex_lower);
 
         variants.push(ImportVariant {
             id: variant_id,
@@ -1320,8 +1445,357 @@ fn is_file_in_dir(rel: &str, dir: &str) -> bool {
     }
 }
 
-fn find_preview_image(all_files: &[ExtractedFile], dir: &str) -> Option<String> {
-    let mut candidates: Vec<&str> = all_files
+/// Matches a sniffed [`SniffResult`] against existing records in [`ModLibrary`] to surface
+/// potential duplicates or older versions eligible for in-place replacement.
+#[must_use]
+pub fn detect_existing_matches(sniff: &SniffResult, library: &ModLibrary) -> Vec<ExistingModMatch> {
+    let SniffOutcome::Ready { kind, variants, .. } = &sniff.outcome else {
+        return Vec::new();
+    };
+
+    let mut incoming_names: BTreeSet<String> = BTreeSet::new();
+    let norm_top = normalize_match_name(&sniff.display_name);
+    if !norm_top.is_empty() {
+        incoming_names.insert(norm_top);
+    }
+    for v in variants {
+        let norm_label = normalize_match_name(&v.label);
+        if !norm_label.is_empty() {
+            incoming_names.insert(norm_label);
+        }
+    }
+
+    let mut matches: Vec<(u8, ExistingModMatch)> = Vec::new();
+    let mut seen_ids: BTreeSet<String> = BTreeSet::new();
+
+    let mut push_match =
+        |priority: u8, mod_id: String, display_name: String, reason: DuplicateMatchReason| {
+            if seen_ids.insert(mod_id.clone()) {
+                matches.push((
+                    priority,
+                    ExistingModMatch {
+                        mod_id,
+                        display_name,
+                        reason,
+                    },
+                ));
+            }
+        };
+
+    match kind {
+        ModKind::Skin => {
+            let incoming_deploy_folders: BTreeSet<String> = variants
+                .iter()
+                .map(|v| sanitize_deploy_folder_name(&v.label, "").to_ascii_lowercase())
+                .chain(std::iter::once(
+                    sanitize_deploy_folder_name(&sniff.display_name, "").to_ascii_lowercase(),
+                ))
+                .filter(|s| !s.is_empty())
+                .collect();
+
+            let mut incoming_vehicles: BTreeSet<String> = BTreeSet::new();
+            for v in variants {
+                if let VariantMetadata::Skin { vehicle_ids, .. } = &v.metadata {
+                    for vid in vehicle_ids {
+                        incoming_vehicles.insert(vid.to_ascii_lowercase());
+                    }
+                }
+            }
+
+            for rec in &library.skins {
+                let rec_norm = normalize_match_name(&rec.display_name);
+                if !rec_norm.is_empty() && incoming_names.contains(&rec_norm) {
+                    push_match(
+                        0,
+                        rec.id.clone(),
+                        rec.display_name.clone(),
+                        DuplicateMatchReason::SameDisplayName,
+                    );
+                    continue;
+                }
+                let rec_folder = rec.effective_deploy_folder().to_ascii_lowercase();
+                if incoming_deploy_folders.contains(&rec_folder) {
+                    push_match(
+                        1,
+                        rec.id.clone(),
+                        rec.display_name.clone(),
+                        DuplicateMatchReason::SameDeployFolder,
+                    );
+                    continue;
+                }
+                let shares_vehicle = rec
+                    .vehicle_ids
+                    .iter()
+                    .any(|vid| incoming_vehicles.contains(&vid.to_ascii_lowercase()));
+                if shares_vehicle
+                    && incoming_names
+                        .iter()
+                        .any(|inc| names_are_similar(inc, &rec_norm))
+                {
+                    push_match(
+                        2,
+                        rec.id.clone(),
+                        rec.display_name.clone(),
+                        DuplicateMatchReason::SameVehicleAndSimilarName,
+                    );
+                }
+            }
+        }
+        ModKind::Sound => {
+            let mut incoming_banks: BTreeSet<String> = BTreeSet::new();
+            for v in variants {
+                if let VariantMetadata::Sound { bank_files, .. } = &v.metadata {
+                    for b in bank_files {
+                        incoming_banks.insert(b.to_ascii_lowercase());
+                    }
+                }
+            }
+            let total_incoming = incoming_banks.len();
+
+            for rec in &library.sounds {
+                let rec_norm = normalize_match_name(&rec.display_name);
+                if !rec_norm.is_empty() && incoming_names.contains(&rec_norm) {
+                    push_match(
+                        0,
+                        rec.id.clone(),
+                        rec.display_name.clone(),
+                        DuplicateMatchReason::SameDisplayName,
+                    );
+                    continue;
+                }
+                if total_incoming > 0 {
+                    let shared = rec
+                        .bank_files
+                        .iter()
+                        .filter(|b| incoming_banks.contains(&b.to_ascii_lowercase()))
+                        .count();
+                    if shared > 0 && shared * 2 >= total_incoming {
+                        push_match(
+                            1,
+                            rec.id.clone(),
+                            rec.display_name.clone(),
+                            DuplicateMatchReason::HighBankOverlap {
+                                shared_banks: shared,
+                                total_incoming_banks: total_incoming,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        ModKind::Sight => {
+            let mut incoming_blks: BTreeSet<String> = BTreeSet::new();
+            for v in variants {
+                if let VariantMetadata::Sight {
+                    blk_files,
+                    has_usersights_structure,
+                    ..
+                } = &v.metadata
+                    && !has_usersights_structure
+                {
+                    for b in blk_files {
+                        incoming_blks.insert(file_name_str(b).to_ascii_lowercase());
+                    }
+                }
+            }
+
+            for rec in &library.sights {
+                let rec_norm = normalize_match_name(&rec.display_name);
+                if !rec_norm.is_empty() && incoming_names.contains(&rec_norm) {
+                    push_match(
+                        0,
+                        rec.id.clone(),
+                        rec.display_name.clone(),
+                        DuplicateMatchReason::SameDisplayName,
+                    );
+                    continue;
+                }
+                if !incoming_blks.is_empty()
+                    && !rec.has_usersights_structure
+                    && rec
+                        .blk_files
+                        .iter()
+                        .any(|b| incoming_blks.contains(&file_name_str(b).to_ascii_lowercase()))
+                {
+                    push_match(
+                        1,
+                        rec.id.clone(),
+                        rec.display_name.clone(),
+                        DuplicateMatchReason::SameSightBlk,
+                    );
+                }
+            }
+        }
+        ModKind::Hangar => {
+            let mut incoming_entries: BTreeSet<String> = BTreeSet::new();
+            for v in variants {
+                if let VariantMetadata::Hangar { entry_blk, .. } = &v.metadata {
+                    incoming_entries.insert(entry_blk.to_ascii_lowercase());
+                }
+            }
+
+            for rec in &library.hangars {
+                let rec_norm = normalize_match_name(&rec.display_name);
+                if !rec_norm.is_empty() && incoming_names.contains(&rec_norm) {
+                    push_match(
+                        0,
+                        rec.id.clone(),
+                        rec.display_name.clone(),
+                        DuplicateMatchReason::SameDisplayName,
+                    );
+                    continue;
+                }
+                if incoming_entries.contains(&rec.entry_blk.to_ascii_lowercase()) {
+                    push_match(
+                        1,
+                        rec.id.clone(),
+                        rec.display_name.clone(),
+                        DuplicateMatchReason::SameHangarEntryBlk,
+                    );
+                }
+            }
+        }
+        ModKind::Mission => {
+            let mut incoming_blks: BTreeSet<String> = BTreeSet::new();
+            for v in variants {
+                if let VariantMetadata::Mission { mission_blks, .. } = &v.metadata {
+                    for b in mission_blks {
+                        incoming_blks.insert(b.to_ascii_lowercase());
+                    }
+                }
+            }
+
+            for rec in &library.missions {
+                let rec_norm = normalize_match_name(&rec.display_name);
+                if !rec_norm.is_empty() && incoming_names.contains(&rec_norm) {
+                    push_match(
+                        0,
+                        rec.id.clone(),
+                        rec.display_name.clone(),
+                        DuplicateMatchReason::SameDisplayName,
+                    );
+                    continue;
+                }
+                if rec
+                    .mission_blks
+                    .iter()
+                    .any(|b| incoming_blks.contains(&b.to_ascii_lowercase()))
+                {
+                    push_match(
+                        1,
+                        rec.id.clone(),
+                        rec.display_name.clone(),
+                        DuplicateMatchReason::SameMissionBlk,
+                    );
+                }
+            }
+        }
+        ModKind::Localization => {
+            for rec in &library.locs {
+                let rec_norm = normalize_match_name(&rec.display_name);
+                if !rec_norm.is_empty() && incoming_names.contains(&rec_norm) {
+                    push_match(
+                        0,
+                        rec.id.clone(),
+                        rec.display_name.clone(),
+                        DuplicateMatchReason::SameDisplayName,
+                    );
+                }
+            }
+        }
+    }
+
+    matches.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.display_name.cmp(&b.1.display_name))
+            .then_with(|| a.1.mod_id.cmp(&b.1.mod_id))
+    });
+    matches.into_iter().map(|(_, m)| m).collect()
+}
+
+fn normalize_match_name(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_space = false;
+    for ch in raw.trim().chars() {
+        if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+            prev_space = false;
+        } else if !prev_space && !out.is_empty() {
+            out.push(' ');
+            prev_space = true;
+        }
+    }
+    out.trim().to_owned()
+}
+
+fn strip_version_tokens(norm: &str) -> Vec<&str> {
+    norm.split_whitespace()
+        .filter(|tok| {
+            if tok.chars().all(|c| c.is_ascii_digit()) {
+                return false;
+            }
+            if let Some(rest) = tok.strip_prefix('v')
+                && !rest.is_empty()
+                && rest.chars().all(|c| c.is_ascii_digit() || c == '.')
+            {
+                return false;
+            }
+            true
+        })
+        .collect()
+}
+
+fn names_are_similar(a: &str, b: &str) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a == b {
+        return true;
+    }
+    let ta = strip_version_tokens(a);
+    let tb = strip_version_tokens(b);
+    if ta.is_empty() || tb.is_empty() {
+        return false;
+    }
+    if ta == tb {
+        return true;
+    }
+    let sa: BTreeSet<&str> = ta.into_iter().collect();
+    let sb: BTreeSet<&str> = tb.into_iter().collect();
+    let shared = sa.intersection(&sb).count();
+    let min_len = sa.len().min(sb.len());
+    shared >= 2 || (min_len == 1 && shared == 1 && sa.len().max(sb.len()) <= 2)
+}
+
+fn collect_referenced_skin_textures_lower(
+    skin_blks: &[(&ExtractedFile, &SkinBlkInfo)],
+) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for (_, info) in skin_blks {
+        for tex in &info.referenced_textures {
+            let base = tex
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(tex)
+                .trim()
+                .trim_end_matches('*')
+                .to_ascii_lowercase();
+            if !base.is_empty() {
+                out.insert(base);
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn find_preview_image_file<'a>(
+    all_files: &'a [ExtractedFile],
+    dir: &str,
+    excluded_filenames_lower: &BTreeSet<String>,
+) -> Option<&'a ExtractedFile> {
+    let mut candidates: Vec<&ExtractedFile> = all_files
         .iter()
         .filter(|f| {
             let in_scope = if dir.is_empty() {
@@ -1334,28 +1808,70 @@ fn find_preview_image(all_files: &[ExtractedFile], dir: &str) -> Option<String> 
             if !in_scope {
                 return false;
             }
-            let lower = f.relative_path.to_ascii_lowercase();
-            lower.ends_with(".png")
-                || lower.ends_with(".jpg")
-                || lower.ends_with(".jpeg")
-                || lower.ends_with(".webp")
+            let fname_lower = file_name_str(&f.relative_path).to_ascii_lowercase();
+            if excluded_filenames_lower.contains(&fname_lower) {
+                return false;
+            }
+            fname_lower.ends_with(".png")
+                || fname_lower.ends_with(".jpg")
+                || fname_lower.ends_with(".jpeg")
+                || fname_lower.ends_with(".webp")
         })
-        .map(|f| f.relative_path.as_str())
         .collect();
 
-    candidates.sort_by_key(|p| {
-        let fname = file_name_str(p).to_ascii_lowercase();
-        let rank = if fname.starts_with("preview.") || fname.starts_with("cover.") {
+    candidates.sort_by_key(|f| {
+        let fname = file_name_str(&f.relative_path).to_ascii_lowercase();
+        let rank = if fname.starts_with("preview.")
+            || fname.starts_with("cover.")
+            || fname.starts_with("screenshot.")
+            || fname.starts_with("thumb.")
+            || fname.starts_with("thumbnail.")
+        {
             0u8
         } else if fname.starts_with("icon.") {
             1u8
         } else {
             2u8
         };
-        (rank, fname)
+        let depth = f.relative_path.matches('/').count();
+        (rank, depth, fname)
     });
 
-    candidates.first().map(|s| (*s).to_string())
+    candidates.first().copied()
+}
+
+fn find_preview_image(
+    all_files: &[ExtractedFile],
+    dir: &str,
+    excluded_filenames_lower: &BTreeSet<String>,
+) -> Option<String> {
+    find_preview_image_file(all_files, dir, excluded_filenames_lower)
+        .map(|f| f.relative_path.clone())
+}
+
+fn read_bundled_preview_bytes(
+    all_files: &[ExtractedFile],
+    preferred_rel: Option<&str>,
+    allow_root_fallback: bool,
+    excluded_filenames_lower: &BTreeSet<String>,
+) -> Option<Vec<u8>> {
+    let file = preferred_rel
+        .and_then(|rel| all_files.iter().find(|f| f.relative_path == rel))
+        .or_else(|| {
+            if allow_root_fallback {
+                find_preview_image_file(all_files, "", excluded_filenames_lower)
+            } else {
+                None
+            }
+        })?;
+    if file.byte_size == 0 || file.byte_size > MAX_SNIFF_PREVIEW_BYTES as u64 {
+        return None;
+    }
+    let bytes = fs::read(&file.disk_path).ok()?;
+    if bytes.is_empty() || bytes.len() > MAX_SNIFF_PREVIEW_BYTES {
+        return None;
+    }
+    Some(bytes)
 }
 
 pub(crate) fn derive_source_display_name(path: &Path) -> String {

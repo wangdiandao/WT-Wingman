@@ -77,6 +77,18 @@ pub struct SkinViewItem {
     /// Real localized vehicle display names resolved from `<WT_ROOT>/lang/units.csv` when present.
     #[serde(default)]
     pub vehicle_display_names: Vec<String>,
+    /// Absolute path to the main preview image on disk under `<data_root>/previews/`, if present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_path: Option<PathBuf>,
+    /// Absolute path to the lightweight `.thumb` preview on disk (falls back to `preview_path`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumb_path: Option<PathBuf>,
+    /// Persisted `[width, height]` pixel dimensions of the preview image.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_dimensions: Option<[u32; 2]>,
+    /// Concise primary DDS texture resolution & compression summary (e.g. `"8K · BC7"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dds_summary: Option<String>,
 }
 
 /// Skins domain snapshot (`skins` page).
@@ -100,6 +112,15 @@ pub struct SoundViewItem {
     /// `record.verified_game_version`.
     #[serde(default)]
     pub is_version_stale: bool,
+    /// Absolute path to the main preview image on disk under `<data_root>/previews/`, if present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_path: Option<PathBuf>,
+    /// Absolute path to the lightweight `.thumb` preview on disk (falls back to `preview_path`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumb_path: Option<PathBuf>,
+    /// Persisted `[width, height]` pixel dimensions of the preview image.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_dimensions: Option<[u32; 2]>,
 }
 
 /// Sounds domain snapshot (`sounds` page).
@@ -121,6 +142,15 @@ pub struct SoundsSlice {
 pub struct SightViewItem {
     pub record: SightRecord,
     pub enabled: bool,
+    /// Absolute path to the main preview image on disk under `<data_root>/previews/`, if present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_path: Option<PathBuf>,
+    /// Absolute path to the lightweight `.thumb` preview on disk (falls back to `preview_path`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumb_path: Option<PathBuf>,
+    /// Persisted `[width, height]` pixel dimensions of the preview image.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_dimensions: Option<[u32; 2]>,
 }
 
 /// Sights domain snapshot (`sights` page).
@@ -177,6 +207,15 @@ pub struct LocSlice {
 pub struct HangarItem {
     pub record: HangarRecord,
     pub enabled: bool,
+    /// Absolute path to the main preview image on disk under `<data_root>/previews/`, if present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_path: Option<PathBuf>,
+    /// Absolute path to the lightweight `.thumb` preview on disk (falls back to `preview_path`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumb_path: Option<PathBuf>,
+    /// Persisted `[width, height]` pixel dimensions of the preview image.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_dimensions: Option<[u32; 2]>,
 }
 
 /// Alias matching `*ViewItem` naming across other slices.
@@ -199,6 +238,15 @@ pub struct HangarsSlice {
 pub struct MissionItem {
     pub record: MissionRecord,
     pub enabled: bool,
+    /// Absolute path to the main preview image on disk under `<data_root>/previews/`, if present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_path: Option<PathBuf>,
+    /// Absolute path to the lightweight `.thumb` preview on disk (falls back to `preview_path`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumb_path: Option<PathBuf>,
+    /// Persisted `[width, height]` pixel dimensions of the preview image.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_dimensions: Option<[u32; 2]>,
 }
 
 /// Alias matching `*ViewItem` naming across other slices.
