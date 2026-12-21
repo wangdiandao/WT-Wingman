@@ -1,6 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde::{Deserialize, Serialize};
 use wingman_config::{LocParadigm, atomic_write_with_backup};
@@ -112,14 +113,74 @@ impl LocWorkspace {
         Ok(ws)
     }
 
-    /// Atomically saves this workspace JSON to `path` with `.bak` backup.
+    /// Atomically saves this workspace JSON to `path` with `.bak` backup using compact JSON.
     pub fn save_json(&self, path: &Path) -> Result<(), LocError> {
-        let bytes = serde_json::to_vec_pretty(self).map_err(|e| LocError::Json {
+        let bytes = serde_json::to_vec(self).map_err(|e| LocError::Json {
             path: path.to_path_buf(),
             source: e,
         })?;
         atomic_write_with_backup(path, &bytes)?;
         Ok(())
+    }
+
+    /// Computes a deterministic, fast deployment fingerprint over `self.overrides` ONLY
+    /// (`target_csv`, `key`, `language`, `entry.value`), explicitly excluding `favorites` and
+    /// `sources` metadata.
+    ///
+    /// Toggling favorite bookmarks or changing source labels will never alter this fingerprint,
+    /// avoiding unnecessary War Thunder CSV recompilation.
+    pub fn overrides_fingerprint(&self) -> String {
+        const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+        const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+        #[inline]
+        fn fnv_update(mut hash: u64, bytes: &[u8]) -> u64 {
+            for &b in bytes {
+                hash ^= u64::from(b);
+                hash = hash.wrapping_mul(FNV_PRIME);
+            }
+            hash
+        }
+
+        #[inline]
+        fn fnv_update_str(hash: u64, s: &str) -> u64 {
+            let hash = fnv_update(hash, &(s.len() as u64).to_le_bytes());
+            fnv_update(hash, s.as_bytes())
+        }
+
+        let mut hash = FNV_OFFSET_BASIS;
+        let mut file_count = 0usize;
+        let mut key_count = 0usize;
+        let mut cell_count = 0usize;
+
+        for (target_csv, keys) in &self.overrides {
+            if keys.is_empty() {
+                continue;
+            }
+            let mut file_has_cells = false;
+            for (key, langs) in keys {
+                if langs.is_empty() {
+                    continue;
+                }
+                if !file_has_cells {
+                    file_has_cells = true;
+                    file_count += 1;
+                    hash = fnv_update(hash, b"F");
+                    hash = fnv_update_str(hash, target_csv);
+                }
+                key_count += 1;
+                hash = fnv_update(hash, b"K");
+                hash = fnv_update_str(hash, key);
+                for (lang, entry) in langs {
+                    cell_count += 1;
+                    hash = fnv_update(hash, b"L");
+                    hash = fnv_update_str(hash, lang);
+                    hash = fnv_update_str(hash, &entry.value);
+                }
+            }
+        }
+
+        format!("v1:{hash:016x}:{file_count}:{key_count}:{cell_count}")
     }
 
     /// Returns `true` when the workspace contains zero overrides.
@@ -197,12 +258,45 @@ impl LocWorkspace {
         base_value: Option<&str>,
         source: LocSourceRecord,
     ) -> bool {
+        self.set_override_inner(target_csv, key, language, value, base_value, &source, true)
+    }
+
+    /// Batch variant of [`Self::set_override`] that defers pruning unused source records.
+    ///
+    /// Callers performing bulk edits should call [`Self::prune_unused_sources`] once after the
+    /// batch completes to keep operations $O(N)$ instead of $O(N^2)$.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_override_deferred_prune(
+        &mut self,
+        target_csv: &str,
+        key: &str,
+        language: &str,
+        value: String,
+        base_value: Option<&str>,
+        source: &LocSourceRecord,
+    ) -> bool {
+        self.set_override_inner(target_csv, key, language, value, base_value, source, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn set_override_inner(
+        &mut self,
+        target_csv: &str,
+        key: &str,
+        language: &str,
+        value: String,
+        base_value: Option<&str>,
+        source: &LocSourceRecord,
+        prune: bool,
+    ) -> bool {
         if base_value == Some(value.as_str()) {
-            return self.revert_entry(target_csv, key, language);
+            return self.revert_entry_inner(target_csv, key, language, prune);
         }
 
+        if !self.sources.contains_key(&source.id) {
+            self.sources.insert(source.id.clone(), source.clone());
+        }
         let source_id = source.id.clone();
-        self.sources.entry(source_id.clone()).or_insert(source);
 
         let lang_map = self
             .overrides
@@ -212,20 +306,22 @@ impl LocWorkspace {
             .or_default();
 
         // Remove any case-variant duplicate language column key before inserting canonical name.
-        let existing_key = lang_map
-            .keys()
-            .find(|k| k.eq_ignore_ascii_case(language))
-            .cloned();
-        if let Some(prev_key) = existing_key
-            && prev_key != language
-        {
-            lang_map.remove(&prev_key);
+        if !lang_map.contains_key(language) {
+            let existing_key = lang_map
+                .keys()
+                .find(|k| k.eq_ignore_ascii_case(language))
+                .cloned();
+            if let Some(prev_key) = existing_key {
+                lang_map.remove(&prev_key);
+            }
         }
 
         let entry = LocOverrideEntry { value, source_id };
         let prev = lang_map.insert(language.to_string(), entry.clone());
         let changed = prev.as_ref().is_none_or(|p| *p != entry);
-        self.prune_unused_sources();
+        if prune {
+            self.prune_unused_sources();
+        }
         changed
     }
 
@@ -233,15 +329,29 @@ impl LocWorkspace {
     ///
     /// Returns `true` if an override was present and removed.
     pub fn revert_entry(&mut self, target_csv: &str, key: &str, language: &str) -> bool {
+        self.revert_entry_inner(target_csv, key, language, true)
+    }
+
+    fn revert_entry_inner(
+        &mut self,
+        target_csv: &str,
+        key: &str,
+        language: &str,
+        prune: bool,
+    ) -> bool {
         let mut removed = false;
         let mut remove_file = false;
         if let Some(keys) = self.overrides.get_mut(target_csv) {
             let mut remove_key = false;
             if let Some(langs) = keys.get_mut(key) {
-                let target_lang = langs
-                    .keys()
-                    .find(|k| k.eq_ignore_ascii_case(language))
-                    .cloned();
+                let target_lang = if langs.contains_key(language) {
+                    Some(language.to_string())
+                } else {
+                    langs
+                        .keys()
+                        .find(|k| k.eq_ignore_ascii_case(language))
+                        .cloned()
+                };
                 if let Some(lang_key) = target_lang {
                     langs.remove(&lang_key);
                     removed = true;
@@ -256,7 +366,7 @@ impl LocWorkspace {
         if remove_file {
             self.overrides.remove(target_csv);
         }
-        if removed {
+        if removed && prune {
             self.prune_unused_sources();
         }
         removed
@@ -321,13 +431,24 @@ impl LocWorkspace {
 
     /// Drops source records that are no longer referenced by any active override.
     pub fn prune_unused_sources(&mut self) {
-        let used: BTreeSet<&str> = self
-            .overrides
-            .values()
-            .flat_map(|keys| keys.values())
-            .flat_map(|langs| langs.values())
-            .map(|entry| entry.source_id.as_str())
-            .collect();
+        if self.sources.is_empty() {
+            return;
+        }
+        let target_count = self.sources.len();
+        let mut used: HashSet<&str> = HashSet::with_capacity(target_count);
+        for keys in self.overrides.values() {
+            for langs in keys.values() {
+                for entry in langs.values() {
+                    let sid = entry.source_id.as_str();
+                    if !used.contains(sid) && self.sources.contains_key(sid) {
+                        used.insert(sid);
+                        if used.len() == target_count {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
         self.sources.retain(|id, _| used.contains(id.as_str()));
     }
 
@@ -383,13 +504,21 @@ impl LocWorkspace {
         for (target_csv, keys) in &overlay.patches {
             for (key, langs) in keys {
                 for (lang, value) in langs {
-                    if self.set_override(target_csv, key, lang, value.clone(), None, source.clone())
-                    {
+                    if self.set_override_inner(
+                        target_csv,
+                        key,
+                        lang,
+                        value.clone(),
+                        None,
+                        &source,
+                        false,
+                    ) {
                         applied += 1;
                     }
                 }
             }
         }
+        self.prune_unused_sources();
         applied
     }
 
@@ -537,17 +666,23 @@ impl LocBaseCatalog {
             }
         }
 
-        let mut files = BTreeMap::new();
-        let mut lang_set: BTreeSet<String> = BTreeSet::new();
+        let mut tasks: Vec<(String, PathBuf, u64)> = candidate_names
+            .into_iter()
+            .filter_map(|name| {
+                let path = lang_dir.join(&name);
+                if !path.is_file() {
+                    return None;
+                }
+                let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                Some((name, path, size))
+            })
+            .collect();
 
-        for name in candidate_names {
-            let path = lang_dir.join(&name);
-            if !path.is_file() {
-                continue;
-            }
-            let Ok(table) = CsvTable::parse_file(&path) else {
-                continue;
-            };
+        // Longest Processing Time first so large files (`units.csv`, `menu.csv`) start first.
+        tasks.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+
+        let parse_one = |name: &str, path: &Path| -> Option<LocBaseFile> {
+            let table = CsvTable::parse_file(path).ok()?;
             let key_index = table.key_index();
             let lang_cols = table.language_columns();
             let lang_col_indices: Vec<usize> = lang_cols.iter().map(|(i, _)| *i).collect();
@@ -557,19 +692,67 @@ impl LocBaseCatalog {
                 .filter(|&row_idx| !table.rows[row_idx].is_blank_or_divider(&lang_col_indices))
                 .collect();
             let languages: Vec<String> = lang_cols.into_iter().map(|(_, lang)| lang).collect();
-            for lang in &languages {
+            Some(LocBaseFile {
+                file_name: name.to_string(),
+                table,
+                key_index,
+                sorted_valid_rows,
+                languages,
+            })
+        };
+
+        let worker_count = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(1)
+            .min(8)
+            .min(tasks.len());
+
+        let parsed_files: Vec<LocBaseFile> = if worker_count <= 1 {
+            tasks
+                .iter()
+                .filter_map(|(name, path, _)| parse_one(name, path))
+                .collect()
+        } else {
+            let next_idx = AtomicUsize::new(0);
+            let tasks_ref = &tasks;
+            let next_idx_ref = &next_idx;
+            let mut per_worker: Vec<Vec<LocBaseFile>> = std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(worker_count);
+                for _ in 0..worker_count {
+                    handles.push(s.spawn(move || {
+                        let mut local = Vec::new();
+                        loop {
+                            let idx = next_idx_ref.fetch_add(1, Ordering::Relaxed);
+                            let Some((name, path, _)) = tasks_ref.get(idx) else {
+                                break;
+                            };
+                            if let Some(bf) = parse_one(name, path) {
+                                local.push(bf);
+                            }
+                        }
+                        local
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap_or_default())
+                    .collect()
+            });
+            let total_len = per_worker.iter().map(Vec::len).sum();
+            let mut combined = Vec::with_capacity(total_len);
+            for bucket in per_worker.drain(..) {
+                combined.extend(bucket);
+            }
+            combined
+        };
+
+        let mut files = BTreeMap::new();
+        let mut lang_set: BTreeSet<String> = BTreeSet::new();
+        for bf in parsed_files {
+            for lang in &bf.languages {
                 lang_set.insert(lang.clone());
             }
-            files.insert(
-                name.clone(),
-                LocBaseFile {
-                    file_name: name,
-                    table,
-                    key_index,
-                    sorted_valid_rows,
-                    languages,
-                },
-            );
+            files.insert(bf.file_name.clone(), bf);
         }
 
         let file_names: Vec<String> = files.keys().cloned().collect();
@@ -626,6 +809,88 @@ impl LocBaseCatalog {
             .iter()
             .map(|(name, file)| (name.clone(), file.key_index.len()))
             .collect()
+    }
+
+    /// Extracts localized `(Chinese, English)` vehicle display names from the loaded `units.csv`
+    /// table, keyed by lowercased vehicle stem ID.
+    ///
+    /// Resolves key suffixes with priority `_shop` (4) > `_0` (3) > `_1` (2) > `_2` (1),
+    /// stripping zero-width spaces (`\u{200B}`) and surrounding whitespace, so callers do not
+    /// need to re-parse `units.csv` separately.
+    pub fn extract_vehicle_names(&self) -> BTreeMap<String, (Option<String>, Option<String>)> {
+        let Some(units_file) = self.files.get("units.csv").or_else(|| {
+            self.files
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("units.csv"))
+                .map(|(_, f)| f)
+        }) else {
+            return BTreeMap::new();
+        };
+
+        let table = &units_file.table;
+        let zh_col = table.find_column("Chinese");
+        let en_col = table.find_column("English");
+        if zh_col.is_none() && en_col.is_none() {
+            return BTreeMap::new();
+        }
+
+        #[derive(Default)]
+        struct BestVehicleName {
+            zh_prio: u8,
+            zh: Option<String>,
+            en_prio: u8,
+            en: Option<String>,
+        }
+
+        #[inline]
+        fn clean_display_name(raw: &str) -> Option<String> {
+            let cleaned = if raw.contains('\u{200B}') {
+                raw.replace('\u{200B}', "").trim().to_owned()
+            } else {
+                raw.trim().to_owned()
+            };
+            (!cleaned.is_empty()).then_some(cleaned)
+        }
+
+        let mut best: BTreeMap<String, BestVehicleName> = BTreeMap::new();
+        for row in &table.rows {
+            let key = row.key();
+            let (vehicle_id, prio) = if let Some(stem) = key.strip_suffix("_shop") {
+                (stem, 4u8)
+            } else if let Some(stem) = key.strip_suffix("_0") {
+                (stem, 3u8)
+            } else if let Some(stem) = key.strip_suffix("_1") {
+                (stem, 2u8)
+            } else if let Some(stem) = key.strip_suffix("_2") {
+                (stem, 1u8)
+            } else {
+                continue;
+            };
+            if vehicle_id.is_empty() {
+                continue;
+            }
+            let zh = zh_col.and_then(|c| row.get(c)).and_then(clean_display_name);
+            let en = en_col.and_then(|c| row.get(c)).and_then(clean_display_name);
+            if zh.is_none() && en.is_none() {
+                continue;
+            }
+            let lower_id = vehicle_id.to_ascii_lowercase();
+            let entry = best.entry(lower_id).or_default();
+            if let Some(zh_val) = zh
+                && prio > entry.zh_prio
+            {
+                entry.zh_prio = prio;
+                entry.zh = Some(zh_val);
+            }
+            if let Some(en_val) = en
+                && prio > entry.en_prio
+            {
+                entry.en_prio = prio;
+                entry.en = Some(en_val);
+            }
+        }
+
+        best.into_iter().map(|(k, v)| (k, (v.zh, v.en))).collect()
     }
 }
 
@@ -1808,13 +2073,14 @@ pub fn apply_diff_items_to_workspace(
 
     let mut applied = 0usize;
     for item in items {
-        if workspace.set_override(
+        if workspace.set_override_inner(
             &item.target_csv,
             &item.key,
             &item.language,
             item.value.clone(),
             item.base_value.as_deref(),
-            source.clone(),
+            &source,
+            false,
         ) {
             applied += 1;
         }
@@ -2092,5 +2358,184 @@ mod tests {
         assert_eq!(plan.entries[0].kind, LocDiffKind::Conflict);
         assert_eq!(plan.entries[0].current_value.as_deref(), Some("一发入魂"));
         assert_eq!(plan.entries[0].incoming_value, "敌方载具已摧毁");
+    }
+
+    #[test]
+    fn bulk_apply_10k_diff_items_is_linear_and_compact_json_roundtrips() {
+        let mut ws = LocWorkspace::new("ps-bulk");
+        let items: Vec<LocDiffApplyItem> = (0..10_000)
+            .map(|i| LocDiffApplyItem {
+                target_csv: if i % 2 == 0 {
+                    "units.csv".into()
+                } else {
+                    "menu.csv".into()
+                },
+                key: format!("key_{i:05}"),
+                language: "Chinese".into(),
+                value: format!("自定义\u{200B}词条\\t{i}"),
+                base_value: Some(format!("原始词条{i}")),
+            })
+            .collect();
+
+        let started = std::time::Instant::now();
+        let (source_id, applied) = apply_diff_items_to_workspace(
+            &mut ws,
+            "BulkPack",
+            LocParadigm::FullCsvReplacement,
+            &items,
+            1_700_000_000,
+        );
+        let elapsed = started.elapsed();
+
+        assert_eq!(applied, 10_000);
+        assert_eq!(ws.cell_count(), 10_000);
+        assert_eq!(ws.sources.len(), 1);
+        assert!(ws.sources.contains_key(&source_id));
+        assert!(
+            elapsed.as_secs() < 5,
+            "10k apply_diff_items_to_workspace should be O(N), took {elapsed:?}"
+        );
+
+        // Compact JSON persistence round-trips cleanly and contains no pretty-print newlines.
+        let dir = TempDir::new().unwrap();
+        let json_path = dir.path().join("ps-bulk.json");
+        ws.save_json(&json_path).unwrap();
+        let raw_json = fs::read(&json_path).unwrap();
+        assert!(
+            !raw_json.contains(&b'\n'),
+            "compact workspace JSON should not contain formatting newlines"
+        );
+        let reloaded = LocWorkspace::load_or_default(&json_path, "ps-bulk").unwrap();
+        assert_eq!(reloaded, ws);
+    }
+
+    #[test]
+    fn overrides_fingerprint_ignores_favorites_and_sources_but_tracks_override_changes() {
+        let mut ws = LocWorkspace::new("ps-fp");
+        let fp_empty = ws.overrides_fingerprint();
+
+        // Toggling favorites on empty workspace does not change fingerprint.
+        ws.toggle_favorite("menu.csv", "exp_reasons/kill");
+        assert_eq!(ws.overrides_fingerprint(), fp_empty);
+
+        let src_a = LocSourceRecord {
+            id: "src-a".into(),
+            label: "Label A".into(),
+            kind: LocSourceKind::ImportedPack,
+            created_at: 100,
+            paradigm: Some(LocParadigm::ModularBlkOverlay),
+        };
+        ws.set_override(
+            "menu.csv",
+            "exp_reasons/kill",
+            "Chinese",
+            "一发入魂".into(),
+            Some("摧毁目标"),
+            src_a,
+        );
+        let fp_one = ws.overrides_fingerprint();
+        assert_ne!(fp_one, fp_empty);
+
+        // Toggling favorites never changes fingerprint.
+        ws.toggle_favorite("units.csv", "us_m1a2_abrams_shop");
+        ws.toggle_favorite("menu.csv", "exp_reasons/kill");
+        assert_eq!(ws.overrides_fingerprint(), fp_one);
+
+        // Replacing only source metadata (same override value) keeps fingerprint identical.
+        let src_b = LocSourceRecord {
+            id: "src-b".into(),
+            label: "Renamed Label B".into(),
+            kind: LocSourceKind::Manual,
+            created_at: 999,
+            paradigm: None,
+        };
+        ws.set_override(
+            "menu.csv",
+            "exp_reasons/kill",
+            "Chinese",
+            "一发入魂".into(),
+            Some("摧毁目标"),
+            src_b.clone(),
+        );
+        assert_eq!(ws.overrides_fingerprint(), fp_one);
+
+        // Changing override value DOES change fingerprint.
+        ws.set_override(
+            "menu.csv",
+            "exp_reasons/kill",
+            "Chinese",
+            "击毁目标".into(),
+            Some("摧毁目标"),
+            src_b,
+        );
+        assert_ne!(ws.overrides_fingerprint(), fp_one);
+    }
+
+    #[test]
+    fn extract_vehicle_names_and_parallel_base_catalog_load() {
+        let dir = TempDir::new().unwrap();
+        let lang = dir.path();
+        fs::write(
+            lang.join("localization.blk"),
+            "locTable{\r\n\
+               file:t=\"%lang/menu.csv\"\r\n\
+               file:t=\"%lang/units.csv\"\r\n\
+               file:t=\"%lang/ui.csv\"\r\n\
+               file:t=\"%lang/shop.csv\"\r\n\
+             }\r\n",
+        )
+        .unwrap();
+        fs::write(
+            lang.join("menu.csv"),
+            "<ID|readonly|noverify>;<English>;<Chinese>\r\nmenu/ok;OK;确定\r\n",
+        )
+        .unwrap();
+        fs::write(
+            lang.join("ui.csv"),
+            "<ID|readonly|noverify>;<English>;<Chinese>\r\nui/back;Back;返回\r\n",
+        )
+        .unwrap();
+        fs::write(
+            lang.join("shop.csv"),
+            "<ID|readonly|noverify>;<English>;<Chinese>\r\nshop/buy;Buy;购买\r\n",
+        )
+        .unwrap();
+        fs::write(
+            lang.join("units.csv"),
+            "<ID|readonly|noverify>;<English>;<Chinese>\r\n\
+             US_M1A2_2;M1A2 (2);艾布拉姆斯2\r\n\
+             US_M1A2_1;M1A2 (1);艾布拉姆斯1\r\n\
+             US_M1A2_0;M1A2 (0);艾布拉姆斯0\r\n\
+             US_M1A2_shop;  M1A2\u{200B} Abrams  ; M1A2\u{200B} 艾布拉姆斯 \r\n\
+             su_27_1;Su-27 (1);苏-27 (1)\r\n\
+             su_27_0;Su-27;苏\u{200B}-27\r\n\
+             su_27_shop;;苏-27 商店\r\n\
+             leopard_2a7_2;Leopard 2A7;豹2A7\r\n\
+             non_vehicle_key;Ignored;忽略\r\n",
+        )
+        .unwrap();
+
+        let catalog = LocBaseCatalog::load_from_lang_dir(lang).unwrap();
+        assert_eq!(
+            catalog.file_names,
+            vec!["menu.csv", "shop.csv", "ui.csv", "units.csv"]
+        );
+        assert_eq!(catalog.languages, vec!["Chinese", "English"]);
+
+        let names = catalog.extract_vehicle_names();
+        assert_eq!(
+            names.get("us_m1a2"),
+            Some(&(Some("M1A2 艾布拉姆斯".into()), Some("M1A2 Abrams".into())))
+        );
+        // For su_27: `_shop` has Chinese only (prio 4), English falls back to `_0` (prio 3).
+        assert_eq!(
+            names.get("su_27"),
+            Some(&(Some("苏-27 商店".into()), Some("Su-27".into())))
+        );
+        assert_eq!(
+            names.get("leopard_2a7"),
+            Some(&(Some("豹2A7".into()), Some("Leopard 2A7".into())))
+        );
+        assert!(!names.contains_key("non_vehicle_key"));
     }
 }

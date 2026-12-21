@@ -11,6 +11,10 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[[bin]]
+name = "wt-wingman"
+path = "src/main.rs"
+
 [features]
 test-support = ["gpui/test-support", "gpui-base/test-support", "gpui-material/test-support"]
 

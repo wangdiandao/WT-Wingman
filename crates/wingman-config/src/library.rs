@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -106,6 +106,9 @@ pub struct SkinRecord {
     /// Optional user-provided `http://` or `https://` source URL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_url: Option<String>,
+    /// Persisted DDS texture summary (e.g. `"4K BC7"`) for zero-I/O startup snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dds_summary: Option<String>,
 }
 
 impl SkinRecord {
@@ -534,6 +537,12 @@ impl ModLibrary {
         skins + sounds + sights + locs + hangars + missions
     }
 
+    /// Builds a transient O(1) lookup index across all mod categories in this library.
+    #[must_use]
+    pub fn lookup(&self) -> LibraryLookup<'_> {
+        LibraryLookup::new(self)
+    }
+
     /// Returns sets of all valid IDs per mod category for pruning stale playset references.
     #[allow(clippy::type_complexity)]
     pub fn valid_id_sets(
@@ -554,6 +563,115 @@ impl ModLibrary {
             self.hangars.iter().map(|r| r.id.clone()).collect(),
             self.missions.iter().map(|r| r.id.clone()).collect(),
         )
+    }
+}
+
+/// Transient O(1) ID lookup index over a [`ModLibrary`].
+///
+/// Built in O(N) via [`ModLibrary::lookup`] so deployment and resolution paths avoid repeated O(N)
+/// linear scans while [`ModLibrary`]'s public `Vec` fields remain freely mutable without stale
+/// cache risks.
+#[derive(Debug, Clone)]
+pub struct LibraryLookup<'a> {
+    skins: HashMap<&'a str, &'a SkinRecord>,
+    sounds: HashMap<&'a str, &'a SoundModRecord>,
+    sights: HashMap<&'a str, &'a SightRecord>,
+    locs: HashMap<&'a str, &'a LocModRecord>,
+    hangars: HashMap<&'a str, &'a HangarRecord>,
+    missions: HashMap<&'a str, &'a MissionRecord>,
+}
+
+impl<'a> LibraryLookup<'a> {
+    /// Builds O(1) lookup maps from `library` in a single O(N) pass per category.
+    #[must_use]
+    pub fn new(library: &'a ModLibrary) -> Self {
+        let mut skins = HashMap::with_capacity(library.skins.len());
+        for record in &library.skins {
+            skins.entry(record.id.as_str()).or_insert(record);
+        }
+
+        let mut sounds = HashMap::with_capacity(library.sounds.len());
+        for record in &library.sounds {
+            sounds.entry(record.id.as_str()).or_insert(record);
+        }
+
+        let mut sights = HashMap::with_capacity(library.sights.len());
+        for record in &library.sights {
+            sights.entry(record.id.as_str()).or_insert(record);
+        }
+
+        let mut locs = HashMap::with_capacity(library.locs.len());
+        for record in &library.locs {
+            locs.entry(record.id.as_str()).or_insert(record);
+        }
+
+        let mut hangars = HashMap::with_capacity(library.hangars.len());
+        for record in &library.hangars {
+            hangars.entry(record.id.as_str()).or_insert(record);
+        }
+
+        let mut missions = HashMap::with_capacity(library.missions.len());
+        for record in &library.missions {
+            missions.entry(record.id.as_str()).or_insert(record);
+        }
+
+        Self {
+            skins,
+            sounds,
+            sights,
+            locs,
+            hangars,
+            missions,
+        }
+    }
+
+    /// Gets a skin record by `id` in O(1) average time.
+    #[must_use]
+    pub fn get_skin(&self, id: &str) -> Option<&'a SkinRecord> {
+        self.skins.get(id).copied()
+    }
+
+    /// Gets a sound mod record by `id` in O(1) average time.
+    #[must_use]
+    pub fn get_sound(&self, id: &str) -> Option<&'a SoundModRecord> {
+        self.sounds.get(id).copied()
+    }
+
+    /// Gets a sight record by `id` in O(1) average time.
+    #[must_use]
+    pub fn get_sight(&self, id: &str) -> Option<&'a SightRecord> {
+        self.sights.get(id).copied()
+    }
+
+    /// Gets a localization mod record by `id` in O(1) average time.
+    #[must_use]
+    pub fn get_loc(&self, id: &str) -> Option<&'a LocModRecord> {
+        self.locs.get(id).copied()
+    }
+
+    /// Gets a hangar record by `id` in O(1) average time.
+    #[must_use]
+    pub fn get_hangar(&self, id: &str) -> Option<&'a HangarRecord> {
+        self.hangars.get(id).copied()
+    }
+
+    /// Gets a mission record by `id` in O(1) average time.
+    #[must_use]
+    pub fn get_mission(&self, id: &str) -> Option<&'a MissionRecord> {
+        self.missions.get(id).copied()
+    }
+
+    /// Returns `true` if a record of `kind` with `id` exists in this lookup index.
+    #[must_use]
+    pub fn contains(&self, kind: ModKind, id: &str) -> bool {
+        match kind {
+            ModKind::Skin => self.skins.contains_key(id),
+            ModKind::Sound => self.sounds.contains_key(id),
+            ModKind::Sight => self.sights.contains_key(id),
+            ModKind::Localization => self.locs.contains_key(id),
+            ModKind::Hangar => self.hangars.contains_key(id),
+            ModKind::Mission => self.missions.contains_key(id),
+        }
     }
 }
 

@@ -1,23 +1,28 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use encoding_rs::GB18030;
 use tempfile::TempDir;
 use wingman_config::{
-    DataPaths, DeployStrategy, DeploymentLedger, LocModRecord, LocParadigm, ModLibrary, Playset,
-    SightRecord, SightScope, SkinRecord, SoundDomainTag, SoundModRecord,
+    DataPaths, DeployMethod, DeployStrategy, DeploymentLedger, HangarRecord, LocModRecord,
+    LocParadigm, ManagedSurface, MissionRecord, ModLibrary, Playset, SightRecord, SightScope,
+    SkinRecord, SoundDomainTag, SoundModRecord,
 };
 use wingman_game::GamePaths;
+use wingman_loc::{LocSourceKind, LocSourceRecord, LocWorkspace};
 use wingman_mods::{
-    ArchiveFormat, ExtractBudget, ModKind, ModsError, ReconcileOptions, RejectedReason,
-    SecurityViolation, SniffOutcome, SniffWarning, VariantMetadata, classify_bank_domain,
-    compute_sound_conflicts, detect_source_format, extract_source, import_from_path,
-    reconcile_playset, sanitize_archive_path, scan_and_adopt_user_skins, sniff_path,
+    ArchiveFormat, ExtractBudget, ImportOptions, ImportedMod, ModKind, ModsError, ReconcileOptions,
+    RejectedReason, SecurityViolation, SniffOutcome, SniffWarning, SurfaceMask, VariantMetadata,
+    classify_bank_domain, compute_sound_conflicts, detect_source_format,
+    extract_loc_pack_for_diff_from_extracted, extract_source, fix_skin_extension_mismatches,
+    import_from_extracted, import_from_path, reconcile_playset, sanitize_archive_path,
+    scan_and_adopt_user_sights, scan_and_adopt_user_skins, sniff_path, sniff_path_staged,
     sniff_path_with_budget,
 };
-use wingman_sys::MockProcessChecker;
+use wingman_sys::{MockProcessChecker, is_directory_junction};
 use zip::write::SimpleFileOptions;
 
 fn create_zip(path: &std::path::Path, entries: &[(&[u8], &[u8], Option<u32>)]) {
@@ -511,6 +516,7 @@ fn diff_reconcile_keeps_unchanged_mods_and_skips_unchanged_config_and_loc() {
         favorite: false,
         tags: vec![],
         source_url: None,
+        dds_summary: None,
     });
     library.upsert_skin(SkinRecord {
         id: "skin2".into(),
@@ -527,6 +533,7 @@ fn diff_reconcile_keeps_unchanged_mods_and_skips_unchanged_config_and_loc() {
         favorite: false,
         tags: vec![],
         source_url: None,
+        dds_summary: None,
     });
     library.upsert_sound(SoundModRecord {
         id: "sound1".into(),
@@ -595,6 +602,7 @@ fn diff_reconcile_keeps_unchanged_mods_and_skips_unchanged_config_and_loc() {
         user_sights_dir: None,
         sync_config_blk: true,
         loc_workspaces_dir: None,
+        ..ReconcileOptions::default()
     };
 
     // 1. Deploy Playset A from scratch
@@ -900,4 +908,741 @@ fn skin_resolution_summary_and_duplicate_match_detection() {
         sniffed_skin.preview_bytes.is_none(),
         "skin texture referenced by .blk must not be mistaken for a preview image"
     );
+}
+
+fn make_dds_header_bytes(width: u32, height: u32, fourcc: &[u8; 4]) -> Vec<u8> {
+    let mut buf = vec![0u8; 128];
+    buf[0..4].copy_from_slice(b"DDS ");
+    buf[4..8].copy_from_slice(&124u32.to_le_bytes());
+    buf[8..12].copy_from_slice(&0x1007u32.to_le_bytes());
+    buf[12..16].copy_from_slice(&height.to_le_bytes());
+    buf[16..20].copy_from_slice(&width.to_le_bytes());
+    buf[76..80].copy_from_slice(&32u32.to_le_bytes());
+    buf[80..84].copy_from_slice(&0x4u32.to_le_bytes()); // DDPF_FOURCC
+    buf[84..88].copy_from_slice(fourcc);
+    buf
+}
+
+#[test]
+fn surface_mask_partial_reconcile_skips_untouched_surfaces_and_preserves_config() {
+    let tmp = TempDir::new().unwrap();
+    let wt_root = tmp.path().join("WT");
+    fs::create_dir_all(wt_root.join("lang")).unwrap();
+    fs::write(
+        wt_root.join("config.blk"),
+        "sound{\n  enable_mod:b=no\n}\ndebug{\n  testLocalization:b=no\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        wt_root.join("lang/localization.blk"),
+        "locTable{\r\n  file:t=\"%lang/menu.csv\"\r\n}\r\n",
+    )
+    .unwrap();
+
+    let lib_root = tmp.path().join("library");
+    let skin1_dir = lib_root.join("skins/skin1");
+    let skin2_dir = lib_root.join("skins/skin2");
+    let sound1_dir = lib_root.join("sounds/sound1");
+    let hangar1_dir = lib_root.join("hangars/hangar1");
+    let loc1_dir = lib_root.join("loc_overlays/loc1");
+    for d in [&skin1_dir, &skin2_dir, &sound1_dir, &hangar1_dir, &loc1_dir] {
+        fs::create_dir_all(d).unwrap();
+    }
+    fs::write(skin1_dir.join("a.blk"), b"skin1").unwrap();
+    fs::write(skin2_dir.join("b.blk"), b"skin2").unwrap();
+    fs::write(sound1_dir.join("crew.bank"), b"BANK_BYTES").unwrap();
+    fs::write(
+        hangar1_dir.join("my_hangar.blk"),
+        "level:t=\"levels/hangar_military_base.bin\"\n",
+    )
+    .unwrap();
+    let mut overlay = wingman_loc::LocOverlay::new("loc1", "Loc 1", LocParadigm::ModularBlkOverlay);
+    overlay.set_entry("menu.csv", "mainmenu/ok", "Chinese", "确定");
+    overlay.save_json(&loc1_dir.join("overlay.json")).unwrap();
+
+    let mut library = ModLibrary::default();
+    library.upsert_skin(SkinRecord {
+        id: "skin1".into(),
+        display_name: "Skin 1".into(),
+        stored_path: skin1_dir,
+        byte_size: 5,
+        imported_at: 1,
+        deploy_folder_name: None,
+        vehicle_ids: vec![],
+        blk_files: vec!["a.blk".into()],
+        missing_textures: vec![],
+        preview_image: None,
+        preview_dimensions: None,
+        favorite: false,
+        tags: vec![],
+        source_url: None,
+        dds_summary: None,
+    });
+    library.upsert_skin(SkinRecord {
+        id: "skin2".into(),
+        display_name: "Skin 2".into(),
+        stored_path: skin2_dir,
+        byte_size: 5,
+        imported_at: 2,
+        deploy_folder_name: None,
+        vehicle_ids: vec![],
+        blk_files: vec!["b.blk".into()],
+        missing_textures: vec![],
+        preview_image: None,
+        preview_dimensions: None,
+        favorite: false,
+        tags: vec![],
+        source_url: None,
+        dds_summary: None,
+    });
+    library.upsert_sound(SoundModRecord {
+        id: "sound1".into(),
+        display_name: "Sound 1".into(),
+        stored_path: sound1_dir,
+        byte_size: 10,
+        imported_at: 3,
+        bank_files: vec!["crew.bank".into()],
+        domain_tags: vec![SoundDomainTag::Crew],
+        verified_game_version: None,
+        preview_image: None,
+        preview_dimensions: None,
+        favorite: false,
+        tags: vec![],
+        source_url: None,
+    });
+    library.upsert_hangar(HangarRecord {
+        id: "hangar1".into(),
+        display_name: "Hangar 1".into(),
+        stored_path: hangar1_dir,
+        byte_size: 40,
+        imported_at: 4,
+        entry_blk: "my_hangar.blk".into(),
+        mission_blk: None,
+        has_custom_content: false,
+        file_count: 1,
+        preview_image: None,
+        preview_dimensions: None,
+        favorite: false,
+        tags: vec![],
+        source_url: None,
+    });
+    library.upsert_loc(LocModRecord {
+        id: "loc1".into(),
+        display_name: "Loc 1".into(),
+        stored_path: loc1_dir,
+        byte_size: 80,
+        imported_at: 5,
+        paradigm: LocParadigm::ModularBlkOverlay,
+        target_csv_files: vec!["menu.csv".into()],
+        entry_count: 1,
+        modular_blk_files: vec![],
+        pack_json_name: None,
+        pack_json_kind: None,
+    });
+
+    let mut ps = Playset::new("p1", "Main");
+    ps.set_skin_enabled("skin1", true);
+    ps.set_sound_enabled("sound1", true);
+    ps.set_hangar_enabled("hangar1", true);
+    ps.set_loc_enabled("loc1", true);
+
+    let game_paths = GamePaths::new(wt_root.clone());
+    let mut ledger = DeploymentLedger::default();
+    let idle = MockProcessChecker::idle();
+
+    // 1. Initial full reconcile.
+    let full_rep = reconcile_playset(
+        Some(&ps),
+        &game_paths,
+        &library,
+        &mut ledger,
+        &idle,
+        &ReconcileOptions::default(),
+    )
+    .unwrap();
+    assert!(full_rep.config_blk_updated);
+    assert_eq!(ledger.entries.len(), 4); // skin1 + crew.bank + my_hangar.blk + loc1 csv
+
+    // Stamp old mtimes on config.blk and localization.blk to detect any unintended writes.
+    let config_dst = wt_root.join("config.blk");
+    let loc_blk_dst = wt_root.join("lang/localization.blk");
+    let sentinel_time =
+        std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+    for p in [&config_dst, &loc_blk_dst] {
+        let f = fs::OpenOptions::new().write(true).open(p).unwrap();
+        f.set_modified(sentinel_time).unwrap();
+    }
+
+    // 2. Toggle Skin1 -> Skin2 using SurfaceMask::USER_SKINS ONLY!
+    ps.set_skin_enabled("skin1", false);
+    ps.set_skin_enabled("skin2", true);
+    let skin_only_opts = ReconcileOptions {
+        surfaces: SurfaceMask::USER_SKINS,
+        ..ReconcileOptions::default()
+    };
+    let skin_rep = reconcile_playset(
+        Some(&ps),
+        &game_paths,
+        &library,
+        &mut ledger,
+        &idle,
+        &skin_only_opts,
+    )
+    .unwrap();
+
+    assert_eq!(
+        skin_rep.removed_paths,
+        vec![PathBuf::from("UserSkins/skin1")]
+    );
+    assert_eq!(
+        skin_rep.deployed_paths,
+        vec![PathBuf::from("UserSkins/skin2")]
+    );
+    assert_eq!(
+        skin_rep.kept_paths.len(),
+        3,
+        "sound, hangar, and loc entries must be preserved verbatim"
+    );
+    assert!(
+        skin_rep.sound_conflicts.effective_banks.is_empty(),
+        "compute_sound_conflicts must be skipped when SOUND_MOD is not in SurfaceMask"
+    );
+    assert!(!skin_rep.config_blk_updated);
+    assert!(skin_rep.config_switches.is_none());
+    assert_eq!(
+        fs::metadata(&config_dst).unwrap().modified().unwrap(),
+        sentinel_time
+    );
+    assert_eq!(
+        fs::metadata(&loc_blk_dst).unwrap().modified().unwrap(),
+        sentinel_time
+    );
+    assert_eq!(ledger.entries.len(), 4);
+    assert!(
+        ledger
+            .entries
+            .iter()
+            .any(|e| e.surface == ManagedSurface::SoundMod)
+    );
+    assert!(
+        ledger
+            .entries
+            .iter()
+            .any(|e| e.surface == ManagedSurface::Lang)
+    );
+    assert!(
+        ledger
+            .entries
+            .iter()
+            .any(|e| e.surface == ManagedSurface::Hangar)
+    );
+
+    // 3. Toggle Sound off using SurfaceMask::SOUND_MOD ONLY: must flip enable_mod=no while leaving
+    // testLocalization=yes and hangarBlk="my_hangar.blk" intact!
+    ps.set_sound_enabled("sound1", false);
+    let sound_only_opts = ReconcileOptions {
+        surfaces: SurfaceMask::SOUND_MOD,
+        ..ReconcileOptions::default()
+    };
+    let sound_rep = reconcile_playset(
+        Some(&ps),
+        &game_paths,
+        &library,
+        &mut ledger,
+        &idle,
+        &sound_only_opts,
+    )
+    .unwrap();
+    assert!(sound_rep.config_blk_updated);
+    let switches = sound_rep.config_switches.unwrap();
+    assert_eq!(switches.enable_sound_mod, Some(false));
+    assert_eq!(switches.test_localization, Some(true));
+    assert_eq!(switches.hangar_blk.as_deref(), Some("my_hangar.blk"));
+    assert_eq!(
+        fs::metadata(&loc_blk_dst).unwrap().modified().unwrap(),
+        sentinel_time,
+        "localization.blk must remain untouched during SOUND_MOD-only reconcile"
+    );
+}
+
+#[test]
+fn exclusive_sight_target_uses_junction_and_shared_or_unmanaged_falls_back_to_files() {
+    let tmp = TempDir::new().unwrap();
+    let wt_root = tmp.path().join("WT");
+    fs::create_dir_all(wt_root.join("UserSights/ussr_t_80bvm")).unwrap();
+    // Unmanaged player sight inside `ussr_t_80bvm` must NEVER be clobbered by a junction!
+    let player_sight = wt_root.join("UserSights/ussr_t_80bvm/player_custom.blk");
+    fs::write(&player_sight, "crosshairHorVertSize:p2=2,2\n").unwrap();
+
+    let lib_root = tmp.path().join("library");
+    let sight_a_dir = lib_root.join("sights/sight_a");
+    let sight_b_dir = lib_root.join("sights/sight_b");
+    fs::create_dir_all(sight_a_dir.join("germ_leopard_2a7v")).unwrap();
+    fs::create_dir_all(sight_a_dir.join("all_tanks")).unwrap();
+    fs::create_dir_all(sight_a_dir.join("ussr_t_80bvm")).unwrap();
+    fs::create_dir_all(sight_b_dir.join("all_tanks")).unwrap();
+
+    fs::write(
+        sight_a_dir.join("germ_leopard_2a7v/leo_1.blk"),
+        "crosshairHorVertSize:p2=3,2\n",
+    )
+    .unwrap();
+    fs::write(
+        sight_a_dir.join("germ_leopard_2a7v/leo_2.blk"),
+        "crosshairHorVertSize:p2=4,2\n",
+    )
+    .unwrap();
+    fs::write(
+        sight_a_dir.join("all_tanks/a_shared.blk"),
+        "crosshairHorVertSize:p2=3,2\n",
+    )
+    .unwrap();
+    fs::write(
+        sight_a_dir.join("ussr_t_80bvm/t80_managed.blk"),
+        "crosshairHorVertSize:p2=3,2\n",
+    )
+    .unwrap();
+    fs::write(
+        sight_b_dir.join("all_tanks/b_shared.blk"),
+        "crosshairHorVertSize:p2=5,2\n",
+    )
+    .unwrap();
+
+    let mut library = ModLibrary::default();
+    library.upsert_sight(SightRecord {
+        id: "sight_a".into(),
+        display_name: "Sight Pack A".into(),
+        stored_path: sight_a_dir,
+        byte_size: 200,
+        imported_at: 1,
+        blk_files: vec![
+            "germ_leopard_2a7v/leo_1.blk".into(),
+            "germ_leopard_2a7v/leo_2.blk".into(),
+            "all_tanks/a_shared.blk".into(),
+            "ussr_t_80bvm/t80_managed.blk".into(),
+        ],
+        scope: SightScope::Vehicles(vec![
+            "germ_leopard_2a7v".into(),
+            "all_tanks".into(),
+            "ussr_t_80bvm".into(),
+        ]),
+        has_usersights_structure: true,
+        selected_targets: None,
+        preview_image: None,
+        preview_dimensions: None,
+        favorite: false,
+        tags: vec![],
+        source_url: None,
+    });
+    library.upsert_sight(SightRecord {
+        id: "sight_b".into(),
+        display_name: "Sight Pack B".into(),
+        stored_path: sight_b_dir,
+        byte_size: 100,
+        imported_at: 2,
+        blk_files: vec!["all_tanks/b_shared.blk".into()],
+        scope: SightScope::AllTanks,
+        has_usersights_structure: true,
+        selected_targets: None,
+        preview_image: None,
+        preview_dimensions: None,
+        favorite: false,
+        tags: vec![],
+        source_url: None,
+    });
+
+    let mut ps = Playset::new("p1", "Sights");
+    ps.set_sight_enabled("sight_a", true);
+    ps.set_sight_enabled("sight_b", true);
+
+    let game_paths = GamePaths::new(wt_root.clone());
+    let mut ledger = DeploymentLedger::default();
+    let idle = MockProcessChecker::idle();
+    let opts = ReconcileOptions {
+        strategy: DeployStrategy::AutoHardlink,
+        sync_config_blk: false,
+        ..ReconcileOptions::default()
+    };
+
+    reconcile_playset(Some(&ps), &game_paths, &library, &mut ledger, &idle, &opts).unwrap();
+
+    // 1. Exclusive target `germ_leopard_2a7v` -> single directory junction!
+    let leo_dst = wt_root.join("UserSights/germ_leopard_2a7v");
+    assert!(
+        is_directory_junction(&leo_dst),
+        "exclusive structured sight target must deploy as a directory junction"
+    );
+    assert!(leo_dst.join("leo_1.blk").is_file());
+    assert!(leo_dst.join("leo_2.blk").is_file());
+    let leo_entry = ledger
+        .entries
+        .iter()
+        .find(|e| e.relative_path == std::path::Path::new("UserSights/germ_leopard_2a7v"))
+        .expect("ledger entry for exclusive junction");
+    assert!(leo_entry.is_dir);
+    assert_eq!(leo_entry.method, DeployMethod::Junction);
+
+    // 2. Shared target `all_tanks` -> file-level fallback containing both sights' BLKs!
+    let all_dst = wt_root.join("UserSights/all_tanks");
+    assert!(!is_directory_junction(&all_dst));
+    assert!(all_dst.join("a_shared.blk").is_file());
+    assert!(all_dst.join("b_shared.blk").is_file());
+
+    // 3. Target with unmanaged file `ussr_t_80bvm` -> file-level fallback, player file intact!
+    let t80_dst = wt_root.join("UserSights/ussr_t_80bvm");
+    assert!(!is_directory_junction(&t80_dst));
+    assert!(player_sight.is_file());
+    assert!(t80_dst.join("t80_managed.blk").is_file());
+
+    // 4. scan_and_adopt_user_sights must skip the managed directory junction & adopt ONLY player_custom.blk!
+    let data_paths = DataPaths::from_root(tmp.path().join("data"));
+    let adopted = scan_and_adopt_user_sights(
+        &wt_root.join("UserSights"),
+        &data_paths,
+        &mut library,
+        &ledger,
+    )
+    .unwrap();
+    assert_eq!(adopted.len(), 1);
+    assert_eq!(adopted[0].display_name, "ussr_t_80bvm - player_custom");
+
+    // 5. Disable Sight B -> `all_tanks` becomes exclusive and upgrades cleanly to a directory junction!
+    ps.set_sight_enabled("sight_b", false);
+    reconcile_playset(Some(&ps), &game_paths, &library, &mut ledger, &idle, &opts).unwrap();
+    assert!(
+        is_directory_junction(&all_dst),
+        "all_tanks should upgrade cleanly to a directory junction once exclusive"
+    );
+    assert!(all_dst.join("a_shared.blk").is_file());
+    assert!(!all_dst.join("b_shared.blk").exists());
+}
+
+#[test]
+fn staged_sniff_and_import_from_extracted_avoids_double_extract_and_persists_dds_summary() {
+    let tmp = TempDir::new().unwrap();
+    let data_paths = DataPaths::from_root(tmp.path().join("data"));
+    let staging_dir = data_paths.library_dir().join(".staging");
+
+    // 1. Skin archive with 4K DXT5 DDS texture and a `.tga` extension mismatch in `.blk`.
+    let skin_zip = tmp.path().join("f16_4k_skin.zip");
+    let dds_bytes = make_dds_header_bytes(4096, 4096, b"DXT5");
+    create_zip(
+        &skin_zip,
+        &[
+            (
+                b"f16_camo/f_16c.blk",
+                b"name:t=\"user\"\nreplace_tex{\n  from:t=\"f_16c_c*\"\n  to:t=\"f_16c_c.tga\"\n}\n",
+                None,
+            ),
+            (b"f16_camo/f_16c_c.dds", &dds_bytes, None),
+        ],
+    );
+
+    let (extracted, sniffed) =
+        sniff_path_staged(&skin_zip, Some(&staging_dir), ExtractBudget::default()).unwrap();
+    assert!(extracted.is_temp_staged());
+    assert!(extracted.root_dir.starts_with(&staging_dir));
+
+    // Delete the original ZIP BEFORE calling import_from_extracted to prove ZERO second extraction!
+    fs::remove_file(&skin_zip).unwrap();
+
+    let mut library = ModLibrary::default();
+    let report = import_from_extracted(
+        &extracted,
+        &sniffed,
+        &data_paths,
+        &mut library,
+        &ImportOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(report.imported.len(), 1);
+    let ImportedMod::Skin(skin) = &report.imported[0] else {
+        panic!("expected imported skin");
+    };
+    assert_eq!(skin.dds_summary.as_deref(), Some("4K · DXT5"));
+    assert!(skin.stored_path.join("f_16c.blk").is_file());
+    assert!(skin.stored_path.join("f_16c_c.dds").is_file());
+
+    let fix_report = fix_skin_extension_mismatches(skin).unwrap();
+    assert_eq!(fix_report.fixed_entries, 1);
+    assert_eq!(fix_report.dds_summary.as_deref(), Some("4K · DXT5"));
+
+    // 2. Localization archive: sniff_path_staged -> delete ZIP -> extract_loc_pack_for_diff_from_extracted!
+    let loc_zip = tmp.path().join("custom_loc.zip");
+    create_zip(
+        &loc_zip,
+        &[(
+            b"menu.csv",
+            b"\"<ID|readonly|noverify>\";\"<English>\";\"<Chinese>\"\r\n\"mainmenu/play\";\"Play\";\"\xE5\xBC\x80\xE5\xA7\x8B\"\r\n",
+            None,
+        )],
+    );
+    let (loc_extracted, loc_sniffed) =
+        sniff_path_staged(&loc_zip, Some(&staging_dir), ExtractBudget::default()).unwrap();
+    fs::remove_file(&loc_zip).unwrap();
+
+    let diff_pack =
+        extract_loc_pack_for_diff_from_extracted(&loc_extracted, &loc_sniffed, None, false)
+            .unwrap();
+    assert!(diff_pack.patches.contains_key("menu.csv"));
+}
+
+#[test]
+fn workspace_loc_overrides_fingerprint_invariance_and_incremental_dirty_csv() {
+    let tmp = TempDir::new().unwrap();
+    let wt_root = tmp.path().join("WT");
+    fs::create_dir_all(wt_root.join("lang")).unwrap();
+    fs::write(
+        wt_root.join("config.blk"),
+        "debug{\n  testLocalization:b=no\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        wt_root.join("lang/localization.blk"),
+        "locTable{\r\n  file:t=\"%lang/menu.csv\"\r\n  file:t=\"%lang/units.csv\"\r\n}\r\n",
+    )
+    .unwrap();
+
+    let manual_source = || LocSourceRecord {
+        id: "manual".into(),
+        label: "Manual".into(),
+        kind: LocSourceKind::Manual,
+        created_at: 1,
+        paradigm: None,
+    };
+    let mut ws = LocWorkspace::new("ps-loc");
+    ws.set_override(
+        "menu.csv",
+        "mainmenu/ok",
+        "Chinese",
+        "确定".to_string(),
+        None,
+        manual_source(),
+    );
+    ws.set_override(
+        "units.csv",
+        "us_m1a2_shop",
+        "Chinese",
+        "M1A2艾布拉姆斯".to_string(),
+        None,
+        manual_source(),
+    );
+
+    let ps = Playset::new("ps-loc", "Loc Playset");
+    let library = ModLibrary::default();
+    let game_paths = GamePaths::new(wt_root.clone());
+    let mut ledger = DeploymentLedger::default();
+    let idle = MockProcessChecker::idle();
+
+    // 1. Initial workspace deploy using cached_loc_workspace (no JSON file on disk!).
+    let opts1 = ReconcileOptions {
+        surfaces: SurfaceMask::LANG,
+        cached_loc_workspace: Some(Arc::new(ws.clone())),
+        ..ReconcileOptions::default()
+    };
+    let rep1 =
+        reconcile_playset(Some(&ps), &game_paths, &library, &mut ledger, &idle, &opts1).unwrap();
+    assert_eq!(rep1.deployed_paths.len(), 2);
+    assert_eq!(
+        ledger.loc_overrides_fingerprint.as_deref(),
+        Some(ws.overrides_fingerprint().as_str())
+    );
+
+    let menu_csv = wt_root.join("lang/wt_wingman/ws_ps-loc/ws_ps-loc_menu.csv");
+    let units_csv = wt_root.join("lang/wt_wingman/ws_ps-loc/ws_ps-loc_units.csv");
+    let loc_blk = wt_root.join("lang/localization.blk");
+    assert!(menu_csv.is_file());
+    assert!(units_csv.is_file());
+
+    let sentinel_time =
+        std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+    for p in [&menu_csv, &units_csv, &loc_blk] {
+        let f = fs::OpenOptions::new().write(true).open(p).unwrap();
+        f.set_modified(sentinel_time).unwrap();
+    }
+
+    // 2. Toggle favorite ONLY -> overrides_fingerprint is invariant -> ZERO CSV recompilation!
+    ws.toggle_favorite("units.csv", "us_m1a2_shop");
+    let opts2 = ReconcileOptions {
+        surfaces: SurfaceMask::LANG,
+        cached_loc_workspace: Some(Arc::new(ws.clone())),
+        ..ReconcileOptions::default()
+    };
+    let rep2 =
+        reconcile_playset(Some(&ps), &game_paths, &library, &mut ledger, &idle, &opts2).unwrap();
+    assert!(rep2.deployed_paths.is_empty());
+    assert_eq!(rep2.kept_paths.len(), 2);
+    assert_eq!(
+        fs::metadata(&menu_csv).unwrap().modified().unwrap(),
+        sentinel_time
+    );
+    assert_eq!(
+        fs::metadata(&units_csv).unwrap().modified().unwrap(),
+        sentinel_time
+    );
+    assert_eq!(
+        fs::metadata(&loc_blk).unwrap().modified().unwrap(),
+        sentinel_time
+    );
+
+    // 3. Edit ONLY units.csv and pass dirty_loc_csvs = {"units.csv"} -> menu.csv & localization.blk untouched!
+    ws.set_override(
+        "units.csv",
+        "us_m1a2_shop",
+        "Chinese",
+        "M1A2精锐".to_string(),
+        None,
+        manual_source(),
+    );
+    let mut dirty = BTreeSet::new();
+    dirty.insert("units.csv".to_string());
+    let opts3 = ReconcileOptions {
+        surfaces: SurfaceMask::LANG,
+        cached_loc_workspace: Some(Arc::new(ws.clone())),
+        dirty_loc_csvs: Some(dirty),
+        ..ReconcileOptions::default()
+    };
+    let rep3 =
+        reconcile_playset(Some(&ps), &game_paths, &library, &mut ledger, &idle, &opts3).unwrap();
+    assert_eq!(
+        rep3.deployed_paths,
+        vec![PathBuf::from(
+            "lang/wt_wingman/ws_ps-loc/ws_ps-loc_units.csv"
+        )]
+    );
+    assert_eq!(
+        rep3.kept_paths,
+        vec![PathBuf::from(
+            "lang/wt_wingman/ws_ps-loc/ws_ps-loc_menu.csv"
+        )]
+    );
+    assert_eq!(
+        fs::metadata(&menu_csv).unwrap().modified().unwrap(),
+        sentinel_time,
+        "clean menu.csv must not be rewritten when only units.csv is dirty"
+    );
+    assert_eq!(
+        fs::metadata(&loc_blk).unwrap().modified().unwrap(),
+        sentinel_time,
+        "localization.blk must not be rewritten when mounted CSV list is unchanged"
+    );
+    assert!(fs::read_to_string(&units_csv).unwrap().contains("M1A2精锐"));
+}
+
+#[test]
+fn content_free_mission_uses_junction_and_parallel_bulk_deletion_cleans_up() {
+    let tmp = TempDir::new().unwrap();
+    let wt_root = tmp.path().join("WT");
+    fs::create_dir_all(&wt_root).unwrap();
+
+    let lib_root = tmp.path().join("library");
+    let mission_pure_dir = lib_root.join("missions/m_pure");
+    let mission_content_dir = lib_root.join("missions/m_content");
+    fs::create_dir_all(&mission_pure_dir).unwrap();
+    fs::create_dir_all(mission_content_dir.join("content/pkg_local/levels")).unwrap();
+    fs::write(mission_pure_dir.join("polygon.blk"), b"mission_settings{}").unwrap();
+    fs::write(
+        mission_content_dir.join("custom.blk"),
+        b"mission_settings{}",
+    )
+    .unwrap();
+    fs::write(
+        mission_content_dir.join("content/pkg_local/levels/map.bin"),
+        b"MAP",
+    )
+    .unwrap();
+
+    // Also add 40 sound banks (> PARALLEL_DEPLOY_THRESHOLD = 32) to exercise parallel bulk deletion.
+    let sound_dir = lib_root.join("sounds/many_banks");
+    fs::create_dir_all(&sound_dir).unwrap();
+    let mut banks = Vec::new();
+    for i in 0..40 {
+        let name = format!("bank_{i:02}.bank");
+        fs::write(sound_dir.join(&name), format!("BANK_{i}")).unwrap();
+        banks.push(name);
+    }
+
+    let mut library = ModLibrary::default();
+    library.upsert_mission(MissionRecord {
+        id: "m_pure".into(),
+        display_name: "Pure Mission".into(),
+        stored_path: mission_pure_dir,
+        byte_size: 18,
+        imported_at: 1,
+        mission_blks: vec!["polygon.blk".into()],
+        has_loc_csv: false,
+        has_custom_content: false,
+        file_count: 1,
+        preview_image: None,
+        preview_dimensions: None,
+        favorite: false,
+        tags: vec![],
+        source_url: None,
+    });
+    library.upsert_mission(MissionRecord {
+        id: "m_content".into(),
+        display_name: "Content Mission".into(),
+        stored_path: mission_content_dir,
+        byte_size: 21,
+        imported_at: 2,
+        mission_blks: vec!["custom.blk".into()],
+        has_loc_csv: false,
+        has_custom_content: true,
+        file_count: 2,
+        preview_image: None,
+        preview_dimensions: None,
+        favorite: false,
+        tags: vec![],
+        source_url: None,
+    });
+    library.upsert_sound(SoundModRecord {
+        id: "many_banks".into(),
+        display_name: "Many Banks".into(),
+        stored_path: sound_dir,
+        byte_size: 400,
+        imported_at: 3,
+        bank_files: banks,
+        domain_tags: vec![SoundDomainTag::Effects],
+        verified_game_version: None,
+        preview_image: None,
+        preview_dimensions: None,
+        favorite: false,
+        tags: vec![],
+        source_url: None,
+    });
+
+    let mut ps = Playset::new("p1", "Missions+Banks");
+    ps.set_mission_enabled("m_pure", true);
+    ps.set_mission_enabled("m_content", true);
+    ps.set_sound_enabled("many_banks", true);
+
+    let game_paths = GamePaths::new(wt_root.clone());
+    let mut ledger = DeploymentLedger::default();
+    let idle = MockProcessChecker::idle();
+    let opts = ReconcileOptions {
+        sync_config_blk: false,
+        ..ReconcileOptions::default()
+    };
+
+    reconcile_playset(Some(&ps), &game_paths, &library, &mut ledger, &idle, &opts).unwrap();
+
+    // Content-free mission -> directory junction at UserMissions/m_pure!
+    let pure_dst = wt_root.join("UserMissions/m_pure");
+    assert!(is_directory_junction(&pure_dst));
+    assert!(pure_dst.join("polygon.blk").is_file());
+
+    // Mission with content/ -> file-level deployment splitting UserMissions/ and content/!
+    let content_dst = wt_root.join("UserMissions/m_content");
+    assert!(!is_directory_junction(&content_dst));
+    assert!(content_dst.join("custom.blk").is_file());
+    assert!(wt_root.join("content/pkg_local/levels/map.bin").is_file());
+
+    // Switch to Vanilla -> removes all 43 entries via parallel bulk deletion cleanly!
+    let vanilla_rep =
+        reconcile_playset(None, &game_paths, &library, &mut ledger, &idle, &opts).unwrap();
+    assert_eq!(vanilla_rep.removed_paths.len(), 43);
+    assert!(ledger.entries.is_empty());
+    assert!(!pure_dst.exists());
+    assert!(!content_dst.exists());
+    assert!(!wt_root.join("content/pkg_local/levels/map.bin").exists());
 }

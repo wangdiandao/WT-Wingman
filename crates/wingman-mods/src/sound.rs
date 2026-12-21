@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -144,25 +144,33 @@ pub fn compute_sound_conflicts(
     }
 
     let mut slots: BTreeMap<String, BankSlot> = BTreeMap::new();
+    let lookup = library.lookup();
 
     for mod_id in enabled_sound_ids {
-        let Some(record) = library.get_sound(mod_id) else {
+        let Some(record) = lookup.get_sound(mod_id) else {
             continue;
         };
         let disabled_list = disabled_banks.get(mod_id);
+        let disabled_set: Option<HashSet<String>> = disabled_list
+            .filter(|list| list.len() > 8)
+            .map(|list| list.iter().map(|d| d.to_ascii_lowercase()).collect());
 
         // Sort bank files within the mod for deterministic processing.
         let mut sorted_banks = record.bank_files.clone();
         sorted_banks.sort_by_key(|b| b.to_ascii_lowercase());
 
         for bank_name in sorted_banks {
-            if disabled_list
-                .is_some_and(|list| list.iter().any(|d| d.eq_ignore_ascii_case(&bank_name)))
-            {
+            let key = bank_name.to_ascii_lowercase();
+            let is_disabled = if let Some(set) = &disabled_set {
+                set.contains(&key)
+            } else {
+                disabled_list
+                    .is_some_and(|list| list.iter().any(|d| d.eq_ignore_ascii_case(&bank_name)))
+            };
+            if is_disabled {
                 continue;
             }
 
-            let key = bank_name.to_ascii_lowercase();
             let source_path = record.stored_path.join(&bank_name);
             let domain_tag = classify_bank_domain(&bank_name);
 

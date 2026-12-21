@@ -17,7 +17,7 @@ use gpui::{
     CursorStyle, ElementId, Entity, FocusHandle, Focusable as _, ImageSource, InteractiveElement,
     IntoElement, KeyDownEvent, MouseButton, ObjectFit, ParentElement, PathPromptOptions, Pixels,
     Render, Role, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, StyledImage as _,
-    Subscription, Window, div, img, px,
+    Subscription, UniformListScrollHandle, Window, div, img, px, uniform_list,
 };
 use gpui_base::TestSupportExt as _;
 use gpui_material::theme::{ColorRole, CornerRole, LogicalEdges};
@@ -87,6 +87,8 @@ const GRID_CARD_HEADER_HEIGHT_PX: f32 = 40.0;
 const GRID_CARD_INFO_HEIGHT_PX: f32 = 28.0;
 /// Bottom footer action bar height with subtle top divider (`44px`).
 const GRID_CARD_FOOTER_HEIGHT_PX: f32 = 44.0;
+/// Top + bottom `1px` border inset added by Material `Card::elevated` (`2px` total).
+const GRID_CARD_BORDER_PX: f32 = 2.0;
 /// Gap between adjacent poster cards in the Manage grid (`14px`).
 const GRID_CARD_GAP_PX: f32 = 14.0;
 /// Minimum measured grid container width in pixels to render 3-column poster card grids (falls
@@ -420,6 +422,31 @@ struct CardInteractionState {
     delete_disabled: bool,
 }
 
+/// Cache key for [`GridViewCache`], invalidated only when snapshot data, active playset,
+/// category, filter, sort order, or search query actually change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GridViewCacheKey {
+    revision: u64,
+    manage_playset_id: Option<String>,
+    category: ManageCategory,
+    filter: StatusFilter,
+    sort_order: SortOrder,
+    favorites_only: bool,
+    tag_filter: Option<String>,
+    vehicle_filter: Option<String>,
+    search_query: String,
+}
+
+/// Cached filtered & sorted indices for Manage resource grids so hover, scroll, drag, and
+/// sidebar animation frames avoid full-catalog filtering, sorting, and tag-collection work.
+#[derive(Debug, Clone)]
+struct GridViewCache {
+    key: GridViewCacheKey,
+    filtered_indices: Vec<usize>,
+    visible_ids: Vec<String>,
+    available_tags: Vec<String>,
+}
+
 /// Mod management workspace backed by [`AppStore`].
 pub struct ManageView {
     store: Entity<AppStore>,
@@ -431,7 +458,17 @@ pub struct ManageView {
     tag_filter: Option<String>,
     vehicle_filter: Option<String>,
     playset_menu_open: bool,
+    /// Scroll handle for the non-virtualized Sounds drag-and-drop priority list.
     scroll: ScrollHandle,
+    /// Scroll handle for virtualized resource grids (Skins, Sights, Hangars, Missions).
+    grid_scroll: UniformListScrollHandle,
+    /// Cached filtered/sorted row indices, visible IDs, and available tags for the active grid.
+    grid_cache: Option<GridViewCache>,
+    /// Optimistic `(ModKind, mod_id) -> (optimistic_enabled, snapshot_revision)` overrides so
+    /// Switch / Hangar radio toggles flip on the very next frame while reconcile runs off-thread.
+    pending_toggles: HashMap<(ModKind, String), (bool, u64)>,
+    /// Last rendered `manage_playset_id` so switching playsets clears stale optimistic toggles.
+    last_manage_playset_id: Option<String>,
     /// Last prepainted width of the Manage grid container in logical pixels (`0.0` before frame 1),
     /// used to compute exact `4:5` (`preview_h = round(card_w * 5 / 4)`) poster heights at every
     /// window width and sidebar state.
@@ -545,6 +582,7 @@ impl ManageView {
                 |this, _, event: &TextFieldEvent, _, cx| {
                     if matches!(event, TextFieldEvent::Change) {
                         this.clear_sound_drag();
+                        this.reset_grid_scroll();
                         cx.notify();
                     }
                 },
@@ -611,6 +649,7 @@ impl ManageView {
             let store = store.clone();
             move |cx| LocalizationView::new(store, loc_callbacks, window, cx)
         });
+        let initial_manage_playset_id = store.read(cx).manage_playset_id().map(str::to_owned);
         Self {
             store,
             focus_handle: cx.focus_handle(),
@@ -622,6 +661,10 @@ impl ManageView {
             vehicle_filter: None,
             playset_menu_open: false,
             scroll: ScrollHandle::new(),
+            grid_scroll: UniformListScrollHandle::new(),
+            grid_cache: None,
+            pending_toggles: HashMap::new(),
+            last_manage_playset_id: initial_manage_playset_id,
             measured_grid_width: 0.0,
             playset_actions,
             callbacks,
@@ -674,6 +717,328 @@ impl ManageView {
             resource_detail_session: None,
             _subscriptions: subscriptions,
         }
+    }
+
+    fn visible_ids(&self) -> &[String] {
+        if self.category == ManageCategory::Sounds {
+            &self.last_visible_ids
+        } else {
+            self.grid_cache
+                .as_ref()
+                .map_or(self.last_visible_ids.as_slice(), |c| {
+                    c.visible_ids.as_slice()
+                })
+        }
+    }
+
+    fn reset_grid_scroll(&self) {
+        let mut state = self.grid_scroll.0.borrow_mut();
+        state.deferred_scroll_to_item = None;
+        state.base_handle.set_offset(gpui::Point::default());
+    }
+
+    fn clamp_grid_scroll(&self, row_count: usize, row_height_px: f32) {
+        let state = self.grid_scroll.0.borrow();
+        let cur = state.base_handle.offset();
+        if cur.y > px(0.) {
+            state.base_handle.set_offset(gpui::point(cur.x, px(0.)));
+            return;
+        }
+        if let Some(last_size) = state.last_item_size {
+            let next_content_h = px(row_height_px) * row_count;
+            let viewport_h = last_size.item.height;
+            let max_scroll_y = (next_content_h - viewport_h).max(px(0.));
+            if -cur.y > max_scroll_y {
+                state
+                    .base_handle
+                    .set_offset(gpui::point(cur.x, -max_scroll_y));
+            }
+        }
+    }
+
+    fn effective_mod_enabled(
+        &self,
+        kind: ModKind,
+        mod_id: &str,
+        snap_enabled: bool,
+        snap_revision: u64,
+    ) -> bool {
+        if let Some(&(optimistic, rev)) = self.pending_toggles.get(&(kind, mod_id.to_owned()))
+            && rev == snap_revision
+        {
+            return optimistic;
+        }
+        snap_enabled
+    }
+
+    fn trigger_mod_toggle(
+        &mut self,
+        kind: ModKind,
+        mod_id: String,
+        display_name: String,
+        next_enabled: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let rev = self.store.read(cx).manage_snapshot().revision;
+        if kind == ModKind::Hangar && next_enabled {
+            // Hangars are mutually exclusive: optimistically clear any currently active hangar
+            // so the radio ring transfers cleanly on the very next frame.
+            let prev_enabled_ids: Vec<String> = self
+                .store
+                .read(cx)
+                .manage_snapshot()
+                .hangars
+                .items
+                .iter()
+                .filter(|i| i.enabled && i.record.id != mod_id)
+                .map(|i| i.record.id.clone())
+                .collect();
+            for (k, v) in self.pending_toggles.iter_mut() {
+                if k.0 == ModKind::Hangar && k.1 != mod_id && v.1 == rev {
+                    v.0 = false;
+                }
+            }
+            for prev_id in prev_enabled_ids {
+                self.pending_toggles
+                    .insert((ModKind::Hangar, prev_id), (false, rev));
+            }
+        }
+        self.pending_toggles
+            .insert((kind, mod_id.clone()), (next_enabled, rev));
+        cx.notify();
+        (self.callbacks.on_toggle_mod)(kind, mod_id, display_name, next_enabled, window, cx);
+    }
+
+    fn ensure_grid_cache(
+        &mut self,
+        snap: &AppSnapshot,
+        manage_playset_id: Option<String>,
+        search_query: String,
+    ) -> &GridViewCache {
+        let mut key = GridViewCacheKey {
+            revision: snap.revision,
+            manage_playset_id,
+            category: self.category,
+            filter: self.filter,
+            sort_order: self.sort_order,
+            favorites_only: self.favorites_only,
+            tag_filter: self.tag_filter.clone(),
+            vehicle_filter: self.vehicle_filter.clone(),
+            search_query,
+        };
+
+        if self.grid_cache.as_ref().is_some_and(|c| c.key == key) {
+            return self.grid_cache.as_ref().expect("grid cache checked above");
+        }
+
+        let available_tags: Vec<String> = match self.category {
+            ManageCategory::Skins => {
+                collect_unique_tags(snap.skins.items.iter().flat_map(|i| i.record.tags.iter()))
+            }
+            ManageCategory::Sights => {
+                collect_unique_tags(snap.sights.items.iter().flat_map(|i| i.record.tags.iter()))
+            }
+            ManageCategory::Hangars => {
+                collect_unique_tags(snap.hangars.items.iter().flat_map(|i| i.record.tags.iter()))
+            }
+            ManageCategory::Missions => collect_unique_tags(
+                snap.missions
+                    .items
+                    .iter()
+                    .flat_map(|i| i.record.tags.iter()),
+            ),
+            ManageCategory::Sounds | ManageCategory::Localization => Vec::new(),
+        };
+
+        if let Some(ref want) = self.tag_filter
+            && !available_tags.iter().any(|t| t.eq_ignore_ascii_case(want))
+        {
+            self.tag_filter = None;
+            key.tag_filter = None;
+        }
+
+        let filter = key.filter;
+        let favorites_only = key.favorites_only;
+        let sort_order = key.sort_order;
+        let active_tag = key.tag_filter.as_deref();
+        let active_vehicle = key.vehicle_filter.as_deref();
+        let search_query_ref = key.search_query.as_str();
+        let has_search = !search_query_ref.is_empty();
+        let matches_str = |s: &str| s.to_lowercase().contains(search_query_ref);
+        let matches_tag = |tags: &[String]| -> bool {
+            match active_tag {
+                Some(want) => tags.iter().any(|t| t.eq_ignore_ascii_case(want)),
+                None => true,
+            }
+        };
+        let matches_search_tags = |tags: &[String]| -> bool { tags.iter().any(|t| matches_str(t)) };
+
+        let mut filtered_indices: Vec<usize> = match self.category {
+            ManageCategory::Skins => {
+                let mut indices: Vec<usize> = snap
+                    .skins
+                    .items
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, item)| {
+                        filter.matches(item.enabled)
+                            && (!favorites_only || item.record.favorite)
+                            && matches_tag(&item.record.tags)
+                            && active_vehicle.is_none_or(|veh| {
+                                item.vehicle_display_names
+                                    .iter()
+                                    .any(|v| v.eq_ignore_ascii_case(veh))
+                                    || item
+                                        .record
+                                        .vehicle_ids
+                                        .iter()
+                                        .any(|v| v.eq_ignore_ascii_case(veh))
+                            })
+                            && (!has_search
+                                || matches_str(&item.record.display_name)
+                                || matches_str(item.record.effective_deploy_folder())
+                                || item.record.vehicle_ids.iter().any(|v| matches_str(v))
+                                || item.vehicle_display_names.iter().any(|v| matches_str(v))
+                                || item.record.blk_files.iter().any(|b| matches_str(b))
+                                || matches_search_tags(&item.record.tags))
+                    })
+                    .map(|(idx, _)| idx)
+                    .collect();
+                sort_filtered_indices(&mut indices, &snap.skins.items, sort_order, |it| {
+                    (
+                        it.record.imported_at,
+                        it.record.display_name.as_str(),
+                        it.record.byte_size,
+                    )
+                });
+                indices
+            }
+            ManageCategory::Sights => {
+                if !self.sight_geometry_cache.is_empty() {
+                    let valid_ids: BTreeSet<&str> = snap
+                        .sights
+                        .items
+                        .iter()
+                        .map(|i| i.record.id.as_str())
+                        .collect();
+                    self.prune_sight_geometry_cache(&valid_ids);
+                }
+                let mut indices: Vec<usize> = snap
+                    .sights
+                    .items
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, item)| {
+                        filter.matches(item.enabled)
+                            && (!favorites_only || item.record.favorite)
+                            && matches_tag(&item.record.tags)
+                            && (!has_search
+                                || matches_str(&item.record.display_name)
+                                || item.record.blk_files.iter().any(|b| matches_str(b))
+                                || matches_search_tags(&item.record.tags)
+                                || match &item.record.scope {
+                                    SightScope::AllTanks => false,
+                                    SightScope::Vehicles(vs) => vs.iter().any(|v| matches_str(v)),
+                                })
+                    })
+                    .map(|(idx, _)| idx)
+                    .collect();
+                sort_filtered_indices(&mut indices, &snap.sights.items, sort_order, |it| {
+                    (
+                        it.record.imported_at,
+                        it.record.display_name.as_str(),
+                        it.record.byte_size,
+                    )
+                });
+                indices
+            }
+            ManageCategory::Hangars => {
+                let mut indices: Vec<usize> = snap
+                    .hangars
+                    .items
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, item)| {
+                        filter.matches(item.enabled)
+                            && (!favorites_only || item.record.favorite)
+                            && matches_tag(&item.record.tags)
+                            && (!has_search
+                                || matches_str(&item.record.display_name)
+                                || matches_str(&item.record.entry_blk)
+                                || item.record.mission_blk.as_deref().is_some_and(matches_str)
+                                || matches_search_tags(&item.record.tags))
+                    })
+                    .map(|(idx, _)| idx)
+                    .collect();
+                sort_filtered_indices(&mut indices, &snap.hangars.items, sort_order, |it| {
+                    (
+                        it.record.imported_at,
+                        it.record.display_name.as_str(),
+                        it.record.byte_size,
+                    )
+                });
+                indices
+            }
+            ManageCategory::Missions => {
+                let mut indices: Vec<usize> = snap
+                    .missions
+                    .items
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, item)| {
+                        filter.matches(item.enabled)
+                            && (!favorites_only || item.record.favorite)
+                            && matches_tag(&item.record.tags)
+                            && (!has_search
+                                || matches_str(&item.record.display_name)
+                                || item.record.mission_blks.iter().any(|b| matches_str(b))
+                                || matches_search_tags(&item.record.tags))
+                    })
+                    .map(|(idx, _)| idx)
+                    .collect();
+                sort_filtered_indices(&mut indices, &snap.missions.items, sort_order, |it| {
+                    (
+                        it.record.imported_at,
+                        it.record.display_name.as_str(),
+                        it.record.byte_size,
+                    )
+                });
+                indices
+            }
+            ManageCategory::Sounds | ManageCategory::Localization => Vec::new(),
+        };
+
+        let visible_ids: Vec<String> = match self.category {
+            ManageCategory::Skins => filtered_indices
+                .iter()
+                .map(|&idx| snap.skins.items[idx].record.id.clone())
+                .collect(),
+            ManageCategory::Sights => filtered_indices
+                .iter()
+                .map(|&idx| snap.sights.items[idx].record.id.clone())
+                .collect(),
+            ManageCategory::Hangars => filtered_indices
+                .iter()
+                .map(|&idx| snap.hangars.items[idx].record.id.clone())
+                .collect(),
+            ManageCategory::Missions => filtered_indices
+                .iter()
+                .map(|&idx| snap.missions.items[idx].record.id.clone())
+                .collect(),
+            ManageCategory::Sounds | ManageCategory::Localization => {
+                filtered_indices.clear();
+                Vec::new()
+            }
+        };
+
+        self.grid_cache = Some(GridViewCache {
+            key,
+            filtered_indices,
+            visible_ids,
+            available_tags,
+        });
+        self.grid_cache.as_ref().expect("grid cache just populated")
     }
 
     fn close_all_detail_sheets(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -797,18 +1162,15 @@ impl ManageView {
         let Some((kind, current_id)) = self.active_detail_target() else {
             return;
         };
-        let Some(pos) = self
-            .last_visible_ids
-            .iter()
-            .position(|id| id == &current_id)
-        else {
+        let visible = self.visible_ids();
+        let Some(pos) = visible.iter().position(|id| id == &current_id) else {
             return;
         };
         let target_idx = pos as isize + delta;
-        if target_idx < 0 || target_idx as usize >= self.last_visible_ids.len() {
+        if target_idx < 0 || target_idx as usize >= visible.len() {
             return;
         }
-        let next_id = self.last_visible_ids[target_idx as usize].clone();
+        let next_id = visible[target_idx as usize].clone();
         let snap = self.store.read(cx).manage_snapshot().clone();
         match kind {
             ModKind::Skin => {
@@ -1339,7 +1701,7 @@ impl ManageView {
                 .map(|m| m.display_name)
                 .unwrap_or_default()
         };
-        (self.callbacks.on_toggle_mod)(kind, id, display_name, next_enabled, window, cx);
+        self.trigger_mod_toggle(kind, id, display_name, next_enabled, window, cx);
     }
 
     fn add_active_detail_tag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1961,14 +2323,14 @@ impl ManageView {
         is_locked: bool,
     ) -> Option<DetailMetaState> {
         let info = find_mod_meta(snap, kind, mod_id)?;
-        let position = self
-            .last_visible_ids
+        let visible = self.visible_ids();
+        let position = visible
             .iter()
             .position(|id| id == mod_id)
-            .map(|idx| (idx, self.last_visible_ids.len()));
+            .map(|idx| (idx, visible.len()));
         Some(DetailMetaState {
             position,
-            enabled: info.enabled,
+            enabled: self.effective_mod_enabled(kind, mod_id, info.enabled, snap.revision),
             is_hangar: kind == ModKind::Hangar,
             favorite: info.favorite,
             tags: info.tags,
@@ -2996,6 +3358,7 @@ impl ManageView {
             self.sight_geometry_req_gen = self.sight_geometry_req_gen.wrapping_add(1);
             self.close_sheets_pending = true;
             self.scroll.set_offset(gpui::Point::default());
+            self.reset_grid_scroll();
             self.clear_sound_drag();
             self.pending_reorder = None;
             cx.notify();
@@ -3063,6 +3426,7 @@ impl ManageView {
                         view.selected_ids.clear();
                         view.batch_tag_open = false;
                         view.scroll.set_offset(gpui::Point::default());
+                        view.reset_grid_scroll();
                         view.search_input.update(cx, |input, cx| {
                             input.set_value("", window, cx);
                         });
@@ -3144,6 +3508,7 @@ impl ManageView {
                         if view.filter != target {
                             view.filter = target;
                             view.clear_sound_drag();
+                            view.reset_grid_scroll();
                             cx.notify();
                         }
                     });
@@ -3232,6 +3597,7 @@ impl ManageView {
             let _ = weak_fav.update(cx, |view, cx| {
                 view.favorites_only = !view.favorites_only;
                 view.clear_sound_drag();
+                view.reset_grid_scroll();
                 cx.notify();
             });
         });
@@ -3247,6 +3613,7 @@ impl ManageView {
                 .on_activate(move |_, cx| {
                     let _ = weak_sort.update(cx, |view, cx| {
                         view.sort_order = view.sort_order.next();
+                        view.reset_grid_scroll();
                         cx.notify();
                     });
                 }),
@@ -3412,6 +3779,7 @@ impl ManageView {
                     .on_click(move |_, _, cx| {
                         let _ = weak_clear.update(cx, |view, cx| {
                             view.vehicle_filter = None;
+                            view.reset_grid_scroll();
                             cx.notify();
                         });
                     })
@@ -3450,6 +3818,7 @@ impl ManageView {
                             view.tag_filter = Some(tag_val.clone());
                         }
                         view.clear_sound_drag();
+                        view.reset_grid_scroll();
                         cx.notify();
                     });
                 }),
@@ -3806,12 +4175,15 @@ impl ManageView {
     fn render_skin_card(
         &self,
         item: &SkinViewItem,
+        snap_revision: u64,
         state: CardInteractionState,
         preview_height_px: f32,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let rec = &item.record;
+        let effective_enabled =
+            self.effective_mod_enabled(ModKind::Skin, &rec.id, item.enabled, snap_revision);
         let subtitle = if !item.vehicle_display_names.is_empty() {
             Some(item.vehicle_display_names.join(" · "))
         } else {
@@ -3855,8 +4227,9 @@ impl ManageView {
                 ModKind::Skin,
                 &rec.id,
                 &rec.display_name,
-                item.enabled,
+                effective_enabled,
                 state,
+                cx,
             ));
 
         let weak_card = cx.entity().downgrade();
@@ -3884,7 +4257,7 @@ impl ManageView {
             badges,
             controls,
             Some(on_card),
-            item.enabled,
+            effective_enabled,
             preview_height_px,
             window,
             cx,
@@ -3899,9 +4272,11 @@ impl ManageView {
     ///   placeholder of identical `64px` height so the lifted card visibly floats out of its slot.
     /// - Disabled rows render below a divider with NO drag or drop handlers so disabled rows can
     ///   neither be dragged nor receive drops.
+    #[allow(clippy::too_many_arguments)]
     fn render_sound_row(
         &self,
         item: &SoundViewItem,
+        snap_revision: u64,
         state: CardInteractionState,
         enabled_ids_snapshot: &[String],
         enabled_position: Option<(usize, usize)>,
@@ -3909,6 +4284,8 @@ impl ManageView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let rec = &item.record;
+        let switch_enabled =
+            self.effective_mod_enabled(ModKind::Sound, &rec.id, item.enabled, snap_revision);
         let is_dragged_placeholder =
             item.enabled && self.drag_sound_id.as_deref() == Some(rec.id.as_str());
 
@@ -4078,8 +4455,9 @@ impl ManageView {
                 ModKind::Sound,
                 &rec.id,
                 &rec.display_name,
-                item.enabled,
+                switch_enabled,
                 state,
+                cx,
             ));
 
         let sound_thumb = item
@@ -4257,9 +4635,11 @@ impl ManageView {
     /// Sights Card: WT Live-style `4:5` portrait poster card with title + favorite star, full-bleed
     /// `350px` vertical preview frame, localized vehicles/scope info line (fallback single `.blk`),
     /// and size + reveal/delete/switch footer. Clicking anywhere on the card opens Sight Detail `SideSheet`.
+    #[allow(clippy::too_many_arguments)]
     fn render_sight_card(
         &self,
         item: &SightViewItem,
+        snap_revision: u64,
         vehicle_names: &BTreeMap<String, String>,
         state: CardInteractionState,
         preview_height_px: f32,
@@ -4267,6 +4647,8 @@ impl ManageView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let rec = &item.record;
+        let effective_enabled =
+            self.effective_mod_enabled(ModKind::Sight, &rec.id, item.enabled, snap_revision);
         let (subtitle, subtitle_monospace) = format_sight_card_info(rec, vehicle_names);
 
         let badges = vec![
@@ -4306,8 +4688,9 @@ impl ManageView {
                 ModKind::Sight,
                 &rec.id,
                 &rec.display_name,
-                item.enabled,
+                effective_enabled,
                 state,
+                cx,
             ));
 
         let weak_card = cx.entity().downgrade();
@@ -4335,7 +4718,7 @@ impl ManageView {
             badges,
             controls,
             Some(on_card),
-            item.enabled,
+            effective_enabled,
             preview_height_px,
             window,
             cx,
@@ -4348,12 +4731,15 @@ impl ManageView {
     fn render_hangar_card(
         &self,
         item: &HangarViewItem,
+        snap_revision: u64,
         state: CardInteractionState,
         preview_height_px: f32,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let rec = &item.record;
+        let effective_enabled =
+            self.effective_mod_enabled(ModKind::Hangar, &rec.id, item.enabled, snap_revision);
 
         let badges = vec![
             tonal_pill_with_id(
@@ -4391,7 +4777,7 @@ impl ManageView {
             .child(self.render_hangar_radio_toggle(
                 &rec.id,
                 &rec.display_name,
-                item.enabled,
+                effective_enabled,
                 state,
                 window,
                 cx,
@@ -4422,7 +4808,7 @@ impl ManageView {
             badges,
             controls,
             Some(on_card),
-            item.enabled,
+            effective_enabled,
             preview_height_px,
             window,
             cx,
@@ -4435,12 +4821,15 @@ impl ManageView {
     fn render_mission_card(
         &self,
         item: &MissionViewItem,
+        snap_revision: u64,
         state: CardInteractionState,
         preview_height_px: f32,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let rec = &item.record;
+        let effective_enabled =
+            self.effective_mod_enabled(ModKind::Mission, &rec.id, item.enabled, snap_revision);
         let blk_subtitle = rec.mission_blks.first().cloned();
 
         let badges = vec![
@@ -4480,8 +4869,9 @@ impl ManageView {
                 ModKind::Mission,
                 &rec.id,
                 &rec.display_name,
-                item.enabled,
+                effective_enabled,
                 state,
+                cx,
             ));
 
         let weak_card = cx.entity().downgrade();
@@ -4509,7 +4899,7 @@ impl ManageView {
             badges,
             controls,
             Some(on_card),
-            item.enabled,
+            effective_enabled,
             preview_height_px,
             window,
             cx,
@@ -4574,8 +4964,9 @@ impl ManageView {
         display_name: &str,
         enabled: bool,
         state: CardInteractionState,
+        cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let on_toggle = Rc::clone(&self.callbacks.on_toggle_mod);
+        let weak = cx.entity().downgrade();
         let id_toggle = mod_id.to_owned();
         let name_toggle = display_name.to_owned();
 
@@ -4588,14 +4979,16 @@ impl ManageView {
         .disabled(state.is_read_only)
         .on_change(move |checked, window, cx| {
             if !state.is_read_only {
-                on_toggle(
-                    kind,
-                    id_toggle.clone(),
-                    name_toggle.clone(),
-                    checked,
-                    window,
-                    cx,
-                );
+                let _ = weak.update(cx, |view, cx| {
+                    view.trigger_mod_toggle(
+                        kind,
+                        id_toggle.clone(),
+                        name_toggle.clone(),
+                        checked,
+                        window,
+                        cx,
+                    );
+                });
             }
         })
     }
@@ -4608,9 +5001,9 @@ impl ManageView {
         enabled: bool,
         state: CardInteractionState,
         window: &Window,
-        cx: &App,
+        cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let on_toggle = Rc::clone(&self.callbacks.on_toggle_mod);
+        let weak = cx.entity().downgrade();
         let id_toggle = mod_id.to_owned();
         let name_toggle = display_name.to_owned();
         let primary = role_color(ColorRole::Primary, window, cx);
@@ -4631,14 +5024,16 @@ impl ManageView {
             .when(state.is_read_only, |btn| btn.opacity(0.38))
             .on_click(move |_, window, cx| {
                 if !state.is_read_only {
-                    on_toggle(
-                        ModKind::Hangar,
-                        id_toggle.clone(),
-                        name_toggle.clone(),
-                        !enabled,
-                        window,
-                        cx,
-                    );
+                    let _ = weak.update(cx, |view, cx| {
+                        view.trigger_mod_toggle(
+                            ModKind::Hangar,
+                            id_toggle.clone(),
+                            name_toggle.clone(),
+                            !enabled,
+                            window,
+                            cx,
+                        );
+                    });
                 }
             })
             .child(
@@ -4848,6 +5243,58 @@ impl ManageView {
             .into_any_element()
     }
 
+    fn render_empty_view(&self, total_in_cat: usize, has_game_dir: bool) -> AnyElement {
+        let empty_title = if total_in_cat == 0 {
+            rust_i18n::t!("manage.empty_library").into_owned()
+        } else {
+            rust_i18n::t!("manage.empty_filtered").into_owned()
+        };
+        let on_import = Rc::clone(&self.callbacks.on_import_files);
+        let mut empty_view =
+            EmptyView::new("manage-empty", empty_title).icon(symbol_icon(Symbol::INVENTORY_2));
+        if total_in_cat == 0 {
+            empty_view = empty_view.primary_action(
+                Button::filled(
+                    "manage-empty-import-btn",
+                    rust_i18n::t!("manage.import_action").into_owned(),
+                )
+                .size(ControlSize::Small)
+                .leading_icon(symbol_icon(Symbol::UPLOAD))
+                .on_activate(move |window, cx| on_import(window, cx)),
+            );
+            if has_game_dir {
+                let adopt_btn: Option<(String, ManageActionFn)> = match self.category {
+                    ManageCategory::Skins => Some((
+                        rust_i18n::t!("manage.adopt_skins").into_owned(),
+                        Rc::clone(&self.callbacks.on_adopt_skins),
+                    )),
+                    ManageCategory::Sights => Some((
+                        rust_i18n::t!("manage.adopt_sights").into_owned(),
+                        Rc::clone(&self.callbacks.on_adopt_sights),
+                    )),
+                    ManageCategory::Sounds => Some((
+                        rust_i18n::t!("manage.adopt_sounds").into_owned(),
+                        Rc::clone(&self.callbacks.on_adopt_sounds),
+                    )),
+                    ManageCategory::Missions => Some((
+                        rust_i18n::t!("manage.adopt_missions").into_owned(),
+                        Rc::clone(&self.callbacks.on_adopt_missions),
+                    )),
+                    ManageCategory::Localization | ManageCategory::Hangars => None,
+                };
+                if let Some((label, on_adopt)) = adopt_btn {
+                    empty_view = empty_view.secondary_action(
+                        Button::tonal("manage-empty-adopt-btn", label)
+                            .size(ControlSize::Small)
+                            .leading_icon(symbol_icon(Symbol::FOLDER_OPEN))
+                            .on_activate(move |window, cx| on_adopt(window, cx)),
+                    );
+                }
+            }
+        }
+        empty_view.into_any_element()
+    }
+
     fn render_batch_delete_dialog(&self, cx: &mut Context<Self>) -> Dialog {
         let count = self.selected_ids.len();
         let weak = cx.entity().downgrade();
@@ -4879,11 +5326,17 @@ impl Render for ManageView {
 
         let (snap, manage_playset_id, is_locked, active_snap) = {
             let s = self.store.read(cx);
+            let m_snap = s.manage_snapshot().clone();
+            let active_snap = if m_snap.overview.game_running {
+                Some(s.snapshot().clone())
+            } else {
+                None
+            };
             (
-                s.manage_snapshot().clone(),
+                Rc::new(m_snap),
                 s.manage_playset_id().map(str::to_owned),
                 s.is_manage_playset_locked(),
-                s.snapshot().clone(),
+                active_snap,
             )
         };
         let ov = &snap.overview;
@@ -4893,46 +5346,18 @@ impl Render for ManageView {
         let game_running = ov.game_running;
         let filter = self.filter;
         let favorites_only = self.favorites_only;
-        let sort_order = self.sort_order;
-        let active_tag = self.tag_filter.clone();
-        let active_vehicle = self.vehicle_filter.clone();
         let search_query = self.search_input.read(cx).value().trim().to_lowercase();
-        let has_search = !search_query.is_empty();
-        let matches_str = |s: &str| s.to_lowercase().contains(&search_query);
-        let matches_tag = |tags: &[String]| -> bool {
-            match active_tag.as_deref() {
-                Some(want) => tags.iter().any(|t| t.eq_ignore_ascii_case(want)),
-                None => true,
-            }
-        };
-        let matches_search_tags = |tags: &[String]| -> bool { tags.iter().any(|t| matches_str(t)) };
 
-        // Collect unique tags across all items in the active category for conditional tag filter bar.
-        let available_tags: Vec<String> = match self.category {
-            ManageCategory::Skins => {
-                collect_unique_tags(snap.skins.items.iter().flat_map(|i| i.record.tags.iter()))
-            }
-            ManageCategory::Sounds => {
-                collect_unique_tags(snap.sounds.items.iter().flat_map(|i| i.record.tags.iter()))
-            }
-            ManageCategory::Sights => {
-                collect_unique_tags(snap.sights.items.iter().flat_map(|i| i.record.tags.iter()))
-            }
-            ManageCategory::Hangars => {
-                collect_unique_tags(snap.hangars.items.iter().flat_map(|i| i.record.tags.iter()))
-            }
-            ManageCategory::Missions => collect_unique_tags(
-                snap.missions
-                    .items
-                    .iter()
-                    .flat_map(|i| i.record.tags.iter()),
-            ),
-            ManageCategory::Localization => Vec::new(),
-        };
-        if let Some(ref want) = self.tag_filter
-            && !available_tags.iter().any(|t| t.eq_ignore_ascii_case(want))
-        {
-            self.tag_filter = None;
+        // Clear optimistic toggle overrides whenever the viewed playset changes or a newer
+        // snapshot revision lands from background reconciliation.
+        if self.last_manage_playset_id != manage_playset_id {
+            self.pending_toggles.clear();
+            self.last_manage_playset_id = manage_playset_id.clone();
+            self.reset_grid_scroll();
+        } else if !self.pending_toggles.is_empty() {
+            let rev = snap.revision;
+            self.pending_toggles
+                .retain(|_, &mut (_, entry_rev)| entry_rev == rev);
         }
 
         // Clear optimistic post-drop order once a newer snapshot or different playset arrives.
@@ -5011,621 +5436,6 @@ impl Render for ManageView {
                 );
         }
 
-        enum ManageItems {
-            Grid(Vec<AnyElement>),
-            Sounds {
-                enabled: Vec<AnyElement>,
-                disabled: Vec<AnyElement>,
-            },
-        }
-
-        let mut visible_ids: Vec<String> = Vec::new();
-        let mut any_selected_delete_locked = false;
-
-        let (grid_cols, grid_preview_height_px) = compute_grid_metrics(
-            self.measured_grid_width,
-            f32::from(window.viewport_size().width),
-        );
-        let (total_in_cat, items): (usize, ManageItems) = match self.category {
-            ManageCategory::Skins => {
-                let active_ids: BTreeSet<&str> = if game_running {
-                    active_snap
-                        .skins
-                        .items
-                        .iter()
-                        .filter(|i| i.enabled)
-                        .map(|i| i.record.id.as_str())
-                        .collect()
-                } else {
-                    BTreeSet::new()
-                };
-                let valid_ids: BTreeSet<&str> = snap
-                    .skins
-                    .items
-                    .iter()
-                    .map(|i| i.record.id.as_str())
-                    .collect();
-                self.selected_ids
-                    .retain(|id| valid_ids.contains(id.as_str()));
-                any_selected_delete_locked = game_running
-                    && self
-                        .selected_ids
-                        .iter()
-                        .any(|id| active_ids.contains(id.as_str()));
-
-                let mut filtered: Vec<&SkinViewItem> = snap
-                    .skins
-                    .items
-                    .iter()
-                    .filter(|item| {
-                        filter.matches(item.enabled)
-                            && (!favorites_only || item.record.favorite)
-                            && matches_tag(&item.record.tags)
-                            && active_vehicle.as_deref().is_none_or(|veh| {
-                                item.vehicle_display_names
-                                    .iter()
-                                    .any(|v| v.eq_ignore_ascii_case(veh))
-                                    || item
-                                        .record
-                                        .vehicle_ids
-                                        .iter()
-                                        .any(|v| v.eq_ignore_ascii_case(veh))
-                            })
-                            && (!has_search
-                                || matches_str(&item.record.display_name)
-                                || matches_str(item.record.effective_deploy_folder())
-                                || item.record.vehicle_ids.iter().any(|v| matches_str(v))
-                                || item.vehicle_display_names.iter().any(|v| matches_str(v))
-                                || item.record.blk_files.iter().any(|b| matches_str(b))
-                                || matches_search_tags(&item.record.tags))
-                    })
-                    .collect();
-                sort_records(&mut filtered, sort_order, |it| {
-                    (
-                        it.record.imported_at,
-                        it.record.display_name.as_str(),
-                        it.record.byte_size,
-                    )
-                });
-                visible_ids = filtered.iter().map(|i| i.record.id.clone()).collect();
-                (
-                    snap.skins.total_count,
-                    ManageItems::Grid(
-                        filtered
-                            .into_iter()
-                            .map(|item| {
-                                let state = CardInteractionState {
-                                    is_read_only,
-                                    delete_disabled: is_read_only
-                                        || (game_running
-                                            && active_ids.contains(item.record.id.as_str())),
-                                };
-                                self.render_skin_card(
-                                    item,
-                                    state,
-                                    grid_preview_height_px,
-                                    window,
-                                    cx,
-                                )
-                            })
-                            .collect(),
-                    ),
-                )
-            }
-            ManageCategory::Sounds => {
-                let active_ids: BTreeSet<&str> = if game_running && !is_locked {
-                    active_snap
-                        .sounds
-                        .items
-                        .iter()
-                        .filter(|i| i.enabled)
-                        .map(|i| i.record.id.as_str())
-                        .collect()
-                } else {
-                    BTreeSet::new()
-                };
-
-                let sound_matches = |item: &&SoundViewItem| -> bool {
-                    (!favorites_only || item.record.favorite)
-                        && matches_tag(&item.record.tags)
-                        && (!has_search
-                            || matches_str(&item.record.display_name)
-                            || item.record.bank_files.iter().any(|b| matches_str(b))
-                            || matches_search_tags(&item.record.tags))
-                };
-                let enabled_items: Vec<&SoundViewItem> = snap
-                    .sounds
-                    .items
-                    .iter()
-                    .filter(|item| item.enabled && filter.matches(true) && sound_matches(item))
-                    .collect();
-                let disabled_items: Vec<&SoundViewItem> = snap
-                    .sounds
-                    .items
-                    .iter()
-                    .filter(|item| !item.enabled && filter.matches(false) && sound_matches(item))
-                    .collect();
-
-                let canonical_enabled_ids: Vec<String> = enabled_items
-                    .iter()
-                    .map(|item| item.record.id.clone())
-                    .collect();
-
-                if let Some(ref preview) = self.drag_preview_order
-                    && !same_id_set(preview, &canonical_enabled_ids)
-                {
-                    self.clear_sound_drag();
-                }
-
-                let display_enabled_ids: Vec<String> =
-                    if let Some(ref preview) = self.drag_preview_order {
-                        preview.clone()
-                    } else if let Some((_, _, ref pending)) = self.pending_reorder
-                        && same_id_set(pending, &canonical_enabled_ids)
-                    {
-                        pending.clone()
-                    } else {
-                        canonical_enabled_ids.clone()
-                    };
-
-                visible_ids.extend(display_enabled_ids.iter().cloned());
-                visible_ids.extend(disabled_items.iter().map(|i| i.record.id.clone()));
-
-                let enabled_by_id: HashMap<&str, &SoundViewItem> = enabled_items
-                    .iter()
-                    .map(|item| (item.record.id.as_str(), *item))
-                    .collect();
-
-                let mut enabled_rows = Vec::with_capacity(display_enabled_ids.len());
-                let total_enabled = display_enabled_ids.len();
-                for (idx, id) in display_enabled_ids.iter().enumerate() {
-                    if let Some(item) = enabled_by_id.get(id.as_str()) {
-                        let state = CardInteractionState {
-                            is_read_only,
-                            delete_disabled: is_read_only
-                                || (game_running && active_ids.contains(item.record.id.as_str())),
-                        };
-                        enabled_rows.push(self.render_sound_row(
-                            item,
-                            state,
-                            &canonical_enabled_ids,
-                            Some((idx, total_enabled)),
-                            window,
-                            cx,
-                        ));
-                    }
-                }
-
-                let mut disabled_rows = Vec::with_capacity(disabled_items.len());
-                for item in disabled_items {
-                    let state = CardInteractionState {
-                        is_read_only,
-                        delete_disabled: is_read_only
-                            || (game_running && active_ids.contains(item.record.id.as_str())),
-                    };
-                    disabled_rows.push(self.render_sound_row(
-                        item,
-                        state,
-                        &canonical_enabled_ids,
-                        None,
-                        window,
-                        cx,
-                    ));
-                }
-
-                if enabled_rows.is_empty() {
-                    self.enabled_row_bounds.borrow_mut().clear();
-                }
-
-                (
-                    snap.sounds.total_count,
-                    ManageItems::Sounds {
-                        enabled: enabled_rows,
-                        disabled: disabled_rows,
-                    },
-                )
-            }
-            ManageCategory::Sights => {
-                let active_ids: BTreeSet<&str> = if game_running {
-                    active_snap
-                        .sights
-                        .items
-                        .iter()
-                        .filter(|i| i.enabled)
-                        .map(|i| i.record.id.as_str())
-                        .collect()
-                } else {
-                    BTreeSet::new()
-                };
-                let valid_ids: BTreeSet<&str> = snap
-                    .sights
-                    .items
-                    .iter()
-                    .map(|i| i.record.id.as_str())
-                    .collect();
-                self.prune_sight_geometry_cache(&valid_ids);
-                self.selected_ids
-                    .retain(|id| valid_ids.contains(id.as_str()));
-                any_selected_delete_locked = game_running
-                    && self
-                        .selected_ids
-                        .iter()
-                        .any(|id| active_ids.contains(id.as_str()));
-
-                let mut filtered: Vec<&SightViewItem> = snap
-                    .sights
-                    .items
-                    .iter()
-                    .filter(|item| {
-                        filter.matches(item.enabled)
-                            && (!favorites_only || item.record.favorite)
-                            && matches_tag(&item.record.tags)
-                            && (!has_search
-                                || matches_str(&item.record.display_name)
-                                || item.record.blk_files.iter().any(|b| matches_str(b))
-                                || matches_search_tags(&item.record.tags)
-                                || match &item.record.scope {
-                                    SightScope::AllTanks => false,
-                                    SightScope::Vehicles(vs) => vs.iter().any(|v| matches_str(v)),
-                                })
-                    })
-                    .collect();
-                sort_records(&mut filtered, sort_order, |it| {
-                    (
-                        it.record.imported_at,
-                        it.record.display_name.as_str(),
-                        it.record.byte_size,
-                    )
-                });
-                visible_ids = filtered.iter().map(|i| i.record.id.clone()).collect();
-                (
-                    snap.sights.total_count,
-                    ManageItems::Grid(
-                        filtered
-                            .into_iter()
-                            .map(|item| {
-                                let state = CardInteractionState {
-                                    is_read_only,
-                                    delete_disabled: is_read_only
-                                        || (game_running
-                                            && active_ids.contains(item.record.id.as_str())),
-                                };
-                                self.render_sight_card(
-                                    item,
-                                    &ov.vehicle_names,
-                                    state,
-                                    grid_preview_height_px,
-                                    window,
-                                    cx,
-                                )
-                            })
-                            .collect(),
-                    ),
-                )
-            }
-            ManageCategory::Localization => (0, ManageItems::Grid(Vec::new())),
-            ManageCategory::Hangars => {
-                let active_hangar_id = if game_running && !is_locked {
-                    active_snap.hangars.active_hangar_id.as_deref()
-                } else {
-                    None
-                };
-                let mut filtered: Vec<&HangarViewItem> = snap
-                    .hangars
-                    .items
-                    .iter()
-                    .filter(|item| {
-                        filter.matches(item.enabled)
-                            && (!favorites_only || item.record.favorite)
-                            && matches_tag(&item.record.tags)
-                            && (!has_search
-                                || matches_str(&item.record.display_name)
-                                || matches_str(&item.record.entry_blk)
-                                || item.record.mission_blk.as_deref().is_some_and(matches_str)
-                                || matches_search_tags(&item.record.tags))
-                    })
-                    .collect();
-                sort_records(&mut filtered, sort_order, |it| {
-                    (
-                        it.record.imported_at,
-                        it.record.display_name.as_str(),
-                        it.record.byte_size,
-                    )
-                });
-                visible_ids = filtered.iter().map(|i| i.record.id.clone()).collect();
-                (
-                    snap.hangars.total_count,
-                    ManageItems::Grid(
-                        filtered
-                            .into_iter()
-                            .map(|item| {
-                                let state = CardInteractionState {
-                                    is_read_only,
-                                    delete_disabled: is_read_only
-                                        || (game_running
-                                            && active_hangar_id == Some(item.record.id.as_str())),
-                                };
-                                self.render_hangar_card(
-                                    item,
-                                    state,
-                                    grid_preview_height_px,
-                                    window,
-                                    cx,
-                                )
-                            })
-                            .collect(),
-                    ),
-                )
-            }
-            ManageCategory::Missions => {
-                let active_ids: BTreeSet<&str> = if game_running {
-                    active_snap
-                        .missions
-                        .items
-                        .iter()
-                        .filter(|i| i.enabled)
-                        .map(|i| i.record.id.as_str())
-                        .collect()
-                } else {
-                    BTreeSet::new()
-                };
-                let valid_ids: BTreeSet<&str> = snap
-                    .missions
-                    .items
-                    .iter()
-                    .map(|i| i.record.id.as_str())
-                    .collect();
-                self.selected_ids
-                    .retain(|id| valid_ids.contains(id.as_str()));
-                any_selected_delete_locked = game_running
-                    && self
-                        .selected_ids
-                        .iter()
-                        .any(|id| active_ids.contains(id.as_str()));
-
-                let mut filtered: Vec<&MissionViewItem> = snap
-                    .missions
-                    .items
-                    .iter()
-                    .filter(|item| {
-                        filter.matches(item.enabled)
-                            && (!favorites_only || item.record.favorite)
-                            && matches_tag(&item.record.tags)
-                            && (!has_search
-                                || matches_str(&item.record.display_name)
-                                || item.record.mission_blks.iter().any(|b| matches_str(b))
-                                || matches_search_tags(&item.record.tags))
-                    })
-                    .collect();
-                sort_records(&mut filtered, sort_order, |it| {
-                    (
-                        it.record.imported_at,
-                        it.record.display_name.as_str(),
-                        it.record.byte_size,
-                    )
-                });
-                visible_ids = filtered.iter().map(|i| i.record.id.clone()).collect();
-                (
-                    snap.missions.total_count,
-                    ManageItems::Grid(
-                        filtered
-                            .into_iter()
-                            .map(|item| {
-                                let state = CardInteractionState {
-                                    is_read_only,
-                                    delete_disabled: is_read_only
-                                        || (game_running
-                                            && active_ids.contains(item.record.id.as_str())),
-                                };
-                                self.render_mission_card(
-                                    item,
-                                    state,
-                                    grid_preview_height_px,
-                                    window,
-                                    cx,
-                                )
-                            })
-                            .collect(),
-                    ),
-                )
-            }
-        };
-        self.last_visible_ids = visible_ids.clone();
-
-        let is_empty = match &items {
-            ManageItems::Grid(cards) => cards.is_empty(),
-            ManageItems::Sounds { enabled, disabled } => enabled.is_empty() && disabled.is_empty(),
-        };
-
-        let content_area: AnyElement = if is_empty {
-            let empty_title = if total_in_cat == 0 {
-                rust_i18n::t!("manage.empty_library").into_owned()
-            } else {
-                rust_i18n::t!("manage.empty_filtered").into_owned()
-            };
-            let on_import = Rc::clone(&self.callbacks.on_import_files);
-            let mut empty_view =
-                EmptyView::new("manage-empty", empty_title).icon(symbol_icon(Symbol::INVENTORY_2));
-            if total_in_cat == 0 {
-                empty_view = empty_view.primary_action(
-                    Button::filled(
-                        "manage-empty-import-btn",
-                        rust_i18n::t!("manage.import_action").into_owned(),
-                    )
-                    .size(ControlSize::Small)
-                    .leading_icon(symbol_icon(Symbol::UPLOAD))
-                    .on_activate(move |window, cx| on_import(window, cx)),
-                );
-                if has_game_dir {
-                    let adopt_btn: Option<(String, ManageActionFn)> = match self.category {
-                        ManageCategory::Skins => Some((
-                            rust_i18n::t!("manage.adopt_skins").into_owned(),
-                            Rc::clone(&self.callbacks.on_adopt_skins),
-                        )),
-                        ManageCategory::Sights => Some((
-                            rust_i18n::t!("manage.adopt_sights").into_owned(),
-                            Rc::clone(&self.callbacks.on_adopt_sights),
-                        )),
-                        ManageCategory::Sounds => Some((
-                            rust_i18n::t!("manage.adopt_sounds").into_owned(),
-                            Rc::clone(&self.callbacks.on_adopt_sounds),
-                        )),
-                        ManageCategory::Missions => Some((
-                            rust_i18n::t!("manage.adopt_missions").into_owned(),
-                            Rc::clone(&self.callbacks.on_adopt_missions),
-                        )),
-                        ManageCategory::Localization | ManageCategory::Hangars => None,
-                    };
-                    if let Some((label, on_adopt)) = adopt_btn {
-                        empty_view = empty_view.secondary_action(
-                            Button::tonal("manage-empty-adopt-btn", label)
-                                .size(ControlSize::Small)
-                                .leading_icon(symbol_icon(Symbol::FOLDER_OPEN))
-                                .on_activate(move |window, cx| on_adopt(window, cx)),
-                        );
-                    }
-                }
-            }
-
-            div()
-                .w_full()
-                .py(px(48.))
-                .child(empty_view)
-                .into_any_element()
-        } else {
-            match items {
-                ManageItems::Grid(cards) => {
-                    let cols = grid_cols;
-                    let weak_measure = cx.entity().downgrade();
-                    let prev_measured = self.measured_grid_width;
-                    let mut col = div()
-                        .w_full()
-                        .flex()
-                        .flex_col()
-                        .gap(px(GRID_CARD_GAP_PX))
-                        .on_children_prepainted(move |bounds, window, cx| {
-                            if let Some(first_row) = bounds.first() {
-                                let measured = f32::from(first_row.size.width);
-                                if measured > 120.0 && (measured - prev_measured).abs() > 1.0 {
-                                    let weak = weak_measure.clone();
-                                    window.defer(cx, move |_, cx| {
-                                        let _ = weak.update(cx, |view, cx| {
-                                            if (view.measured_grid_width - measured).abs() > 1.0 {
-                                                view.measured_grid_width = measured;
-                                                cx.notify();
-                                            }
-                                        });
-                                    });
-                                }
-                            }
-                        });
-                    let mut iter = cards.into_iter();
-                    loop {
-                        let mut row_cards = Vec::with_capacity(cols);
-                        for _ in 0..cols {
-                            if let Some(card) = iter.next() {
-                                row_cards.push(card);
-                            } else {
-                                break;
-                            }
-                        }
-                        if row_cards.is_empty() {
-                            break;
-                        }
-                        let missing = cols - row_cards.len();
-                        let mut row = div()
-                            .w_full()
-                            .flex()
-                            .items_stretch()
-                            .gap(px(GRID_CARD_GAP_PX));
-                        for card in row_cards {
-                            row = row.child(div().flex_1().min_w_0().child(card));
-                        }
-                        for _ in 0..missing {
-                            row = row.child(div().flex_1().min_w_0());
-                        }
-                        col = col.child(row);
-                    }
-                    col.into_any_element()
-                }
-                ManageItems::Sounds { enabled, disabled } => {
-                    let has_enabled = !enabled.is_empty();
-                    let has_disabled = !disabled.is_empty();
-                    let has_both = has_enabled && has_disabled;
-
-                    let row_bounds_for_prepaint = Rc::clone(&self.enabled_row_bounds);
-                    let row_bounds_for_move = Rc::clone(&self.enabled_row_bounds);
-                    let weak_move = cx.entity().downgrade();
-                    let weak_drop = cx.entity().downgrade();
-                    let snap_rev = snap.revision;
-                    let drop_playset_id = manage_playset_id.clone();
-
-                    div()
-                        .id("manage-sounds-list")
-                        .w_full()
-                        .flex()
-                        .flex_col()
-                        .gap(px(SOUND_ROW_GAP_PX))
-                        .when(has_enabled, |col| {
-                            let enabled_list = div()
-                                .w_full()
-                                .flex()
-                                .flex_col()
-                                .gap(px(SOUND_ROW_GAP_PX))
-                                .on_children_prepainted(move |bounds, _, _| {
-                                    *row_bounds_for_prepaint.borrow_mut() = bounds;
-                                })
-                                .id("sounds-enabled-list")
-                                .when(!is_read_only, |list| {
-                                    list.can_drop(|any, _, _| any.is::<DraggedSound>())
-                                        .on_drag_move::<DraggedSound>(move |event, window, cx| {
-                                            cx.set_active_drag_cursor_style(
-                                                CursorStyle::ClosedHand,
-                                                window,
-                                            );
-                                            let bounds = row_bounds_for_move.borrow();
-                                            let cursor_y = event.event.position.y;
-                                            let dragged_id = event.drag(cx).mod_id.clone();
-                                            let slot = resolve_sound_drag_slot(
-                                                &bounds,
-                                                cursor_y,
-                                                has_disabled,
-                                            );
-                                            drop(bounds);
-                                            let _ = weak_move.update(cx, |view, cx| {
-                                                view.handle_sound_drag_move(&dragged_id, slot, cx);
-                                            });
-                                        })
-                                        .on_drop::<DraggedSound>(move |_, window, cx| {
-                                            let _ = weak_drop.update(cx, |view, cx| {
-                                                view.finish_sound_drag(
-                                                    snap_rev,
-                                                    drop_playset_id.clone(),
-                                                    false,
-                                                    window,
-                                                    cx,
-                                                );
-                                            });
-                                        })
-                                })
-                                .children(enabled);
-                            col.child(enabled_list)
-                        })
-                        .when(has_both, |col| {
-                            col.child(
-                                div()
-                                    .id("sounds-enabled-disabled-divider")
-                                    .w_full()
-                                    .py(px(4.))
-                                    .child(Divider::horizontal()),
-                            )
-                        })
-                        .children(disabled)
-                        .into_any_element()
-                }
-            }
-        };
-
         let enabled_in_cat = match self.category {
             ManageCategory::Skins => snap.skins.enabled_count,
             ManageCategory::Sounds => snap.sounds.enabled_count,
@@ -5634,32 +5444,407 @@ impl Render for ManageView {
             ManageCategory::Hangars => snap.hangars.enabled_count,
             ManageCategory::Missions => snap.missions.enabled_count,
         };
-        let show_sound_stale_banner =
-            self.category == ManageCategory::Sounds && snap.sounds.stale_count > 0;
-        let stale_sound_count = snap.sounds.stale_count;
-        let secondary_filter_strip =
-            self.render_secondary_filter_strip(&available_tags, window, cx);
-        let bottom_pad = if self.multi_select_mode && supports_multi_select(self.category) {
-            px(88.)
+
+        let mut any_selected_delete_locked = false;
+
+        let main_workspace: AnyElement = if self.category == ManageCategory::Sounds {
+            let available_tags =
+                collect_unique_tags(snap.sounds.items.iter().flat_map(|i| i.record.tags.iter()));
+            if let Some(ref want) = self.tag_filter
+                && !available_tags.iter().any(|t| t.eq_ignore_ascii_case(want))
+            {
+                self.tag_filter = None;
+            }
+            let active_tag = self.tag_filter.as_deref();
+            let has_search = !search_query.is_empty();
+            let matches_str = |s: &str| s.to_lowercase().contains(&search_query);
+            let matches_tag = |tags: &[String]| -> bool {
+                match active_tag {
+                    Some(want) => tags.iter().any(|t| t.eq_ignore_ascii_case(want)),
+                    None => true,
+                }
+            };
+            let matches_search_tags =
+                |tags: &[String]| -> bool { tags.iter().any(|t| matches_str(t)) };
+
+            let active_ids: BTreeSet<&str> = if game_running && !is_locked {
+                active_snap
+                    .as_ref()
+                    .map(|asnap| {
+                        asnap
+                            .sounds
+                            .items
+                            .iter()
+                            .filter(|i| i.enabled)
+                            .map(|i| i.record.id.as_str())
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                BTreeSet::new()
+            };
+
+            let sound_matches = |item: &&SoundViewItem| -> bool {
+                (!favorites_only || item.record.favorite)
+                    && matches_tag(&item.record.tags)
+                    && (!has_search
+                        || matches_str(&item.record.display_name)
+                        || item.record.bank_files.iter().any(|b| matches_str(b))
+                        || matches_search_tags(&item.record.tags))
+            };
+            let enabled_items: Vec<&SoundViewItem> = snap
+                .sounds
+                .items
+                .iter()
+                .filter(|item| item.enabled && filter.matches(true) && sound_matches(item))
+                .collect();
+            let disabled_items: Vec<&SoundViewItem> = snap
+                .sounds
+                .items
+                .iter()
+                .filter(|item| !item.enabled && filter.matches(false) && sound_matches(item))
+                .collect();
+
+            let canonical_enabled_ids: Vec<String> = enabled_items
+                .iter()
+                .map(|item| item.record.id.clone())
+                .collect();
+
+            if let Some(ref preview) = self.drag_preview_order
+                && !same_id_set(preview, &canonical_enabled_ids)
+            {
+                self.clear_sound_drag();
+            }
+
+            let display_enabled_ids: Vec<String> =
+                if let Some(ref preview) = self.drag_preview_order {
+                    preview.clone()
+                } else if let Some((_, _, ref pending)) = self.pending_reorder
+                    && same_id_set(pending, &canonical_enabled_ids)
+                {
+                    pending.clone()
+                } else {
+                    canonical_enabled_ids.clone()
+                };
+
+            let mut visible_ids =
+                Vec::with_capacity(display_enabled_ids.len() + disabled_items.len());
+            visible_ids.extend(display_enabled_ids.iter().cloned());
+            visible_ids.extend(disabled_items.iter().map(|i| i.record.id.clone()));
+            self.last_visible_ids = visible_ids;
+
+            let enabled_by_id: HashMap<&str, &SoundViewItem> = enabled_items
+                .iter()
+                .map(|item| (item.record.id.as_str(), *item))
+                .collect();
+
+            let mut enabled_rows = Vec::with_capacity(display_enabled_ids.len());
+            let total_enabled = display_enabled_ids.len();
+            for (idx, id) in display_enabled_ids.iter().enumerate() {
+                if let Some(item) = enabled_by_id.get(id.as_str()) {
+                    let state = CardInteractionState {
+                        is_read_only,
+                        delete_disabled: is_read_only
+                            || (game_running && active_ids.contains(item.record.id.as_str())),
+                    };
+                    enabled_rows.push(self.render_sound_row(
+                        item,
+                        snap.revision,
+                        state,
+                        &canonical_enabled_ids,
+                        Some((idx, total_enabled)),
+                        window,
+                        cx,
+                    ));
+                }
+            }
+
+            let mut disabled_rows = Vec::with_capacity(disabled_items.len());
+            for item in disabled_items {
+                let state = CardInteractionState {
+                    is_read_only,
+                    delete_disabled: is_read_only
+                        || (game_running && active_ids.contains(item.record.id.as_str())),
+                };
+                disabled_rows.push(self.render_sound_row(
+                    item,
+                    snap.revision,
+                    state,
+                    &canonical_enabled_ids,
+                    None,
+                    window,
+                    cx,
+                ));
+            }
+
+            if enabled_rows.is_empty() {
+                self.enabled_row_bounds.borrow_mut().clear();
+            }
+
+            let total_in_cat = snap.sounds.total_count;
+            let is_empty = enabled_rows.is_empty() && disabled_rows.is_empty();
+            let content_area: AnyElement = if is_empty {
+                div()
+                    .w_full()
+                    .py(px(48.))
+                    .child(self.render_empty_view(total_in_cat, has_game_dir))
+                    .into_any_element()
+            } else {
+                let has_enabled = !enabled_rows.is_empty();
+                let has_disabled = !disabled_rows.is_empty();
+                let has_both = has_enabled && has_disabled;
+
+                let row_bounds_for_prepaint = Rc::clone(&self.enabled_row_bounds);
+                let row_bounds_for_move = Rc::clone(&self.enabled_row_bounds);
+                let weak_move = cx.entity().downgrade();
+                let weak_drop = cx.entity().downgrade();
+                let snap_rev = snap.revision;
+                let drop_playset_id = manage_playset_id.clone();
+
+                div()
+                    .id("manage-sounds-list")
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(SOUND_ROW_GAP_PX))
+                    .when(has_enabled, |col| {
+                        let enabled_list = div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(SOUND_ROW_GAP_PX))
+                            .on_children_prepainted(move |bounds, _, _| {
+                                *row_bounds_for_prepaint.borrow_mut() = bounds;
+                            })
+                            .id("sounds-enabled-list")
+                            .when(!is_read_only, |list| {
+                                list.can_drop(|any, _, _| any.is::<DraggedSound>())
+                                    .on_drag_move::<DraggedSound>(move |event, window, cx| {
+                                        cx.set_active_drag_cursor_style(
+                                            CursorStyle::ClosedHand,
+                                            window,
+                                        );
+                                        let bounds = row_bounds_for_move.borrow();
+                                        let cursor_y = event.event.position.y;
+                                        let dragged_id = event.drag(cx).mod_id.clone();
+                                        let slot = resolve_sound_drag_slot(
+                                            &bounds,
+                                            cursor_y,
+                                            has_disabled,
+                                        );
+                                        drop(bounds);
+                                        let _ = weak_move.update(cx, |view, cx| {
+                                            view.handle_sound_drag_move(&dragged_id, slot, cx);
+                                        });
+                                    })
+                                    .on_drop::<DraggedSound>(move |_, window, cx| {
+                                        let _ = weak_drop.update(cx, |view, cx| {
+                                            view.finish_sound_drag(
+                                                snap_rev,
+                                                drop_playset_id.clone(),
+                                                false,
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    })
+                            })
+                            .children(enabled_rows);
+                        col.child(enabled_list)
+                    })
+                    .when(has_both, |col| {
+                        col.child(
+                            div()
+                                .id("sounds-enabled-disabled-divider")
+                                .w_full()
+                                .py(px(4.))
+                                .child(Divider::horizontal()),
+                        )
+                    })
+                    .children(disabled_rows)
+                    .into_any_element()
+            };
+
+            let show_sound_stale_banner = snap.sounds.stale_count > 0;
+            let stale_sound_count = snap.sounds.stale_count;
+            let secondary_filter_strip =
+                self.render_secondary_filter_strip(&available_tags, window, cx);
+            let scroll_body = div()
+                .id("manage-cards-scroll")
+                .size_full()
+                .overflow_y_scroll()
+                .track_scroll(&self.scroll)
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(px(1120.))
+                        .mx_auto()
+                        .px(px(28.))
+                        .pt(px(14.))
+                        .pb(px(28.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(14.))
+                        .child(self.render_filter_bar(
+                            has_game_dir,
+                            total_in_cat,
+                            enabled_in_cat,
+                            window,
+                            cx,
+                        ))
+                        .when_some(secondary_filter_strip, |col, strip| col.child(strip))
+                        .when(show_sound_stale_banner, |col| {
+                            col.child(
+                                Banner::new(
+                                    "manage-sounds-stale-banner",
+                                    rust_i18n::t!(
+                                        "manage.sound_detail.stale_list_banner",
+                                        count = stale_sound_count
+                                    )
+                                    .into_owned(),
+                                )
+                                .tone(SemanticTone::Warning)
+                                .icon(symbol_icon(Symbol::HISTORY)),
+                            )
+                        })
+                        .child(content_area),
+                );
+
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .child(scroll_body)
+                .child(Scrollbar::vertical("manage-scrollbar", &self.scroll))
+                .into_any_element()
         } else {
-            px(28.)
-        };
-        let scroll_body = div()
-            .id("manage-cards-scroll")
-            .size_full()
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
-            .child(
+            let category = self.category;
+            let (filtered_count, available_tags) = {
+                let cache = self.ensure_grid_cache(&snap, manage_playset_id.clone(), search_query);
+                (cache.filtered_indices.len(), cache.available_tags.clone())
+            };
+            let total_in_cat = match category {
+                ManageCategory::Skins => snap.skins.total_count,
+                ManageCategory::Sights => snap.sights.total_count,
+                ManageCategory::Hangars => snap.hangars.total_count,
+                ManageCategory::Missions => snap.missions.total_count,
+                ManageCategory::Sounds | ManageCategory::Localization => 0,
+            };
+
+            let active_ids: Rc<BTreeSet<String>> = if game_running {
+                let set = match (category, active_snap.as_ref()) {
+                    (ManageCategory::Skins, Some(asnap)) => asnap
+                        .skins
+                        .items
+                        .iter()
+                        .filter(|i| i.enabled)
+                        .map(|i| i.record.id.clone())
+                        .collect(),
+                    (ManageCategory::Sights, Some(asnap)) => asnap
+                        .sights
+                        .items
+                        .iter()
+                        .filter(|i| i.enabled)
+                        .map(|i| i.record.id.clone())
+                        .collect(),
+                    (ManageCategory::Missions, Some(asnap)) => asnap
+                        .missions
+                        .items
+                        .iter()
+                        .filter(|i| i.enabled)
+                        .map(|i| i.record.id.clone())
+                        .collect(),
+                    _ => BTreeSet::new(),
+                };
+                Rc::new(set)
+            } else {
+                Rc::new(BTreeSet::new())
+            };
+            let active_hangar_id: Option<String> =
+                if game_running && !is_locked && category == ManageCategory::Hangars {
+                    active_snap
+                        .as_ref()
+                        .and_then(|asnap| asnap.hangars.active_hangar_id.clone())
+                } else {
+                    None
+                };
+
+            if !self.selected_ids.is_empty() && supports_multi_select(category) {
+                let valid_ids: BTreeSet<&str> = match category {
+                    ManageCategory::Skins => snap
+                        .skins
+                        .items
+                        .iter()
+                        .map(|i| i.record.id.as_str())
+                        .collect(),
+                    ManageCategory::Sights => snap
+                        .sights
+                        .items
+                        .iter()
+                        .map(|i| i.record.id.as_str())
+                        .collect(),
+                    ManageCategory::Missions => snap
+                        .missions
+                        .items
+                        .iter()
+                        .map(|i| i.record.id.as_str())
+                        .collect(),
+                    _ => BTreeSet::new(),
+                };
+                self.selected_ids
+                    .retain(|id| valid_ids.contains(id.as_str()));
+                any_selected_delete_locked = game_running
+                    && self
+                        .selected_ids
+                        .iter()
+                        .any(|id| active_ids.contains(id.as_str()));
+            }
+
+            let (grid_cols, grid_preview_height_px) = compute_grid_metrics(
+                self.measured_grid_width,
+                f32::from(window.viewport_size().width),
+            );
+            let card_inner_height_px = GRID_CARD_HEADER_HEIGHT_PX
+                + grid_preview_height_px
+                + GRID_CARD_INFO_HEIGHT_PX
+                + GRID_CARD_FOOTER_HEIGHT_PX;
+            let card_outer_height_px = card_inner_height_px + GRID_CARD_BORDER_PX;
+            let row_height_px = card_outer_height_px + GRID_CARD_GAP_PX;
+            let row_count = filtered_count.div_ceil(grid_cols);
+            self.clamp_grid_scroll(row_count, row_height_px);
+
+            let secondary_filter_strip =
+                self.render_secondary_filter_strip(&available_tags, window, cx);
+            let weak_measure = cx.entity().downgrade();
+            let prev_measured = self.measured_grid_width;
+            let pinned_header = div().w_full().flex_shrink_0().child(
                 div()
                     .w_full()
                     .max_w(px(1120.))
                     .mx_auto()
                     .px(px(28.))
                     .pt(px(14.))
-                    .pb(bottom_pad)
+                    .pb(px(14.))
                     .flex()
                     .flex_col()
                     .gap(px(14.))
+                    .on_children_prepainted(move |bounds, window, cx| {
+                        if let Some(first_child) = bounds.first() {
+                            let measured = f32::from(first_child.size.width);
+                            if measured > 120.0 && (measured - prev_measured).abs() > 1.0 {
+                                let weak = weak_measure.clone();
+                                window.defer(cx, move |_, cx| {
+                                    let _ = weak.update(cx, |view, cx| {
+                                        if (view.measured_grid_width - measured).abs() > 1.0 {
+                                            view.measured_grid_width = measured;
+                                            cx.notify();
+                                        }
+                                    });
+                                });
+                            }
+                        }
+                    })
                     .child(self.render_filter_bar(
                         has_game_dir,
                         total_in_cat,
@@ -5667,33 +5852,200 @@ impl Render for ManageView {
                         window,
                         cx,
                     ))
-                    .when_some(secondary_filter_strip, |col, strip| col.child(strip))
-                    .when(show_sound_stale_banner, |col| {
-                        col.child(
-                            Banner::new(
-                                "manage-sounds-stale-banner",
-                                rust_i18n::t!(
-                                    "manage.sound_detail.stale_list_banner",
-                                    count = stale_sound_count
-                                )
-                                .into_owned(),
-                            )
-                            .tone(SemanticTone::Warning)
-                            .icon(symbol_icon(Symbol::HISTORY)),
-                        )
-                    })
-                    .child(content_area),
+                    .when_some(secondary_filter_strip, |col, strip| col.child(strip)),
             );
+
+            let grid_viewport: AnyElement = if filtered_count == 0 {
+                div()
+                    .w_full()
+                    .max_w(px(1120.))
+                    .mx_auto()
+                    .px(px(28.))
+                    .py(px(48.))
+                    .child(self.render_empty_view(total_in_cat, has_game_dir))
+                    .into_any_element()
+            } else {
+                let snap_for_list = Rc::clone(&snap);
+                let active_ids_for_list = Rc::clone(&active_ids);
+                let active_hangar_for_list = active_hangar_id.clone();
+                let cols = grid_cols;
+                let preview_height_px = grid_preview_height_px;
+
+                uniform_list(
+                    "manage-cards-scroll",
+                    row_count,
+                    cx.processor(move |view, range: std::ops::Range<usize>, window, cx| {
+                        let Some(cache) = view.grid_cache.as_ref() else {
+                            return Vec::new();
+                        };
+                        let indices = &cache.filtered_indices;
+                        let mut rows = Vec::with_capacity(range.len());
+                        for row_ix in range {
+                            let start = row_ix * cols;
+                            if start >= indices.len() {
+                                break;
+                            }
+                            let end = (start + cols).min(indices.len());
+                            let mut row = div()
+                                .w_full()
+                                .max_w(px(1120.))
+                                .mx_auto()
+                                .px(px(28.))
+                                .h(px(card_outer_height_px))
+                                .flex()
+                                .items_stretch()
+                                .gap(px(GRID_CARD_GAP_PX));
+
+                            let mut rendered_in_row = 0usize;
+                            for &item_idx in &indices[start..end] {
+                                let card = match category {
+                                    ManageCategory::Skins => {
+                                        snap_for_list.skins.items.get(item_idx).map(|item| {
+                                            let state = CardInteractionState {
+                                                is_read_only,
+                                                delete_disabled: is_read_only
+                                                    || (game_running
+                                                        && active_ids_for_list
+                                                            .contains(item.record.id.as_str())),
+                                            };
+                                            view.render_skin_card(
+                                                item,
+                                                snap_for_list.revision,
+                                                state,
+                                                preview_height_px,
+                                                window,
+                                                cx,
+                                            )
+                                        })
+                                    }
+                                    ManageCategory::Sights => {
+                                        snap_for_list.sights.items.get(item_idx).map(|item| {
+                                            let state = CardInteractionState {
+                                                is_read_only,
+                                                delete_disabled: is_read_only
+                                                    || (game_running
+                                                        && active_ids_for_list
+                                                            .contains(item.record.id.as_str())),
+                                            };
+                                            view.render_sight_card(
+                                                item,
+                                                snap_for_list.revision,
+                                                &snap_for_list.overview.vehicle_names,
+                                                state,
+                                                preview_height_px,
+                                                window,
+                                                cx,
+                                            )
+                                        })
+                                    }
+                                    ManageCategory::Hangars => {
+                                        snap_for_list.hangars.items.get(item_idx).map(|item| {
+                                            let state = CardInteractionState {
+                                                is_read_only,
+                                                delete_disabled: is_read_only
+                                                    || (game_running
+                                                        && active_hangar_for_list.as_deref()
+                                                            == Some(item.record.id.as_str())),
+                                            };
+                                            view.render_hangar_card(
+                                                item,
+                                                snap_for_list.revision,
+                                                state,
+                                                preview_height_px,
+                                                window,
+                                                cx,
+                                            )
+                                        })
+                                    }
+                                    ManageCategory::Missions => {
+                                        snap_for_list.missions.items.get(item_idx).map(|item| {
+                                            let state = CardInteractionState {
+                                                is_read_only,
+                                                delete_disabled: is_read_only
+                                                    || (game_running
+                                                        && active_ids_for_list
+                                                            .contains(item.record.id.as_str())),
+                                            };
+                                            view.render_mission_card(
+                                                item,
+                                                snap_for_list.revision,
+                                                state,
+                                                preview_height_px,
+                                                window,
+                                                cx,
+                                            )
+                                        })
+                                    }
+                                    ManageCategory::Sounds | ManageCategory::Localization => None,
+                                };
+                                if let Some(card) = card {
+                                    row = row.child(div().flex_1().min_w_0().child(card));
+                                    rendered_in_row += 1;
+                                }
+                            }
+                            for _ in rendered_in_row..cols {
+                                row = row.child(div().flex_1().min_w_0());
+                            }
+                            rows.push(
+                                div()
+                                    .id(SharedString::from(format!("manage-grid-row-{row_ix}")))
+                                    .w_full()
+                                    .h(px(row_height_px))
+                                    .pb(px(GRID_CARD_GAP_PX))
+                                    .child(row),
+                            );
+                        }
+                        rows
+                    }),
+                )
+                .size_full()
+                .track_scroll(&self.grid_scroll)
+                .into_any_element()
+            };
+
+            let batch_bar =
+                (self.multi_select_mode && supports_multi_select(category)).then(|| {
+                    self.render_batch_action_bar(
+                        self.visible_ids(),
+                        is_read_only,
+                        any_selected_delete_locked,
+                        window,
+                        cx,
+                    )
+                });
+
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .flex_col()
+                .child(pinned_header)
+                .child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .child(grid_viewport)
+                        .child(Scrollbar::vertical("manage-scrollbar", &self.grid_scroll)),
+                )
+                .when_some(batch_bar, |container, bar| container.child(bar))
+                .into_any_element()
+        };
 
         let shared_meta_callbacks = self.make_detail_meta_callbacks(cx);
 
         let sight_detail_locked = game_running
             && self.sight_detail_session.as_ref().is_some_and(|sess| {
-                active_snap
-                    .sights
-                    .items
-                    .iter()
-                    .any(|item| item.enabled && item.record.id == sess.sight_id)
+                active_snap.as_ref().is_some_and(|asnap| {
+                    asnap
+                        .sights
+                        .items
+                        .iter()
+                        .any(|item| item.enabled && item.record.id == sess.sight_id)
+                })
             });
         let sight_meta_state = self.sight_detail_session.as_ref().and_then(|sess| {
             self.build_detail_meta_state(
@@ -5859,11 +6211,13 @@ impl Render for ManageView {
 
         let skin_detail_locked = game_running
             && self.skin_detail_session.as_ref().is_some_and(|sess| {
-                active_snap
-                    .skins
-                    .items
-                    .iter()
-                    .any(|item| item.enabled && item.record.id == sess.skin_id)
+                active_snap.as_ref().is_some_and(|asnap| {
+                    asnap
+                        .skins
+                        .items
+                        .iter()
+                        .any(|item| item.enabled && item.record.id == sess.skin_id)
+                })
             });
         let skin_meta_state = self.skin_detail_session.as_ref().and_then(|sess| {
             self.build_detail_meta_state(
@@ -5898,6 +6252,7 @@ impl Render for ManageView {
                         view.category = ManageCategory::Skins;
                         view.vehicle_filter = Some(vehicle_label);
                         view.scroll.set_offset(gpui::Point::default());
+                        view.reset_grid_scroll();
                         cx.notify();
                     });
                 })
@@ -5954,11 +6309,13 @@ impl Render for ManageView {
 
         let sound_detail_locked = game_running
             && self.sound_detail_session.as_ref().is_some_and(|sess| {
-                active_snap
-                    .sounds
-                    .items
-                    .iter()
-                    .any(|item| item.enabled && item.record.id == sess.sound_id)
+                active_snap.as_ref().is_some_and(|asnap| {
+                    asnap
+                        .sounds
+                        .items
+                        .iter()
+                        .any(|item| item.enabled && item.record.id == sess.sound_id)
+                })
             });
         let sound_meta_state = self.sound_detail_session.as_ref().and_then(|sess| {
             self.build_detail_meta_state(
@@ -6076,22 +6433,23 @@ impl Render for ManageView {
         );
 
         let resource_detail_locked = game_running
-            && self
-                .resource_detail_session
-                .as_ref()
-                .is_some_and(|sess| match sess.mod_kind() {
-                    ModKind::Hangar => active_snap
-                        .hangars
-                        .items
-                        .iter()
-                        .any(|i| i.enabled && i.record.id == sess.mod_id),
-                    ModKind::Mission => active_snap
-                        .missions
-                        .items
-                        .iter()
-                        .any(|i| i.enabled && i.record.id == sess.mod_id),
-                    _ => false,
-                });
+            && self.resource_detail_session.as_ref().is_some_and(|sess| {
+                active_snap
+                    .as_ref()
+                    .is_some_and(|asnap| match sess.mod_kind() {
+                        ModKind::Hangar => asnap
+                            .hangars
+                            .items
+                            .iter()
+                            .any(|i| i.enabled && i.record.id == sess.mod_id),
+                        ModKind::Mission => asnap
+                            .missions
+                            .items
+                            .iter()
+                            .any(|i| i.enabled && i.record.id == sess.mod_id),
+                        _ => false,
+                    })
+            });
         let resource_meta_state = self.resource_detail_session.as_ref().and_then(|sess| {
             self.build_detail_meta_state(
                 &snap,
@@ -6164,16 +6522,6 @@ impl Render for ManageView {
             cx,
         );
 
-        let batch_bar =
-            (self.multi_select_mode && supports_multi_select(self.category)).then(|| {
-                self.render_batch_action_bar(
-                    &visible_ids,
-                    is_read_only,
-                    any_selected_delete_locked,
-                    window,
-                    cx,
-                )
-            });
         let batch_delete_dialog = self.render_batch_delete_dialog(cx);
 
         let lightbox_overlay = self.lightbox_preview.as_ref().map(|(source, dims)| {
@@ -6276,17 +6624,8 @@ impl Render for ManageView {
             }))
             // Top bar: Left-aligned category switcher + Right-aligned Playset dropdown menu
             .child(top_bar)
-            // Scrollable cards area with native interactive Material 3 scrollbar
-            .child(
-                div()
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .child(scroll_body)
-                    .child(Scrollbar::vertical("manage-scrollbar", &self.scroll))
-                    .when_some(batch_bar, |container, bar| container.child(bar)),
-            )
+            // Scrollable cards area (virtualized uniform_list for grids; draggable list for Sounds)
+            .child(main_workspace)
             .child(sight_detail_sheet)
             .child(skin_detail_sheet)
             .child(sound_detail_sheet)
@@ -6480,27 +6819,29 @@ fn collect_unique_tags<'a>(iter: impl Iterator<Item = &'a String>) -> Vec<String
     by_lower.into_values().collect()
 }
 
-fn sort_records<'a, T>(
-    items: &mut [&'a T],
+/// Sorts `indices` into `items` using precomputed lowercase display-name keys
+/// (Schwartzian transform) so sorting `N` records performs `O(N)` allocations
+/// instead of `O(N log N)`.
+fn sort_filtered_indices<T>(
+    indices: &mut Vec<usize>,
+    items: &[T],
     order: SortOrder,
-    key: impl Fn(&'a T) -> (u64, &'a str, u64),
+    key: impl Fn(&T) -> (u64, &str, u64),
 ) {
-    items.sort_by(|a, b| {
-        let (imp_a, name_a, size_a) = key(a);
-        let (imp_b, name_b, size_b) = key(b);
-        match order {
-            SortOrder::ImportedDesc => imp_b
-                .cmp(&imp_a)
-                .then_with(|| name_a.to_lowercase().cmp(&name_b.to_lowercase())),
-            SortOrder::NameAsc => name_a
-                .to_lowercase()
-                .cmp(&name_b.to_lowercase())
-                .then_with(|| imp_b.cmp(&imp_a)),
-            SortOrder::SizeDesc => size_b
-                .cmp(&size_a)
-                .then_with(|| name_a.to_lowercase().cmp(&name_b.to_lowercase())),
-        }
+    let mut keyed: Vec<(usize, u64, String, u64)> = indices
+        .iter()
+        .map(|&idx| {
+            let (imported_at, name, byte_size) = key(&items[idx]);
+            (idx, imported_at, name.to_lowercase(), byte_size)
+        })
+        .collect();
+    keyed.sort_by(|a, b| match order {
+        SortOrder::ImportedDesc => b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)),
+        SortOrder::NameAsc => a.2.cmp(&b.2).then_with(|| b.1.cmp(&a.1)),
+        SortOrder::SizeDesc => b.3.cmp(&a.3).then_with(|| a.2.cmp(&b.2)),
     });
+    indices.clear();
+    indices.extend(keyed.into_iter().map(|(idx, _, _, _)| idx));
 }
 
 fn compute_grid_metrics(measured_width: f32, viewport_width: f32) -> (usize, f32) {
@@ -6525,5 +6866,65 @@ fn card_container_color(enabled: bool, window: &Window, cx: &App) -> gpui::Hsla 
         role_color(ColorRole::SurfaceContainerLow, window, cx)
     } else {
         role_color(ColorRole::SurfaceContainerLowest, window, cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sort_filtered_indices_matches_all_orders_and_tiebreakers() {
+        struct Entry {
+            imported_at: u64,
+            name: &'static str,
+            byte_size: u64,
+        }
+        let items = vec![
+            Entry {
+                imported_at: 100,
+                name: "zeta",
+                byte_size: 500,
+            },
+            Entry {
+                imported_at: 200,
+                name: "Alpha",
+                byte_size: 200,
+            },
+            Entry {
+                imported_at: 200,
+                name: "beta",
+                byte_size: 500,
+            },
+        ];
+
+        let mut by_imported = vec![0, 1, 2];
+        sort_filtered_indices(&mut by_imported, &items, SortOrder::ImportedDesc, |e| {
+            (e.imported_at, e.name, e.byte_size)
+        });
+        assert_eq!(by_imported, vec![1, 2, 0]);
+
+        let mut by_name = vec![0, 1, 2];
+        sort_filtered_indices(&mut by_name, &items, SortOrder::NameAsc, |e| {
+            (e.imported_at, e.name, e.byte_size)
+        });
+        assert_eq!(by_name, vec![1, 2, 0]);
+
+        let mut by_size = vec![0, 1, 2];
+        sort_filtered_indices(&mut by_size, &items, SortOrder::SizeDesc, |e| {
+            (e.imported_at, e.name, e.byte_size)
+        });
+        assert_eq!(by_size, vec![2, 0, 1]);
+    }
+
+    #[test]
+    fn compute_grid_metrics_switches_two_vs_three_cols() {
+        let (cols_narrow, h_narrow) = compute_grid_metrics(640.0, 900.0);
+        assert_eq!(cols_narrow, 2);
+        assert!(h_narrow > 350.0);
+
+        let (cols_wide, h_wide) = compute_grid_metrics(1064.0, 1400.0);
+        assert_eq!(cols_wide, 3);
+        assert!(h_wide > 400.0);
     }
 }

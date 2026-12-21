@@ -65,18 +65,28 @@ pub fn unix_timestamp_secs() -> u64 {
 
 /// Writes `bytes` atomically to `path` via a sibling `.tmp` file + `sync_all()` + rename.
 ///
-/// If `path` already exists before writing, its current bytes are atomically copied into
-/// `<path>.bak` first so a crash or corruption on the next write can still recover the
-/// last known good state.
+/// If `path` already exists before writing, `<path>.bak` is first pointed at the previous intact
+/// file so a crash or corruption on the next write can still recover the last known good state.
+/// On same-volume filesystems that support hardlinks (NTFS/POSIX), `.bak` is created via a 0-byte
+/// hardlink before `atomic_write_raw` atomically renames the new temp inode over `path`; if
+/// hardlinking is unavailable, it falls back to reading `path` and writing `.bak` atomically.
 pub fn atomic_write_with_backup(path: &Path, bytes: &[u8]) -> Result<(), ConfigError> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| ConfigError::io(parent, e))?;
     }
 
     if path.exists() {
-        let existing = fs::read(path).map_err(|e| ConfigError::io(path, e))?;
         let bak_path = backup_path_for(path);
-        atomic_write_raw(&bak_path, &existing)?;
+        let linked = (|| -> std::io::Result<()> {
+            if bak_path.symlink_metadata().is_ok() {
+                fs::remove_file(&bak_path)?;
+            }
+            fs::hard_link(path, &bak_path)
+        })();
+        if linked.is_err() {
+            let existing = fs::read(path).map_err(|e| ConfigError::io(path, e))?;
+            atomic_write_raw(&bak_path, &existing)?;
+        }
     }
 
     atomic_write_raw(path, bytes)

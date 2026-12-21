@@ -41,7 +41,7 @@ Get-FileHash .\WT-Wingman-0.1.0-windows-x64-setup.exe -Algorithm SHA256
 .\WT-Wingman-0.1.0-windows-x64-setup.exe /S /D=D:\Apps\WT-Wingman
 ```
 
-- **便携版 zip**：解压后直接运行 `wingman-app.exe`。程序同级附带空 `.portable` 标记文件，全部配置与数据保存在 `WT-Wingman\data` 内。
+- **便携版 zip**：解压后直接运行 `wt-wingman.exe`。程序同级附带空 `.portable` 标记文件，全部配置与数据保存在 `WT-Wingman\data` 内。
 
 > **提示**：若涂装与语音包体积较大，建议将 **受管资源库目录** 设置在与《战争雷霆》相同的磁盘分区，以启用零空间冗余的 NTFS 硬链接部署。
 
