@@ -291,6 +291,84 @@ pub fn patch_localization_blk_tables(
     Ok(current)
 }
 
+/// Standard ground vehicle class keys recognized by War Thunder inside `matchExpClass { ... }`
+/// when a custom sight `.blk` is deployed under `UserSights/all_tanks/`.
+pub const STANDARD_GROUND_MATCH_EXP_CLASSES: &[&str] = &[
+    "exp_tank",
+    "exp_heavy_tank",
+    "exp_tank_destroyer",
+    "exp_SPAA",
+];
+
+/// Ensures a UserSight `.blk` declares at least one enabled entry inside `matchExpClass { ... }`
+/// so War Thunder surfaces it under `UserSights/all_tanks/` across ground vehicles.
+///
+/// - If any `matchExpClass` block already enables at least one class or vehicle (`:b = yes`),
+///   returns `(source.to_owned(), false)` without modifying the text.
+/// - Otherwise losslessly populates the 4 standard ground classes (`exp_tank`, `exp_heavy_tank`,
+///   `exp_tank_destroyer`, `exp_SPAA`) into an existing `matchExpClass` block or appends a clean
+///   block at EOF, preserving comments, indentation, and line endings, and returns `(patched, true)`.
+pub fn ensure_sight_match_exp_class(source: &str) -> Result<(String, bool), BlkError> {
+    let doc = parse_blk(source)?;
+    let already_populated = doc.all_blocks_ci("matchExpClass").any(|block| {
+        block
+            .properties()
+            .any(|prop| prop.value.as_bool() == Some(true))
+    });
+    if already_populated {
+        return Ok((source.to_owned(), false));
+    }
+
+    let mut current = source.to_owned();
+    for class_key in STANDARD_GROUND_MATCH_EXP_CLASSES {
+        current = patch_block_bool(&current, "matchExpClass", class_key, true)?;
+    }
+    Ok((current, true))
+}
+
+/// Losslessly rewrites matching `to:t="..."` values inside `replace_tex` / `set_tex` blocks of a
+/// UserSkin `.blk` (for example fixing `.tga` ↔ `.dds` extension mismatches) while preserving all
+/// comments, formatting, and line endings.
+///
+/// Returns `(patched_source, replaced_count)`.
+pub fn patch_skin_texture_targets(
+    source: &str,
+    replacements: &[(String, String)],
+) -> Result<(String, usize), BlkError> {
+    if replacements.is_empty() {
+        return Ok((source.to_owned(), 0));
+    }
+
+    let doc = parse_blk(source)?;
+    let mut edits: Vec<(Span, String)> = Vec::new();
+
+    for block in doc.blocks() {
+        if !block.name.eq_ignore_ascii_case("replace_tex")
+            && !block.name.eq_ignore_ascii_case("set_tex")
+        {
+            continue;
+        }
+        for prop in block.all_properties_ci("to") {
+            let Some(current_val) = prop.value.as_str() else {
+                continue;
+            };
+            if let Some((_, next_val)) = replacements
+                .iter()
+                .find(|(old, _)| old.eq_ignore_ascii_case(current_val))
+            {
+                let escaped = escape_blk_string(next_val);
+                edits.push((prop.value_span, format!("\"{escaped}\"")));
+            }
+        }
+    }
+
+    let count = edits.len();
+    if count == 0 {
+        return Ok((source.to_owned(), 0));
+    }
+    Ok((apply_span_replacements(source, edits), count))
+}
+
 fn normalize_lang_entry(raw: &str) -> String {
     let normalized = raw.trim().replace('\\', "/");
     let stripped = normalized

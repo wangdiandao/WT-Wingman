@@ -14,28 +14,49 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::{
     Anchor, Animation, AnimationExt as _, AnyElement, App, AppContext as _, Bounds, Context,
     CursorStyle, ElementId, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    Pixels, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window, div,
-    px,
+    PathPromptOptions, Pixels, Render, ScrollHandle, SharedString, StatefulInteractiveElement,
+    Styled, Subscription, Window, div, px,
 };
 use gpui_material::theme::{ColorRole, CornerRole, LogicalEdges};
 use gpui_material::{
-    Button, ButtonGroup, ButtonGroupItem, ButtonGroupSelection, ButtonGroupWidth, ButtonVariant,
-    Card, CardColors, Chip, ControlSize, Divider, EmptyView, IconButton, MenuItem, Scrollbar,
-    SplitButton, Switch, Text, Tooltip,
+    Banner, Button, ButtonGroup, ButtonGroupItem, ButtonGroupSelection, ButtonGroupWidth,
+    ButtonVariant, Card, CardColors, Chip, ControlSize, DialogState, Divider, EmptyView,
+    IconButton, MenuItem, Scrollbar, SemanticTone, SplitButton, Switch, Text, TextField,
+    TextFieldEvent, TextFieldState, Tooltip,
 };
 use gpui_material_symbols::Symbol;
 use wingman_core::{
-    HangarViewItem, LocPackDiffPreview, MissionViewItem, ModKind, SightViewItem, SkinViewItem,
-    SoundViewItem,
+    HangarRecord, HangarViewItem, LocPackDiffPreview, MissionRecord, MissionViewItem, ModKind,
+    SightRecord, SightScope, SightViewItem, SkinViewItem, SoundViewItem,
 };
 
 use crate::components::playset_menu::{
     PlaysetMenuActions, PlaysetMenuOptions, render_playset_menu,
 };
+use crate::components::resource_detail_sheet::{
+    ResourceDetailCallbacks, ResourceDetailKind, ResourceDetailSession,
+    render_resource_detail_sheet,
+};
+use crate::components::sight_detail_sheet::{
+    SightDetailCallbacks, SightDetailSession, render_sight_detail_sheet,
+};
+use crate::components::skin_detail_sheet::{
+    SkinDetailCallbacks, SkinDetailSession, render_skin_detail_sheet,
+};
+use crate::components::sound_detail_sheet::{
+    SoundDetailCallbacks, SoundDetailSession, render_effective_banks_sheet,
+    render_sound_detail_sheet,
+};
 use crate::components::tonal_pill_with_id;
 use crate::features::localization::{LocToastFn, LocalizationCallbacks, LocalizationView};
 use crate::icons::symbol_icon;
-use crate::store::{AppStore, ManageCategory, StatusFilter, format_bytes};
+use crate::store::{
+    AppStore, ManageCategory, StatusFilter, fix_skin_extensions_on_core, format_bytes,
+    format_core_error, inspect_hangar_on_core, inspect_mission_on_core, inspect_sight_on_core,
+    inspect_skin_on_core, mark_sound_verified_on_core, patch_sight_match_exp_class_on_core,
+    rename_mod_on_core, set_skin_preview_on_core, set_sound_bank_disabled_on_core,
+    update_sight_targets_on_core,
+};
 use crate::theme::role_color;
 
 /// Inner height of every 2-column grid card (`102px` inner + `32px` padding + `2px` border = `136px` total).
@@ -66,6 +87,8 @@ pub type ReorderSoundFn = Rc<dyn Fn(String, String, usize, &mut Window, &mut App
 pub type RevealModFn = Rc<dyn Fn(ModKind, String, &mut Window, &mut App)>;
 /// Callback to request confirmation for deleting a mod (`kind`, `id`, `display_name`).
 pub type DeleteModFn = Rc<dyn Fn(ModKind, String, String, &mut Window, &mut App)>;
+/// Callback to show a transient floating snackbar message.
+pub type ManageToastFn = Rc<dyn Fn(SharedString, &mut Window, &mut App)>;
 
 /// Pure helper updating the live drag-reorder preview order of enabled sound IDs.
 ///
@@ -284,6 +307,12 @@ pub struct ManageCallbacks {
     pub on_import_folder: ManageActionFn,
     /// Scan `<WT_ROOT>/UserSkins/` and adopt unmanaged skins.
     pub on_adopt_skins: ManageActionFn,
+    /// Scan effective `UserSights/` and adopt unmanaged sights.
+    pub on_adopt_sights: ManageActionFn,
+    /// Scan `<WT_ROOT>/sound/mod/` and adopt unmanaged `.bank` files.
+    pub on_adopt_sounds: ManageActionFn,
+    /// Scan `<WT_ROOT>/UserMissions/` and adopt unmanaged missions.
+    pub on_adopt_missions: ManageActionFn,
     /// Toggle a mod in the active playset (`kind`, `id`, `display_name`, `next_enabled`).
     pub on_toggle_mod: ToggleModFn,
     /// Reorder an enabled sound mod to `target_index` (`id`, `display_name`, `target_index`).
@@ -292,7 +321,7 @@ pub struct ManageCallbacks {
     pub on_reveal_mod: RevealModFn,
     /// Request confirmation to delete a mod from library (`kind`, `id`, `display_name`).
     pub on_delete_mod: DeleteModFn,
-    /// Show a floating toast message.
+    /// Show a floating snackbar notification.
     pub on_toast: LocToastFn,
 }
 
@@ -329,6 +358,34 @@ pub struct ManageView {
     sound_slide_anims: HashMap<String, (f32, u64)>,
     /// Monotonic counter bumped on each live slot shift so GPUI mounts a fresh slide animation.
     sound_slide_gen: u64,
+
+    // Live search + shared inline rename field for whichever modal detail sheet is open
+    search_input: Entity<TextFieldState>,
+    detail_rename_input: Entity<TextFieldState>,
+
+    // Scoped docked Sight Detail SideSheet state (strictly owned by ManageView)
+    sight_detail_sheet: Entity<DialogState>,
+    sight_detail_scroll: ScrollHandle,
+    sight_detail_search_input: Entity<TextFieldState>,
+    sight_detail_session: Option<SightDetailSession>,
+
+    // Scoped floating Skin Detail SideSheet state
+    skin_detail_sheet: Entity<DialogState>,
+    skin_detail_scroll: ScrollHandle,
+    skin_detail_session: Option<SkinDetailSession>,
+
+    // Scoped floating Sound Detail & Effective `.bank` Map SideSheets
+    sound_detail_sheet: Entity<DialogState>,
+    sound_detail_scroll: ScrollHandle,
+    sound_detail_session: Option<SoundDetailSession>,
+    sound_effective_sheet: Entity<DialogState>,
+    sound_effective_scroll: ScrollHandle,
+
+    // Scoped floating Hangar / Mission Detail SideSheet state
+    resource_detail_sheet: Entity<DialogState>,
+    resource_detail_scroll: ScrollHandle,
+    resource_detail_session: Option<ResourceDetailSession>,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl ManageView {
@@ -341,6 +398,45 @@ impl ManageView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let search_input = cx.new(|cx| TextFieldState::new(window, cx));
+        let detail_rename_input = cx.new(|cx| TextFieldState::new(window, cx));
+        let sight_detail_sheet = cx.new(DialogState::new);
+        let sight_detail_search_input = cx.new(|cx| TextFieldState::new(window, cx));
+        let skin_detail_sheet = cx.new(DialogState::new);
+        let sound_detail_sheet = cx.new(DialogState::new);
+        let sound_effective_sheet = cx.new(DialogState::new);
+        let resource_detail_sheet = cx.new(DialogState::new);
+        let subscriptions = vec![
+            cx.subscribe_in(
+                &search_input,
+                window,
+                |this, _, event: &TextFieldEvent, _, cx| {
+                    if matches!(event, TextFieldEvent::Change) {
+                        this.clear_sound_drag();
+                        cx.notify();
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                &detail_rename_input,
+                window,
+                |_this, _, event: &TextFieldEvent, _, cx| {
+                    if matches!(event, TextFieldEvent::Change) {
+                        cx.notify();
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                &sight_detail_search_input,
+                window,
+                |_this, _, event: &TextFieldEvent, _, cx| {
+                    if matches!(event, TextFieldEvent::Change) {
+                        cx.notify();
+                    }
+                },
+            ),
+        ];
+
         let loc_callbacks = LocalizationCallbacks {
             on_import_files: Rc::clone(&callbacks.on_import_files),
             on_import_folder: Rc::clone(&callbacks.on_import_folder),
@@ -368,7 +464,883 @@ impl ManageView {
             enabled_row_bounds: Rc::new(RefCell::new(Vec::new())),
             sound_slide_anims: HashMap::new(),
             sound_slide_gen: 0,
+            search_input,
+            detail_rename_input,
+            sight_detail_sheet,
+            sight_detail_scroll: ScrollHandle::new(),
+            sight_detail_search_input,
+            sight_detail_session: None,
+            skin_detail_sheet,
+            skin_detail_scroll: ScrollHandle::new(),
+            skin_detail_session: None,
+            sound_detail_sheet,
+            sound_detail_scroll: ScrollHandle::new(),
+            sound_detail_session: None,
+            sound_effective_sheet,
+            sound_effective_scroll: ScrollHandle::new(),
+            resource_detail_sheet,
+            resource_detail_scroll: ScrollHandle::new(),
+            resource_detail_session: None,
+            _subscriptions: subscriptions,
         }
+    }
+
+    fn close_all_detail_sheets(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sight_detail_session = None;
+        self.skin_detail_session = None;
+        self.sound_detail_session = None;
+        self.resource_detail_session = None;
+        self.sight_detail_sheet.update(cx, |d, cx| {
+            if d.is_open() {
+                d.close(window, cx);
+            }
+        });
+        self.skin_detail_sheet.update(cx, |d, cx| {
+            if d.is_open() {
+                d.close(window, cx);
+            }
+        });
+        self.sound_detail_sheet.update(cx, |d, cx| {
+            if d.is_open() {
+                d.close(window, cx);
+            }
+        });
+        self.sound_effective_sheet.update(cx, |d, cx| {
+            if d.is_open() {
+                d.close(window, cx);
+            }
+        });
+        self.resource_detail_sheet.update(cx, |d, cx| {
+            if d.is_open() {
+                d.close(window, cx);
+            }
+        });
+    }
+
+    fn open_sight_detail(
+        &mut self,
+        record: SightRecord,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let core = self.store.read(cx).core_handle();
+        let on_toast = Rc::clone(&self.callbacks.on_toast);
+        let sight_id = record.id.clone();
+
+        cx.spawn_in(window, async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { inspect_sight_on_core(&core, &sight_id) })
+                .await;
+
+            let _ = weak.update_in(cx, |view, window, cx| match res {
+                Ok(details) => {
+                    view.close_all_detail_sheets(window, cx);
+                    let session = SightDetailSession::from_record(&record, details);
+                    let init_name = session.display_name.clone();
+                    view.detail_rename_input.update(cx, |input, cx| {
+                        input.set_value(init_name, window, cx);
+                    });
+                    view.sight_detail_search_input.update(cx, |input, cx| {
+                        input.set_value("", window, cx);
+                    });
+                    view.sight_detail_session = Some(session);
+                    view.sight_detail_sheet
+                        .update(cx, |d, cx| d.open(window, cx));
+                    cx.notify();
+                }
+                Err(err) => {
+                    on_toast(format_core_error(&err).into(), window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn apply_sight_targets_change(
+        &mut self,
+        next_targets: Option<Vec<String>>,
+        clear_search: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(sess) = self.sight_detail_session.as_mut() else {
+            return;
+        };
+        if sess.saving {
+            return;
+        }
+        let sight_id = sess.sight_id.clone();
+        let auto_patch_all_tanks = !sess.details.has_subdir_layout
+            && next_targets
+                .as_ref()
+                .is_some_and(|list| list.iter().any(|t| t.eq_ignore_ascii_case("all_tanks")));
+        sess.saving = true;
+        if clear_search {
+            self.sight_detail_search_input.update(cx, |input, cx| {
+                input.set_value("", window, cx);
+            });
+        }
+        cx.notify();
+
+        let core = self.store.read(cx).core_handle();
+        let store = self.store.clone();
+        let on_toast = Rc::clone(&self.callbacks.on_toast);
+        let targets_for_bg = next_targets.clone();
+
+        cx.spawn_in(window, async move |weak, cx| {
+            let (res, snap) = cx
+                .background_executor()
+                .spawn(async move {
+                    update_sight_targets_on_core(
+                        &core,
+                        &sight_id,
+                        targets_for_bg,
+                        auto_patch_all_tanks,
+                    )
+                })
+                .await;
+
+            let _ = weak.update_in(cx, |view, window, cx| {
+                store.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+                match res {
+                    Ok(_) => {
+                        if let Some(s) = view.sight_detail_session.as_mut() {
+                            s.saving = false;
+                            s.applied_targets = next_targets;
+                            if auto_patch_all_tanks {
+                                s.details.missing_match_exp_class_count = 0;
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(s) = view.sight_detail_session.as_mut() {
+                            s.saving = false;
+                        }
+                        on_toast(format_core_error(&err).into(), window, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn add_sight_target(&mut self, target_id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(sess) = self.sight_detail_session.as_ref() else {
+            return;
+        };
+        if sess.saving {
+            return;
+        }
+        let next = match &sess.applied_targets {
+            None => vec![target_id],
+            Some(existing) => {
+                let mut list = existing.clone();
+                if !list.iter().any(|t| t.eq_ignore_ascii_case(&target_id)) {
+                    list.push(target_id);
+                }
+                list
+            }
+        };
+        self.apply_sight_targets_change(Some(next), true, window, cx);
+    }
+
+    fn remove_sight_target(
+        &mut self,
+        target_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(sess) = self.sight_detail_session.as_ref() else {
+            return;
+        };
+        if sess.saving {
+            return;
+        }
+        let Some(existing) = &sess.applied_targets else {
+            return;
+        };
+        let next: Vec<String> = existing
+            .iter()
+            .filter(|t| !t.eq_ignore_ascii_case(&target_id))
+            .cloned()
+            .collect();
+        self.apply_sight_targets_change(Some(next), false, window, cx);
+    }
+
+    fn patch_sight_detail_match(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(sess) = self.sight_detail_session.as_mut() else {
+            return;
+        };
+        if sess.saving || sess.details.has_subdir_layout {
+            return;
+        }
+        let sight_id = sess.sight_id.clone();
+        sess.saving = true;
+        cx.notify();
+
+        let core = self.store.read(cx).core_handle();
+        let store = self.store.clone();
+        let on_toast = Rc::clone(&self.callbacks.on_toast);
+
+        cx.spawn_in(window, async move |weak, cx| {
+            let (res, snap) = cx
+                .background_executor()
+                .spawn(async move { patch_sight_match_exp_class_on_core(&core, &sight_id) })
+                .await;
+
+            let _ = weak.update_in(cx, |view, window, cx| {
+                store.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+                match res {
+                    Ok((patch_report, _)) => {
+                        if let Some(s) = view.sight_detail_session.as_mut() {
+                            s.saving = false;
+                            s.byte_size = patch_report.total_bytes;
+                            s.details.missing_match_exp_class_count = 0;
+                        }
+                        let msg = if patch_report.patched_files > 0 {
+                            rust_i18n::t!(
+                                "manage.sight_detail.patched_toast",
+                                count = patch_report.patched_files
+                            )
+                            .into_owned()
+                        } else {
+                            rust_i18n::t!("manage.sight_detail.already_valid_toast").into_owned()
+                        };
+                        on_toast(msg.into(), window, cx);
+                    }
+                    Err(err) => {
+                        if let Some(s) = view.sight_detail_session.as_mut() {
+                            s.saving = false;
+                        }
+                        on_toast(format_core_error(&err).into(), window, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn rename_sight_detail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let new_name = self.detail_rename_input.read(cx).value().trim().to_owned();
+        if new_name.is_empty() {
+            return;
+        }
+        let Some(sess) = self.sight_detail_session.as_mut() else {
+            return;
+        };
+        if sess.renaming || sess.saving || new_name == sess.display_name {
+            return;
+        }
+        let sight_id = sess.sight_id.clone();
+        sess.renaming = true;
+        cx.notify();
+
+        let core = self.store.read(cx).core_handle();
+        let store = self.store.clone();
+        let on_toast = Rc::clone(&self.callbacks.on_toast);
+        let name_for_bg = new_name.clone();
+
+        cx.spawn_in(window, async move |weak, cx| {
+            let (res, snap) =
+                cx.background_executor()
+                    .spawn(async move {
+                        rename_mod_on_core(&core, ModKind::Sight, &sight_id, &name_for_bg)
+                    })
+                    .await;
+
+            let _ = weak.update_in(cx, |view, window, cx| {
+                store.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+                match res {
+                    Ok(_) => {
+                        if let Some(s) = view.sight_detail_session.as_mut() {
+                            s.renaming = false;
+                            s.display_name = new_name.clone();
+                        }
+                        on_toast(
+                            rust_i18n::t!("manage.renamed_toast", name = new_name)
+                                .into_owned()
+                                .into(),
+                            window,
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        if let Some(s) = view.sight_detail_session.as_mut() {
+                            s.renaming = false;
+                        }
+                        on_toast(format_core_error(&err).into(), window, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn open_skin_detail(
+        &mut self,
+        item: SkinViewItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let core = self.store.read(cx).core_handle();
+        let on_toast = Rc::clone(&self.callbacks.on_toast);
+        let skin_id = item.record.id.clone();
+
+        cx.spawn_in(window, async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { inspect_skin_on_core(&core, &skin_id) })
+                .await;
+
+            let _ = weak.update_in(cx, |view, window, cx| match res {
+                Ok(details) => {
+                    view.close_all_detail_sheets(window, cx);
+                    let session = SkinDetailSession::from_item(&item, details);
+                    let init_name = session.display_name.clone();
+                    view.detail_rename_input.update(cx, |input, cx| {
+                        input.set_value(init_name, window, cx);
+                    });
+                    view.skin_detail_session = Some(session);
+                    view.skin_detail_sheet
+                        .update(cx, |d, cx| d.open(window, cx));
+                    cx.notify();
+                }
+                Err(err) => {
+                    on_toast(format_core_error(&err).into(), window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn rename_skin_detail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let new_name = self.detail_rename_input.read(cx).value().trim().to_owned();
+        if new_name.is_empty() {
+            return;
+        }
+        let Some(sess) = self.skin_detail_session.as_mut() else {
+            return;
+        };
+        if sess.renaming || sess.saving || new_name == sess.display_name {
+            return;
+        }
+        let skin_id = sess.skin_id.clone();
+        sess.renaming = true;
+        cx.notify();
+
+        let core = self.store.read(cx).core_handle();
+        let store = self.store.clone();
+        let on_toast = Rc::clone(&self.callbacks.on_toast);
+        let name_for_bg = new_name.clone();
+        let id_for_inspect = skin_id.clone();
+
+        cx.spawn_in(window, async move |weak, cx| {
+            let (res, snap, refreshed_details) = cx
+                .background_executor()
+                .spawn(async move {
+                    let (r, snap) =
+                        rename_mod_on_core(&core, ModKind::Skin, &skin_id, &name_for_bg);
+                    let details = if r.is_ok() {
+                        inspect_skin_on_core(&core, &id_for_inspect).ok()
+                    } else {
+                        None
+                    };
+                    (r, snap, details)
+                })
+                .await;
+
+            let _ = weak.update_in(cx, |view, window, cx| {
+                store.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+                match res {
+                    Ok(_) => {
+                        if let Some(s) = view.skin_detail_session.as_mut() {
+                            s.renaming = false;
+                            s.display_name = new_name.clone();
+                            if let Some(det) = refreshed_details {
+                                s.details = det;
+                            }
+                        }
+                        on_toast(
+                            rust_i18n::t!("manage.renamed_toast", name = new_name)
+                                .into_owned()
+                                .into(),
+                            window,
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        if let Some(s) = view.skin_detail_session.as_mut() {
+                            s.renaming = false;
+                        }
+                        on_toast(format_core_error(&err).into(), window, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn fix_skin_detail_extensions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(sess) = self.skin_detail_session.as_mut() else {
+            return;
+        };
+        if sess.saving {
+            return;
+        }
+        let skin_id = sess.skin_id.clone();
+        sess.saving = true;
+        cx.notify();
+
+        let core = self.store.read(cx).core_handle();
+        let store = self.store.clone();
+        let on_toast = Rc::clone(&self.callbacks.on_toast);
+        let id_for_inspect = skin_id.clone();
+
+        cx.spawn_in(window, async move |weak, cx| {
+            let (res, snap, refreshed_details) = cx
+                .background_executor()
+                .spawn(async move {
+                    let (r, snap) = fix_skin_extensions_on_core(&core, &skin_id);
+                    let details = if r.is_ok() {
+                        inspect_skin_on_core(&core, &id_for_inspect).ok()
+                    } else {
+                        None
+                    };
+                    (r, snap, details)
+                })
+                .await;
+
+            let _ = weak.update_in(cx, |view, window, cx| {
+                store.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+                match res {
+                    Ok((fix_report, _)) => {
+                        if let Some(s) = view.skin_detail_session.as_mut() {
+                            s.saving = false;
+                            s.byte_size = fix_report.total_bytes;
+                            if let Some(det) = refreshed_details {
+                                s.details = det;
+                            }
+                        }
+                        on_toast(
+                            rust_i18n::t!(
+                                "manage.skin_detail.fixed_toast",
+                                count = fix_report.fixed_entries
+                            )
+                            .into_owned()
+                            .into(),
+                            window,
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        if let Some(s) = view.skin_detail_session.as_mut() {
+                            s.saving = false;
+                        }
+                        on_toast(format_core_error(&err).into(), window, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn pick_skin_detail_cover(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(sess) = self.skin_detail_session.as_ref() else {
+            return;
+        };
+        if sess.saving {
+            return;
+        }
+        let skin_id = sess.skin_id.clone();
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(
+                rust_i18n::t!("manage.skin_detail.pick_cover_prompt")
+                    .into_owned()
+                    .into(),
+            ),
+        });
+        let core = self.store.read(cx).core_handle();
+        let store = self.store.clone();
+        let on_toast = Rc::clone(&self.callbacks.on_toast);
+
+        cx.spawn_in(window, async move |weak, cx| {
+            let Ok(Ok(Some(mut paths))) = rx.await else {
+                return;
+            };
+            let Some(img_path) = paths.pop() else {
+                return;
+            };
+            let (res, snap) = cx
+                .background_executor()
+                .spawn(async move { set_skin_preview_on_core(&core, &skin_id, &img_path) })
+                .await;
+
+            let _ = weak.update_in(cx, |view, window, cx| {
+                store.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+                match res {
+                    Ok(saved_path) => {
+                        if let Some(s) = view.skin_detail_session.as_mut() {
+                            s.details.preview_image = Some(saved_path);
+                        }
+                        on_toast(
+                            rust_i18n::t!("manage.skin_detail.cover_saved_toast")
+                                .into_owned()
+                                .into(),
+                            window,
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        on_toast(format_core_error(&err).into(), window, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn open_sound_detail(
+        &mut self,
+        item: &SoundViewItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_all_detail_sheets(window, cx);
+        let init_name = item.record.display_name.clone();
+        self.detail_rename_input.update(cx, |input, cx| {
+            input.set_value(init_name, window, cx);
+        });
+        self.sound_detail_session = Some(SoundDetailSession {
+            sound_id: item.record.id.clone(),
+            renaming: false,
+            saving: false,
+        });
+        self.sound_detail_sheet
+            .update(cx, |d, cx| d.open(window, cx));
+        cx.notify();
+    }
+
+    fn rename_sound_detail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let new_name = self.detail_rename_input.read(cx).value().trim().to_owned();
+        if new_name.is_empty() {
+            return;
+        }
+        let Some(sess) = self.sound_detail_session.as_mut() else {
+            return;
+        };
+        if sess.renaming || sess.saving {
+            return;
+        }
+        let sound_id = sess.sound_id.clone();
+        sess.renaming = true;
+        cx.notify();
+
+        let core = self.store.read(cx).core_handle();
+        let store = self.store.clone();
+        let on_toast = Rc::clone(&self.callbacks.on_toast);
+        let name_for_bg = new_name.clone();
+
+        cx.spawn_in(window, async move |weak, cx| {
+            let (res, snap) =
+                cx.background_executor()
+                    .spawn(async move {
+                        rename_mod_on_core(&core, ModKind::Sound, &sound_id, &name_for_bg)
+                    })
+                    .await;
+
+            let _ = weak.update_in(cx, |view, window, cx| {
+                store.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+                if let Some(s) = view.sound_detail_session.as_mut() {
+                    s.renaming = false;
+                }
+                match res {
+                    Ok(_) => on_toast(
+                        rust_i18n::t!("manage.renamed_toast", name = new_name)
+                            .into_owned()
+                            .into(),
+                        window,
+                        cx,
+                    ),
+                    Err(err) => on_toast(format_core_error(&err).into(), window, cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn toggle_sound_detail_bank(
+        &mut self,
+        bank_name: String,
+        disabled: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (core, target_playset_id) = {
+            let s = self.store.read(cx);
+            (s.core_handle(), s.manage_playset_id().map(str::to_owned))
+        };
+        let Some(playset_id) = target_playset_id else {
+            return;
+        };
+        let Some(sess) = self.sound_detail_session.as_mut() else {
+            return;
+        };
+        if sess.saving {
+            return;
+        }
+        let sound_id = sess.sound_id.clone();
+        sess.saving = true;
+        cx.notify();
+
+        let store = self.store.clone();
+        let on_toast = Rc::clone(&self.callbacks.on_toast);
+        let bank_for_bg = bank_name.clone();
+
+        cx.spawn_in(window, async move |weak, cx| {
+            let (res, snap) = cx
+                .background_executor()
+                .spawn(async move {
+                    set_sound_bank_disabled_on_core(
+                        &core,
+                        &playset_id,
+                        &sound_id,
+                        &bank_for_bg,
+                        disabled,
+                    )
+                })
+                .await;
+
+            let _ = weak.update_in(cx, |view, window, cx| {
+                store.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+                if let Some(s) = view.sound_detail_session.as_mut() {
+                    s.saving = false;
+                }
+                match res {
+                    Ok(_) => {
+                        let msg = if disabled {
+                            rust_i18n::t!("manage.sound_detail.bank_toggled_off", bank = bank_name)
+                                .into_owned()
+                        } else {
+                            rust_i18n::t!("manage.sound_detail.bank_toggled_on", bank = bank_name)
+                                .into_owned()
+                        };
+                        on_toast(msg.into(), window, cx);
+                    }
+                    Err(err) => on_toast(format_core_error(&err).into(), window, cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn mark_sound_detail_verified(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(sess) = self.sound_detail_session.as_mut() else {
+            return;
+        };
+        if sess.saving {
+            return;
+        }
+        let sound_id = sess.sound_id.clone();
+        let display_name = self
+            .store
+            .read(cx)
+            .manage_snapshot()
+            .sounds
+            .items
+            .iter()
+            .find(|i| i.record.id == sound_id)
+            .map(|i| i.record.display_name.clone())
+            .unwrap_or_default();
+        sess.saving = true;
+        cx.notify();
+
+        let core = self.store.read(cx).core_handle();
+        let store = self.store.clone();
+        let on_toast = Rc::clone(&self.callbacks.on_toast);
+
+        cx.spawn_in(window, async move |weak, cx| {
+            let (res, snap) = cx
+                .background_executor()
+                .spawn(async move { mark_sound_verified_on_core(&core, &sound_id) })
+                .await;
+
+            let _ = weak.update_in(cx, |view, window, cx| {
+                store.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+                if let Some(s) = view.sound_detail_session.as_mut() {
+                    s.saving = false;
+                }
+                match res {
+                    Ok(()) => on_toast(
+                        rust_i18n::t!("manage.sound_detail.verified_toast", name = display_name)
+                            .into_owned()
+                            .into(),
+                        window,
+                        cx,
+                    ),
+                    Err(err) => on_toast(format_core_error(&err).into(), window, cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn open_hangar_detail(
+        &mut self,
+        record: HangarRecord,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (core, playset_id) = {
+            let s = self.store.read(cx);
+            (s.core_handle(), s.manage_playset_id().map(str::to_owned))
+        };
+        let on_toast = Rc::clone(&self.callbacks.on_toast);
+        let hangar_id = record.id.clone();
+
+        cx.spawn_in(window, async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(
+                    async move { inspect_hangar_on_core(&core, &hangar_id, playset_id.as_deref()) },
+                )
+                .await;
+
+            let _ = weak.update_in(cx, |view, window, cx| match res {
+                Ok(details) => {
+                    view.close_all_detail_sheets(window, cx);
+                    let init_name = record.display_name.clone();
+                    view.detail_rename_input.update(cx, |input, cx| {
+                        input.set_value(init_name, window, cx);
+                    });
+                    view.resource_detail_session = Some(ResourceDetailSession {
+                        mod_id: record.id,
+                        display_name: record.display_name,
+                        byte_size: record.byte_size,
+                        kind: ResourceDetailKind::Hangar(details),
+                        saving: false,
+                    });
+                    view.resource_detail_sheet
+                        .update(cx, |d, cx| d.open(window, cx));
+                    cx.notify();
+                }
+                Err(err) => on_toast(format_core_error(&err).into(), window, cx),
+            });
+        })
+        .detach();
+    }
+
+    fn open_mission_detail(
+        &mut self,
+        record: MissionRecord,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (core, playset_id) = {
+            let s = self.store.read(cx);
+            (s.core_handle(), s.manage_playset_id().map(str::to_owned))
+        };
+        let on_toast = Rc::clone(&self.callbacks.on_toast);
+        let mission_id = record.id.clone();
+
+        cx.spawn_in(window, async move |weak, cx| {
+            let res =
+                cx.background_executor()
+                    .spawn(async move {
+                        inspect_mission_on_core(&core, &mission_id, playset_id.as_deref())
+                    })
+                    .await;
+
+            let _ = weak.update_in(cx, |view, window, cx| match res {
+                Ok(details) => {
+                    view.close_all_detail_sheets(window, cx);
+                    let init_name = record.display_name.clone();
+                    view.detail_rename_input.update(cx, |input, cx| {
+                        input.set_value(init_name, window, cx);
+                    });
+                    view.resource_detail_session = Some(ResourceDetailSession {
+                        mod_id: record.id,
+                        display_name: record.display_name,
+                        byte_size: record.byte_size,
+                        kind: ResourceDetailKind::Mission(details),
+                        saving: false,
+                    });
+                    view.resource_detail_sheet
+                        .update(cx, |d, cx| d.open(window, cx));
+                    cx.notify();
+                }
+                Err(err) => on_toast(format_core_error(&err).into(), window, cx),
+            });
+        })
+        .detach();
+    }
+
+    fn rename_resource_detail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let new_name = self.detail_rename_input.read(cx).value().trim().to_owned();
+        if new_name.is_empty() {
+            return;
+        }
+        let Some(sess) = self.resource_detail_session.as_mut() else {
+            return;
+        };
+        if sess.saving || new_name == sess.display_name {
+            return;
+        }
+        let mod_id = sess.mod_id.clone();
+        let kind = sess.mod_kind();
+        sess.saving = true;
+        cx.notify();
+
+        let core = self.store.read(cx).core_handle();
+        let store = self.store.clone();
+        let on_toast = Rc::clone(&self.callbacks.on_toast);
+        let name_for_bg = new_name.clone();
+
+        cx.spawn_in(window, async move |weak, cx| {
+            let (res, snap) = cx
+                .background_executor()
+                .spawn(async move { rename_mod_on_core(&core, kind, &mod_id, &name_for_bg) })
+                .await;
+
+            let _ = weak.update_in(cx, |view, window, cx| {
+                store.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+                match res {
+                    Ok(_) => {
+                        if let Some(s) = view.resource_detail_session.as_mut() {
+                            s.saving = false;
+                            s.display_name = new_name.clone();
+                        }
+                        on_toast(
+                            rust_i18n::t!("manage.renamed_toast", name = new_name)
+                                .into_owned()
+                                .into(),
+                            window,
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        if let Some(s) = view.resource_detail_session.as_mut() {
+                            s.saving = false;
+                        }
+                        on_toast(format_core_error(&err).into(), window, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Opens the full-width Import Pack Diff Review workspace inside the Localization view.
@@ -584,7 +1556,7 @@ impl ManageView {
             ButtonGroupSelection::SingleRequired,
             [SharedString::from(self.category.as_id())],
         )
-        .on_change(move |selection, _, cx| {
+        .on_change(move |selection, window, cx| {
             if let Some(first) = selection.into_iter().next()
                 && let Some(next) = ManageCategory::from_id(first.as_ref())
             {
@@ -592,6 +1564,9 @@ impl ManageView {
                     if view.category != next {
                         view.category = next;
                         view.filter = StatusFilter::All;
+                        view.search_input.update(cx, |input, cx| {
+                            input.set_value("", window, cx);
+                        });
                         view.clear_sound_drag();
                         view.pending_reorder = None;
                         cx.notify();
@@ -613,11 +1588,11 @@ impl ManageView {
         let weak_all = cx.entity().downgrade();
         let weak_on = cx.entity().downgrade();
         let weak_off = cx.entity().downgrade();
+        let weak_map = cx.entity().downgrade();
 
         let on_files_primary = Rc::clone(&self.callbacks.on_import_files);
         let on_files_menu = Rc::clone(&self.callbacks.on_import_files);
         let on_folder_menu = Rc::clone(&self.callbacks.on_import_folder);
-        let on_adopt_menu = Rc::clone(&self.callbacks.on_adopt_skins);
 
         let mut import_menu_items = vec![
             MenuItem::new(
@@ -634,28 +1609,54 @@ impl ManageView {
             .on_activate(move |window, cx| on_folder_menu(window, cx)),
         ];
 
-        if self.category == ManageCategory::Skins && has_game_dir {
-            import_menu_items.push(MenuItem::divider("manage-import-divider"));
-            import_menu_items.push(
-                MenuItem::new(
+        if has_game_dir {
+            let adopt_entry: Option<(&'static str, String, ManageActionFn)> = match self.category {
+                ManageCategory::Skins => Some((
                     "manage-adopt-skins",
                     rust_i18n::t!("manage.adopt_skins").into_owned(),
-                )
-                .leading(|| symbol_icon(Symbol::FOLDER_OPEN).size(px(18.)))
-                .on_activate(move |window, cx| on_adopt_menu(window, cx)),
-            );
+                    Rc::clone(&self.callbacks.on_adopt_skins),
+                )),
+                ManageCategory::Sights => Some((
+                    "manage-adopt-sights",
+                    rust_i18n::t!("manage.adopt_sights").into_owned(),
+                    Rc::clone(&self.callbacks.on_adopt_sights),
+                )),
+                ManageCategory::Sounds => Some((
+                    "manage-adopt-sounds",
+                    rust_i18n::t!("manage.adopt_sounds").into_owned(),
+                    Rc::clone(&self.callbacks.on_adopt_sounds),
+                )),
+                ManageCategory::Missions => Some((
+                    "manage-adopt-missions",
+                    rust_i18n::t!("manage.adopt_missions").into_owned(),
+                    Rc::clone(&self.callbacks.on_adopt_missions),
+                )),
+                ManageCategory::Localization | ManageCategory::Hangars => None,
+            };
+            if let Some((item_id, label, on_adopt_menu)) = adopt_entry {
+                import_menu_items.push(MenuItem::divider("manage-import-divider"));
+                import_menu_items.push(
+                    MenuItem::new(item_id, label)
+                        .leading(|| symbol_icon(Symbol::FOLDER_OPEN).size(px(18.)))
+                        .on_activate(move |window, cx| on_adopt_menu(window, cx)),
+                );
+            }
         }
+
+        let is_sounds = self.category == ManageCategory::Sounds;
 
         div()
             .w_full()
             .flex()
             .items_center()
             .justify_between()
+            .flex_wrap()
             .gap(px(12.))
             .child(
                 div()
                     .flex()
                     .items_center()
+                    .flex_wrap()
                     .gap(px(8.))
                     .child(
                         Chip::filter(
@@ -707,20 +1708,57 @@ impl ManageView {
                                 }
                             });
                         }),
+                    )
+                    .child(
+                        div().w(px(240.)).child(
+                            TextField::outlined(
+                                "manage-search-input",
+                                rust_i18n::t!("manage.search_label").into_owned(),
+                                &self.search_input,
+                            )
+                            .show_label(false)
+                            .leading(symbol_icon(Symbol::SEARCH).size(px(18.)))
+                            .placeholder(rust_i18n::t!("manage.search_placeholder").into_owned())
+                            .clearable(true),
+                        ),
                     ),
             )
             .child(
-                SplitButton::new(
-                    "manage-import-split",
-                    rust_i18n::t!("manage.import_action").into_owned(),
-                    rust_i18n::t!("manage.import_more_label").into_owned(),
-                    import_menu_items,
-                )
-                .variant(ButtonVariant::FilledTonal)
-                .size(ControlSize::Small)
-                .menu_anchor(Anchor::TopRight)
-                .leading_icon(symbol_icon(Symbol::UPLOAD))
-                .on_activate(move |window, cx| on_files_primary(window, cx)),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .when(is_sounds, |row| {
+                        row.child(
+                            Button::tonal(
+                                "manage-sound-effective-map",
+                                rust_i18n::t!("manage.sound_detail.effective_map_btn").into_owned(),
+                            )
+                            .size(ControlSize::Small)
+                            .leading_icon(symbol_icon(Symbol::GRAPHIC_EQ))
+                            .on_activate(move |window, cx| {
+                                let _ = weak_map.update(cx, |view, cx| {
+                                    view.close_all_detail_sheets(window, cx);
+                                    view.sound_effective_sheet
+                                        .update(cx, |d, cx| d.open(window, cx));
+                                    cx.notify();
+                                });
+                            }),
+                        )
+                    })
+                    .child(
+                        SplitButton::new(
+                            "manage-import-split",
+                            rust_i18n::t!("manage.import_action").into_owned(),
+                            rust_i18n::t!("manage.import_more_label").into_owned(),
+                            import_menu_items,
+                        )
+                        .variant(ButtonVariant::FilledTonal)
+                        .size(ControlSize::Small)
+                        .menu_anchor(Anchor::TopRight)
+                        .leading_icon(symbol_icon(Symbol::UPLOAD))
+                        .on_activate(move |window, cx| on_files_primary(window, cx)),
+                    ),
             )
     }
 
@@ -732,8 +1770,10 @@ impl ManageView {
         card_id: SharedString,
         title: String,
         subtitle: Option<String>,
+        subtitle_monospace: bool,
         badges: Vec<AnyElement>,
         controls: impl IntoElement,
+        on_header_click: Option<ManageActionFn>,
         enabled: bool,
         window: &Window,
         cx: &App,
@@ -749,7 +1789,33 @@ impl ManageView {
             .overflow_hidden()
             .children(badges);
 
+        let header_id = SharedString::from(format!("{card_id}-header"));
         let subtitle_id = SharedString::from(format!("{card_id}-subtitle"));
+        let header = div()
+            .id(header_id)
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .min_w_0()
+            .when_some(on_header_click, |hdr, on_click| {
+                hdr.cursor_pointer()
+                    .on_click(move |_, window, cx| on_click(window, cx))
+            })
+            .child(
+                Text::title_small(title)
+                    .color(ColorRole::OnSurface)
+                    .truncate_to_container(),
+            )
+            .when_some(subtitle, |col, sub| {
+                col.child(
+                    Text::label_medium(sub)
+                        .id(subtitle_id)
+                        .monospace(subtitle_monospace)
+                        .color(ColorRole::OnSurfaceVariant)
+                        .truncate_to_container(),
+                )
+            });
+
         Card::elevated(card_id)
             .shape(CornerRole::Large.shape())
             .content_padding(LogicalEdges::all(16.))
@@ -767,27 +1833,7 @@ impl ManageView {
                     .justify_between()
                     .min_w_0()
                     .overflow_hidden()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.))
-                            .min_w_0()
-                            .child(
-                                Text::title_small(title)
-                                    .color(ColorRole::OnSurface)
-                                    .truncate_to_container(),
-                            )
-                            .when_some(subtitle, |col, sub| {
-                                col.child(
-                                    Text::label_medium(sub)
-                                        .id(subtitle_id)
-                                        .monospace(true)
-                                        .color(ColorRole::OnSurfaceVariant)
-                                        .truncate_to_container(),
-                                )
-                            }),
-                    )
+                    .child(header)
                     .child(
                         div()
                             .w_full()
@@ -803,17 +1849,22 @@ impl ManageView {
             .into_any_element()
     }
 
-    /// Skins Card: ONLY real fields (display name, vehicle IDs, byte size, reveal, delete,
-    /// switch — no `.blk` file count).
+    /// Skins Card: ONLY real fields (display name, localized vehicle names, byte size, details,
+    /// reveal, delete, switch — no `.blk` file count or extra status clutter). Clicking the
+    /// header or details button opens the docked Skin Detail `SideSheet`.
     fn render_skin_card(
         &self,
         item: &SkinViewItem,
         state: CardInteractionState,
         window: &Window,
-        cx: &App,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
         let rec = &item.record;
-        let subtitle = (!rec.vehicle_ids.is_empty()).then(|| rec.vehicle_ids.join(" · "));
+        let subtitle = if !item.vehicle_display_names.is_empty() {
+            Some(item.vehicle_display_names.join(" · "))
+        } else {
+            (!rec.vehicle_ids.is_empty()).then(|| rec.vehicle_ids.join(" · "))
+        };
 
         let badges = vec![
             tonal_pill_with_id(
@@ -828,20 +1879,55 @@ impl ManageView {
             .into_any_element(),
         ];
 
-        let controls = self.render_card_controls(
-            ModKind::Skin,
-            &rec.id,
-            &rec.display_name,
-            item.enabled,
-            state,
-        );
+        let weak_btn = cx.entity().downgrade();
+        let item_for_btn = item.clone();
+        let details_tip = rust_i18n::t!("manage.skin_details_action").into_owned();
+        let details_a11y =
+            rust_i18n::t!("manage.skin_details_btn_label", name = rec.display_name).into_owned();
+        let controls = div()
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .flex_shrink_0()
+            .child(Tooltip::plain(
+                SharedString::from(format!("tip-skin-detail-{}", rec.id)),
+                IconButton::standard(
+                    SharedString::from(format!("skin-detail-btn-{}", rec.id)),
+                    details_a11y,
+                    symbol_icon(Symbol::TUNE),
+                )
+                .size(ControlSize::ExtraSmall)
+                .on_activate(move |window, cx| {
+                    let _ = weak_btn.update(cx, |view, cx| {
+                        view.open_skin_detail(item_for_btn.clone(), window, cx);
+                    });
+                }),
+                details_tip,
+            ))
+            .child(self.render_card_controls(
+                ModKind::Skin,
+                &rec.id,
+                &rec.display_name,
+                item.enabled,
+                state,
+            ));
+
+        let weak_hdr = cx.entity().downgrade();
+        let item_for_hdr = item.clone();
+        let on_hdr: ManageActionFn = Rc::new(move |window, cx| {
+            let _ = weak_hdr.update(cx, |view, cx| {
+                view.open_skin_detail(item_for_hdr.clone(), window, cx);
+            });
+        });
 
         self.render_grid_card(
             SharedString::from(format!("skin-card-{}", rec.id)),
             rec.display_name.clone(),
             subtitle,
+            false,
             badges,
             controls,
+            Some(on_hdr),
             item.enabled,
             window,
             cx,
@@ -900,11 +1986,34 @@ impl ManageView {
                 ),
             );
 
-        // Stop MouseDown propagation on the right-side controls so clicking Reveal / Delete /
-        // Switch never initiates a card drag.
+        // Stop MouseDown propagation on the right-side controls so clicking Details / Reveal /
+        // Delete / Switch never initiates a card drag.
+        let weak_btn = cx.entity().downgrade();
+        let item_for_btn = item.clone();
+        let details_tip = rust_i18n::t!("manage.sound_details_action").into_owned();
+        let details_a11y =
+            rust_i18n::t!("manage.sound_details_btn_label", name = rec.display_name).into_owned();
         let controls = div()
             .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(px(4.))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(Tooltip::plain(
+                SharedString::from(format!("tip-sound-detail-{}", rec.id)),
+                IconButton::standard(
+                    SharedString::from(format!("sound-detail-btn-{}", rec.id)),
+                    details_a11y,
+                    symbol_icon(Symbol::TUNE),
+                )
+                .size(ControlSize::ExtraSmall)
+                .on_activate(move |window, cx| {
+                    let _ = weak_btn.update(cx, |view, cx| {
+                        view.open_sound_detail(&item_for_btn, window, cx);
+                    });
+                }),
+                details_tip,
+            ))
             .child(self.render_card_controls(
                 ModKind::Sound,
                 &rec.id,
@@ -1019,14 +2128,15 @@ impl ManageView {
     }
 
     /// Sights Card: ONLY clean real fields (display name, single `.blk` filename when
-    /// applicable, byte size, reveal, delete, switch — no `.blk` file count or scope/vehicle
-    /// badges).
+    /// applicable, byte size, details, reveal, delete, switch — no `.blk` file count or
+    /// scope/vehicle badges). Clicking the header or details button opens the scoped Sight Detail
+    /// `SideSheet`.
     fn render_sight_card(
         &self,
         item: &SightViewItem,
         state: CardInteractionState,
         window: &Window,
-        cx: &App,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
         let rec = &item.record;
 
@@ -1045,20 +2155,55 @@ impl ManageView {
             .into_any_element(),
         ];
 
-        let controls = self.render_card_controls(
-            ModKind::Sight,
-            &rec.id,
-            &rec.display_name,
-            item.enabled,
-            state,
-        );
+        let weak_btn = cx.entity().downgrade();
+        let rec_for_btn = rec.clone();
+        let details_tip = rust_i18n::t!("manage.sight_details_action").into_owned();
+        let details_a11y =
+            rust_i18n::t!("manage.sight_details_btn_label", name = rec.display_name).into_owned();
+        let controls = div()
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .flex_shrink_0()
+            .child(Tooltip::plain(
+                SharedString::from(format!("tip-sight-detail-{}", rec.id)),
+                IconButton::standard(
+                    SharedString::from(format!("sight-detail-btn-{}", rec.id)),
+                    details_a11y,
+                    symbol_icon(Symbol::TUNE),
+                )
+                .size(ControlSize::ExtraSmall)
+                .on_activate(move |window, cx| {
+                    let _ = weak_btn.update(cx, |view, cx| {
+                        view.open_sight_detail(rec_for_btn.clone(), window, cx);
+                    });
+                }),
+                details_tip,
+            ))
+            .child(self.render_card_controls(
+                ModKind::Sight,
+                &rec.id,
+                &rec.display_name,
+                item.enabled,
+                state,
+            ));
+
+        let weak_hdr = cx.entity().downgrade();
+        let rec_for_hdr = rec.clone();
+        let on_hdr: ManageActionFn = Rc::new(move |window, cx| {
+            let _ = weak_hdr.update(cx, |view, cx| {
+                view.open_sight_detail(rec_for_hdr.clone(), window, cx);
+            });
+        });
 
         self.render_grid_card(
             SharedString::from(format!("sight-card-{}", rec.id)),
             rec.display_name.clone(),
             blk_subtitle,
+            true,
             badges,
             controls,
+            Some(on_hdr),
             item.enabled,
             window,
             cx,
@@ -1066,14 +2211,14 @@ impl ManageView {
     }
 
     /// Hangars Card: ONLY clean real fields (display name, entry `.blk` filename, byte size,
-    /// reveal, delete, switch — no custom-assets tag; backend enforces single-active hangar per
-    /// playset).
+    /// details, reveal, delete, switch — no custom-assets tag; backend enforces single-active
+    /// hangar per playset).
     fn render_hangar_card(
         &self,
         item: &HangarViewItem,
         state: CardInteractionState,
         window: &Window,
-        cx: &App,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
         let rec = &item.record;
 
@@ -1090,20 +2235,55 @@ impl ManageView {
             .into_any_element(),
         ];
 
-        let controls = self.render_card_controls(
-            ModKind::Hangar,
-            &rec.id,
-            &rec.display_name,
-            item.enabled,
-            state,
-        );
+        let weak_btn = cx.entity().downgrade();
+        let rec_for_btn = rec.clone();
+        let details_tip = rust_i18n::t!("manage.hangar_details_action").into_owned();
+        let details_a11y =
+            rust_i18n::t!("manage.hangar_details_btn_label", name = rec.display_name).into_owned();
+        let controls = div()
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .flex_shrink_0()
+            .child(Tooltip::plain(
+                SharedString::from(format!("tip-hangar-detail-{}", rec.id)),
+                IconButton::standard(
+                    SharedString::from(format!("hangar-detail-btn-{}", rec.id)),
+                    details_a11y,
+                    symbol_icon(Symbol::TUNE),
+                )
+                .size(ControlSize::ExtraSmall)
+                .on_activate(move |window, cx| {
+                    let _ = weak_btn.update(cx, |view, cx| {
+                        view.open_hangar_detail(rec_for_btn.clone(), window, cx);
+                    });
+                }),
+                details_tip,
+            ))
+            .child(self.render_card_controls(
+                ModKind::Hangar,
+                &rec.id,
+                &rec.display_name,
+                item.enabled,
+                state,
+            ));
+
+        let weak_hdr = cx.entity().downgrade();
+        let rec_for_hdr = rec.clone();
+        let on_hdr: ManageActionFn = Rc::new(move |window, cx| {
+            let _ = weak_hdr.update(cx, |view, cx| {
+                view.open_hangar_detail(rec_for_hdr.clone(), window, cx);
+            });
+        });
 
         self.render_grid_card(
             SharedString::from(format!("hangar-card-{}", rec.id)),
             rec.display_name.clone(),
             Some(rec.entry_blk.clone()),
+            true,
             badges,
             controls,
+            Some(on_hdr),
             item.enabled,
             window,
             cx,
@@ -1111,14 +2291,14 @@ impl ManageView {
     }
 
     /// Missions Card: ONLY clean real fields (display name, single `.blk` filename when
-    /// applicable, byte size, reveal, delete, switch — no `.blk` file count or redundant
+    /// applicable, byte size, details, reveal, delete, switch — no `.blk` file count or redundant
     /// localization badge).
     fn render_mission_card(
         &self,
         item: &MissionViewItem,
         state: CardInteractionState,
         window: &Window,
-        cx: &App,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
         let rec = &item.record;
 
@@ -1137,20 +2317,55 @@ impl ManageView {
             .into_any_element(),
         ];
 
-        let controls = self.render_card_controls(
-            ModKind::Mission,
-            &rec.id,
-            &rec.display_name,
-            item.enabled,
-            state,
-        );
+        let weak_btn = cx.entity().downgrade();
+        let rec_for_btn = rec.clone();
+        let details_tip = rust_i18n::t!("manage.mission_details_action").into_owned();
+        let details_a11y =
+            rust_i18n::t!("manage.mission_details_btn_label", name = rec.display_name).into_owned();
+        let controls = div()
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .flex_shrink_0()
+            .child(Tooltip::plain(
+                SharedString::from(format!("tip-mission-detail-{}", rec.id)),
+                IconButton::standard(
+                    SharedString::from(format!("mission-detail-btn-{}", rec.id)),
+                    details_a11y,
+                    symbol_icon(Symbol::TUNE),
+                )
+                .size(ControlSize::ExtraSmall)
+                .on_activate(move |window, cx| {
+                    let _ = weak_btn.update(cx, |view, cx| {
+                        view.open_mission_detail(rec_for_btn.clone(), window, cx);
+                    });
+                }),
+                details_tip,
+            ))
+            .child(self.render_card_controls(
+                ModKind::Mission,
+                &rec.id,
+                &rec.display_name,
+                item.enabled,
+                state,
+            ));
+
+        let weak_hdr = cx.entity().downgrade();
+        let rec_for_hdr = rec.clone();
+        let on_hdr: ManageActionFn = Rc::new(move |window, cx| {
+            let _ = weak_hdr.update(cx, |view, cx| {
+                view.open_mission_detail(rec_for_hdr.clone(), window, cx);
+            });
+        });
 
         self.render_grid_card(
             SharedString::from(format!("mission-card-{}", rec.id)),
             rec.display_name.clone(),
             blk_subtitle,
+            true,
             badges,
             controls,
+            Some(on_hdr),
             item.enabled,
             window,
             cx,
@@ -1251,6 +2466,9 @@ impl Render for ManageView {
         let has_game_dir = ov.game_dir.is_some();
         let game_running = ov.game_running;
         let filter = self.filter;
+        let search_query = self.search_input.read(cx).value().trim().to_lowercase();
+        let has_search = !search_query.is_empty();
+        let matches_str = |s: &str| s.to_lowercase().contains(&search_query);
 
         // Clear optimistic post-drop order once a newer snapshot or different playset arrives.
         if let Some((rev, ref ps_id, _)) = self.pending_reorder
@@ -1354,7 +2572,18 @@ impl Render for ManageView {
                         snap.skins
                             .items
                             .iter()
-                            .filter(|item| filter.matches(item.enabled))
+                            .filter(|item| {
+                                filter.matches(item.enabled)
+                                    && (!has_search
+                                        || matches_str(&item.record.display_name)
+                                        || matches_str(item.record.effective_deploy_folder())
+                                        || item.record.vehicle_ids.iter().any(|v| matches_str(v))
+                                        || item
+                                            .vehicle_display_names
+                                            .iter()
+                                            .any(|v| matches_str(v))
+                                        || item.record.blk_files.iter().any(|b| matches_str(b)))
+                            })
                             .map(|item| {
                                 let state = CardInteractionState {
                                     is_read_only,
@@ -1381,17 +2610,22 @@ impl Render for ManageView {
                     BTreeSet::new()
                 };
 
+                let sound_matches = |item: &&SoundViewItem| -> bool {
+                    !has_search
+                        || matches_str(&item.record.display_name)
+                        || item.record.bank_files.iter().any(|b| matches_str(b))
+                };
                 let enabled_items: Vec<&SoundViewItem> = snap
                     .sounds
                     .items
                     .iter()
-                    .filter(|item| item.enabled && filter.matches(true))
+                    .filter(|item| item.enabled && filter.matches(true) && sound_matches(item))
                     .collect();
                 let disabled_items: Vec<&SoundViewItem> = snap
                     .sounds
                     .items
                     .iter()
-                    .filter(|item| !item.enabled && filter.matches(false))
+                    .filter(|item| !item.enabled && filter.matches(false) && sound_matches(item))
                     .collect();
 
                 let canonical_enabled_ids: Vec<String> = enabled_items
@@ -1486,7 +2720,18 @@ impl Render for ManageView {
                         snap.sights
                             .items
                             .iter()
-                            .filter(|item| filter.matches(item.enabled))
+                            .filter(|item| {
+                                filter.matches(item.enabled)
+                                    && (!has_search
+                                        || matches_str(&item.record.display_name)
+                                        || item.record.blk_files.iter().any(|b| matches_str(b))
+                                        || match &item.record.scope {
+                                            SightScope::AllTanks => false,
+                                            SightScope::Vehicles(vs) => {
+                                                vs.iter().any(|v| matches_str(v))
+                                            }
+                                        })
+                            })
                             .map(|item| {
                                 let state = CardInteractionState {
                                     is_read_only,
@@ -1513,7 +2758,17 @@ impl Render for ManageView {
                         snap.hangars
                             .items
                             .iter()
-                            .filter(|item| filter.matches(item.enabled))
+                            .filter(|item| {
+                                filter.matches(item.enabled)
+                                    && (!has_search
+                                        || matches_str(&item.record.display_name)
+                                        || matches_str(&item.record.entry_blk)
+                                        || item
+                                            .record
+                                            .mission_blk
+                                            .as_deref()
+                                            .is_some_and(matches_str))
+                            })
                             .map(|item| {
                                 let state = CardInteractionState {
                                     is_read_only,
@@ -1545,7 +2800,12 @@ impl Render for ManageView {
                         snap.missions
                             .items
                             .iter()
-                            .filter(|item| filter.matches(item.enabled))
+                            .filter(|item| {
+                                filter.matches(item.enabled)
+                                    && (!has_search
+                                        || matches_str(&item.record.display_name)
+                                        || item.record.mission_blks.iter().any(|b| matches_str(b)))
+                            })
                             .map(|item| {
                                 let state = CardInteractionState {
                                     is_read_only,
@@ -1573,8 +2833,6 @@ impl Render for ManageView {
                 rust_i18n::t!("manage.empty_filtered").into_owned()
             };
             let on_import = Rc::clone(&self.callbacks.on_import_files);
-            let on_adopt = Rc::clone(&self.callbacks.on_adopt_skins);
-
             let mut empty_view =
                 EmptyView::new("manage-empty", empty_title).icon(symbol_icon(Symbol::INVENTORY_2));
             if total_in_cat == 0 {
@@ -1587,16 +2845,34 @@ impl Render for ManageView {
                     .leading_icon(symbol_icon(Symbol::UPLOAD))
                     .on_activate(move |window, cx| on_import(window, cx)),
                 );
-                if self.category == ManageCategory::Skins && has_game_dir {
-                    empty_view = empty_view.secondary_action(
-                        Button::tonal(
-                            "manage-empty-adopt-btn",
+                if has_game_dir {
+                    let adopt_btn: Option<(String, ManageActionFn)> = match self.category {
+                        ManageCategory::Skins => Some((
                             rust_i18n::t!("manage.adopt_skins").into_owned(),
-                        )
-                        .size(ControlSize::Small)
-                        .leading_icon(symbol_icon(Symbol::FOLDER_OPEN))
-                        .on_activate(move |window, cx| on_adopt(window, cx)),
-                    );
+                            Rc::clone(&self.callbacks.on_adopt_skins),
+                        )),
+                        ManageCategory::Sights => Some((
+                            rust_i18n::t!("manage.adopt_sights").into_owned(),
+                            Rc::clone(&self.callbacks.on_adopt_sights),
+                        )),
+                        ManageCategory::Sounds => Some((
+                            rust_i18n::t!("manage.adopt_sounds").into_owned(),
+                            Rc::clone(&self.callbacks.on_adopt_sounds),
+                        )),
+                        ManageCategory::Missions => Some((
+                            rust_i18n::t!("manage.adopt_missions").into_owned(),
+                            Rc::clone(&self.callbacks.on_adopt_missions),
+                        )),
+                        ManageCategory::Localization | ManageCategory::Hangars => None,
+                    };
+                    if let Some((label, on_adopt)) = adopt_btn {
+                        empty_view = empty_view.secondary_action(
+                            Button::tonal("manage-empty-adopt-btn", label)
+                                .size(ControlSize::Small)
+                                .leading_icon(symbol_icon(Symbol::FOLDER_OPEN))
+                                .on_activate(move |window, cx| on_adopt(window, cx)),
+                        );
+                    }
                 }
             }
 
@@ -1704,6 +2980,9 @@ impl Render for ManageView {
             }
         };
 
+        let show_sound_stale_banner =
+            self.category == ManageCategory::Sounds && snap.sounds.stale_count > 0;
+        let stale_sound_count = snap.sounds.stale_count;
         let scroll_body = div()
             .id("manage-cards-scroll")
             .flex_1()
@@ -1723,11 +3002,353 @@ impl Render for ManageView {
                     .flex_col()
                     .gap(px(16.))
                     .child(self.render_filter_bar(has_game_dir, cx))
+                    .when(show_sound_stale_banner, |col| {
+                        col.child(
+                            Banner::new(
+                                "manage-sounds-stale-banner",
+                                rust_i18n::t!(
+                                    "manage.sound_detail.stale_list_banner",
+                                    count = stale_sound_count
+                                )
+                                .into_owned(),
+                            )
+                            .tone(SemanticTone::Warning)
+                            .icon(symbol_icon(Symbol::HISTORY)),
+                        )
+                    })
                     .child(content_area),
             );
 
+        let sight_detail_locked = game_running
+            && self.sight_detail_session.as_ref().is_some_and(|sess| {
+                active_snap
+                    .sights
+                    .items
+                    .iter()
+                    .any(|item| item.enabled && item.record.id == sess.sight_id)
+            });
+
+        let weak_detail = cx.entity().downgrade();
+        let detail_reveal_cb = Rc::clone(&self.callbacks.on_reveal_mod);
+        let detail_sight_id = self
+            .sight_detail_session
+            .as_ref()
+            .map(|s| s.sight_id.clone());
+        let sight_detail_callbacks = SightDetailCallbacks {
+            on_rename: {
+                let weak = weak_detail.clone();
+                Rc::new(move |window, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        view.rename_sight_detail(window, cx);
+                    });
+                })
+            },
+            on_add_target: {
+                let weak = weak_detail.clone();
+                Rc::new(move |target_id, window, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        view.add_sight_target(target_id, window, cx);
+                    });
+                })
+            },
+            on_remove_target: {
+                let weak = weak_detail.clone();
+                Rc::new(move |target_id, window, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        view.remove_sight_target(target_id, window, cx);
+                    });
+                })
+            },
+            on_clear_all_targets: {
+                let weak = weak_detail.clone();
+                Rc::new(move |window, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        view.apply_sight_targets_change(Some(Vec::new()), false, window, cx);
+                    });
+                })
+            },
+            on_apply_all_targets: {
+                let weak = weak_detail.clone();
+                Rc::new(move |window, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        view.apply_sight_targets_change(None, true, window, cx);
+                    });
+                })
+            },
+            on_patch_match_now: {
+                let weak = weak_detail.clone();
+                Rc::new(move |window, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        view.patch_sight_detail_match(window, cx);
+                    });
+                })
+            },
+            on_reveal: Rc::new(move |window, cx| {
+                if let Some(id) = detail_sight_id.clone() {
+                    detail_reveal_cb(ModKind::Sight, id, window, cx);
+                }
+            }),
+            on_close: {
+                let weak = weak_detail.clone();
+                Rc::new(move |window, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        view.sight_detail_session = None;
+                        view.sight_detail_sheet
+                            .update(cx, |d, cx| d.close(window, cx));
+                        cx.notify();
+                    });
+                })
+            },
+            on_closed: {
+                let weak = weak_detail.clone();
+                Rc::new(move |_, _, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        if view
+                            .sight_detail_session
+                            .as_ref()
+                            .is_some_and(|s| !s.saving && !s.renaming)
+                        {
+                            view.sight_detail_session = None;
+                            cx.notify();
+                        }
+                    });
+                })
+            },
+        };
+
+        let sight_detail_sheet = render_sight_detail_sheet(
+            &self.sight_detail_sheet,
+            self.sight_detail_session.as_ref(),
+            &ov.vehicle_names,
+            sight_detail_locked,
+            &self.detail_rename_input,
+            &self.sight_detail_search_input,
+            &self.sight_detail_scroll,
+            sight_detail_callbacks,
+            window,
+            cx,
+        );
+
+        let skin_detail_locked = game_running
+            && self.skin_detail_session.as_ref().is_some_and(|sess| {
+                active_snap
+                    .skins
+                    .items
+                    .iter()
+                    .any(|item| item.enabled && item.record.id == sess.skin_id)
+            });
+        let skin_reveal_cb = Rc::clone(&self.callbacks.on_reveal_mod);
+        let detail_skin_id = self.skin_detail_session.as_ref().map(|s| s.skin_id.clone());
+        let skin_detail_callbacks = SkinDetailCallbacks {
+            on_rename: {
+                let weak = weak_detail.clone();
+                Rc::new(move |window, cx| {
+                    let _ = weak.update(cx, |view, cx| view.rename_skin_detail(window, cx));
+                })
+            },
+            on_pick_cover: {
+                let weak = weak_detail.clone();
+                Rc::new(move |window, cx| {
+                    let _ = weak.update(cx, |view, cx| view.pick_skin_detail_cover(window, cx));
+                })
+            },
+            on_fix_extensions: {
+                let weak = weak_detail.clone();
+                Rc::new(move |window, cx| {
+                    let _ = weak.update(cx, |view, cx| view.fix_skin_detail_extensions(window, cx));
+                })
+            },
+            on_reveal: Rc::new(move |window, cx| {
+                if let Some(id) = detail_skin_id.clone() {
+                    skin_reveal_cb(ModKind::Skin, id, window, cx);
+                }
+            }),
+            on_close: {
+                let weak = weak_detail.clone();
+                Rc::new(move |window, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        view.skin_detail_session = None;
+                        view.skin_detail_sheet
+                            .update(cx, |d, cx| d.close(window, cx));
+                        cx.notify();
+                    });
+                })
+            },
+            on_closed: {
+                let weak = weak_detail.clone();
+                Rc::new(move |_, _, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        if view
+                            .skin_detail_session
+                            .as_ref()
+                            .is_some_and(|s| !s.saving && !s.renaming)
+                        {
+                            view.skin_detail_session = None;
+                            cx.notify();
+                        }
+                    });
+                })
+            },
+        };
+        let skin_detail_sheet = render_skin_detail_sheet(
+            &self.skin_detail_sheet,
+            self.skin_detail_session.as_ref(),
+            skin_detail_locked,
+            &self.detail_rename_input,
+            &self.skin_detail_scroll,
+            skin_detail_callbacks,
+            window,
+            cx,
+        );
+
+        let sound_reveal_cb = Rc::clone(&self.callbacks.on_reveal_mod);
+        let detail_sound_id = self
+            .sound_detail_session
+            .as_ref()
+            .map(|s| s.sound_id.clone());
+        let sound_detail_callbacks = SoundDetailCallbacks {
+            on_rename: {
+                let weak = weak_detail.clone();
+                Rc::new(move |window, cx| {
+                    let _ = weak.update(cx, |view, cx| view.rename_sound_detail(window, cx));
+                })
+            },
+            on_toggle_bank: {
+                let weak = weak_detail.clone();
+                Rc::new(move |bank, disabled, window, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        view.toggle_sound_detail_bank(bank, disabled, window, cx);
+                    });
+                })
+            },
+            on_mark_verified: {
+                let weak = weak_detail.clone();
+                Rc::new(move |window, cx| {
+                    let _ = weak.update(cx, |view, cx| view.mark_sound_detail_verified(window, cx));
+                })
+            },
+            on_reveal: Rc::new(move |window, cx| {
+                if let Some(id) = detail_sound_id.clone() {
+                    sound_reveal_cb(ModKind::Sound, id, window, cx);
+                }
+            }),
+            on_close: {
+                let weak = weak_detail.clone();
+                Rc::new(move |window, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        view.sound_detail_session = None;
+                        view.sound_detail_sheet
+                            .update(cx, |d, cx| d.close(window, cx));
+                        cx.notify();
+                    });
+                })
+            },
+            on_closed: {
+                let weak = weak_detail.clone();
+                Rc::new(move |_, _, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        if view
+                            .sound_detail_session
+                            .as_ref()
+                            .is_some_and(|s| !s.saving && !s.renaming)
+                        {
+                            view.sound_detail_session = None;
+                            cx.notify();
+                        }
+                    });
+                })
+            },
+        };
+        let sound_detail_sheet = render_sound_detail_sheet(
+            &self.sound_detail_sheet,
+            self.sound_detail_session.as_ref(),
+            &snap.sounds,
+            ov.game_version.as_deref(),
+            is_read_only,
+            false,
+            &self.detail_rename_input,
+            &self.sound_detail_scroll,
+            sound_detail_callbacks,
+            window,
+            cx,
+        );
+
+        let sound_effective_sheet = render_effective_banks_sheet(
+            &self.sound_effective_sheet,
+            &snap.sounds,
+            &self.sound_effective_scroll,
+            {
+                let weak = weak_detail.clone();
+                Rc::new(move |window, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        view.sound_effective_sheet
+                            .update(cx, |d, cx| d.close(window, cx));
+                        cx.notify();
+                    });
+                })
+            },
+            window,
+            cx,
+        );
+
+        let resource_reveal_cb = Rc::clone(&self.callbacks.on_reveal_mod);
+        let detail_resource_ref = self
+            .resource_detail_session
+            .as_ref()
+            .map(|s| (s.mod_kind(), s.mod_id.clone()));
+        let resource_detail_callbacks = ResourceDetailCallbacks {
+            on_rename: {
+                let weak = weak_detail.clone();
+                Rc::new(move |window, cx| {
+                    let _ = weak.update(cx, |view, cx| view.rename_resource_detail(window, cx));
+                })
+            },
+            on_reveal: Rc::new(move |window, cx| {
+                if let Some((kind, id)) = detail_resource_ref.clone() {
+                    resource_reveal_cb(kind, id, window, cx);
+                }
+            }),
+            on_close: {
+                let weak = weak_detail.clone();
+                Rc::new(move |window, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        view.resource_detail_session = None;
+                        view.resource_detail_sheet
+                            .update(cx, |d, cx| d.close(window, cx));
+                        cx.notify();
+                    });
+                })
+            },
+            on_closed: {
+                let weak = weak_detail;
+                Rc::new(move |_, _, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        if view
+                            .resource_detail_session
+                            .as_ref()
+                            .is_some_and(|s| !s.saving)
+                        {
+                            view.resource_detail_session = None;
+                            cx.notify();
+                        }
+                    });
+                })
+            },
+        };
+        let resource_detail_sheet = render_resource_detail_sheet(
+            &self.resource_detail_sheet,
+            self.resource_detail_session.as_ref(),
+            false,
+            &self.detail_rename_input,
+            &self.resource_detail_scroll,
+            resource_detail_callbacks,
+            window,
+            cx,
+        );
+
         div()
             .size_full()
+            .relative()
             .flex()
             .flex_col()
             .min_h_0()
@@ -1743,6 +3364,11 @@ impl Render for ManageView {
                     .child(scroll_body)
                     .child(Scrollbar::vertical("manage-scrollbar", &self.scroll)),
             )
+            .child(sight_detail_sheet)
+            .child(skin_detail_sheet)
+            .child(sound_detail_sheet)
+            .child(sound_effective_sheet)
+            .child(resource_detail_sheet)
     }
 }
 

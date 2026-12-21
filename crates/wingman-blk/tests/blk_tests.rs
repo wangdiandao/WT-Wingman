@@ -2,12 +2,12 @@ use std::path::Path;
 use std::time::Instant;
 
 use wingman_blk::{
-    BinaryBlkFormat, BlkError, BlkKind, TextEncoding, classify_blk_bytes, decode_blk_bytes,
-    detect_binary_blk, extract_vehicle_id_from_skin_filename, parse_blk, parse_blk_bytes,
-    parse_sight_geometry, parse_sight_geometry_from_bytes, patch_config_blk,
-    patch_debug_test_localization, patch_hangar_blk, patch_localization_blk_tables,
-    patch_root_string, patch_sound_enable_mod, read_config_switches, read_root_string,
-    remove_root_key,
+    BinaryBlkFormat, BlkError, BlkKind, STANDARD_GROUND_MATCH_EXP_CLASSES, TextEncoding,
+    classify_blk_bytes, decode_blk_bytes, detect_binary_blk, ensure_sight_match_exp_class,
+    extract_vehicle_id_from_skin_filename, parse_blk, parse_blk_bytes, parse_sight_geometry,
+    parse_sight_geometry_from_bytes, patch_config_blk, patch_debug_test_localization,
+    patch_hangar_blk, patch_localization_blk_tables, patch_root_string, patch_skin_texture_targets,
+    patch_sound_enable_mod, read_config_switches, read_root_string, remove_root_key,
 };
 
 #[test]
@@ -590,4 +590,73 @@ fn validates_real_wt_blk_samples_if_present() {
     }
 
     let _ = fs::remove_dir_all(&tmp_root);
+}
+
+#[test]
+fn ensure_sight_match_exp_class_appends_preserves_comments_and_is_idempotent() {
+    let bare_crlf = "// Custom sight header\r\nthousandth:t=\"ussr\"\r\nlineSizeMult:r=1.0\r\n";
+    let (patched, changed) = ensure_sight_match_exp_class(bare_crlf).unwrap();
+    assert!(changed);
+    assert!(patched.starts_with("// Custom sight header\r\n"));
+    assert!(patched.contains("matchExpClass{\r\n"));
+    assert!(!patched.contains("\n\n")); // Preserves CRLF line endings
+
+    match classify_blk_bytes(patched.as_bytes(), Some("bare.blk")) {
+        BlkKind::Sight(info) => {
+            assert!(info.has_match_exp_class_block);
+            let expected: Vec<String> = STANDARD_GROUND_MATCH_EXP_CLASSES
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect();
+            assert_eq!(info.match_exp_classes, expected);
+        }
+        other => panic!("expected Sight after patching, got {other:?}"),
+    }
+
+    // Re-running on already populated sight is a strict no-op.
+    let (again, changed_again) = ensure_sight_match_exp_class(&patched).unwrap();
+    assert!(!changed_again);
+    assert_eq!(again, patched);
+}
+
+#[test]
+fn ensure_sight_match_exp_class_fills_empty_or_disabled_block_without_clobbering_specific() {
+    // 1. Existing specific vehicle entry is left untouched.
+    let specific = "thousandth:t=\"nato\"\nmatchExpClass {\n  ussr_t_80u:b = yes\n}\n";
+    let (unchanged, changed) = ensure_sight_match_exp_class(specific).unwrap();
+    assert!(!changed);
+    assert_eq!(unchanged, specific);
+
+    // 2. Empty single-line block gets cleanly populated.
+    let empty_block = "thousandth:t=\"real\"\nmatchExpClass{}\n";
+    let (filled, changed) = ensure_sight_match_exp_class(empty_block).unwrap();
+    assert!(changed);
+    match classify_blk_bytes(filled.as_bytes(), Some("empty.blk")) {
+        BlkKind::Sight(info) => {
+            assert_eq!(info.match_exp_classes.len(), 4);
+        }
+        other => panic!("expected Sight, got {other:?}"),
+    }
+
+    // 3. Block with only `no` flags flips standard entries to `yes`.
+    let all_no = "thousandth:t=\"real\"\nmatchExpClass {\n  exp_tank:b = no\n}\n";
+    let (fixed, changed) = ensure_sight_match_exp_class(all_no).unwrap();
+    assert!(changed);
+    match classify_blk_bytes(fixed.as_bytes(), Some("all_no.blk")) {
+        BlkKind::Sight(info) => {
+            assert_eq!(info.match_exp_classes.len(), 4);
+        }
+        other => panic!("expected Sight, got {other:?}"),
+    }
+}
+
+#[test]
+fn patch_skin_texture_targets_rewrites_mismatched_extensions_losslessly() {
+    let raw = "// Skin manifest\r\nname:t=\"user\"\r\nreplace_tex{\r\n  from:t=\"j_35_c*\"\r\n  to:t=\"j_35_c.tga\"\r\n}\r\nset_tex{\r\n  from:t=\"j_35_n*\"\r\n  to:t=\"j_35_n.dds\"\r\n}\r\n";
+    let (patched, count) =
+        patch_skin_texture_targets(raw, &[("j_35_c.tga".into(), "j_35_c.dds".into())]).unwrap();
+    assert_eq!(count, 1);
+    assert!(patched.starts_with("// Skin manifest\r\n"));
+    assert!(patched.contains("to:t=\"j_35_c.dds\""));
+    assert!(patched.contains("to:t=\"j_35_n.dds\""));
 }

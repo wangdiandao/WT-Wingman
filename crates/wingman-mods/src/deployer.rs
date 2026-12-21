@@ -197,7 +197,7 @@ pub fn reconcile_playset<P: ProcessChecker>(
                 continue;
             }
 
-            let rel = PathBuf::from("UserSkins").join(&skin.id);
+            let rel = PathBuf::from("UserSkins").join(skin.effective_deploy_folder());
             let dst = game_paths.root().join(&rel);
             ensure_allowed_game_path(game_paths, &dst)?;
             let key = normalize_rel_key(&rel);
@@ -850,10 +850,25 @@ fn plan_sight_record(
     });
 
     if has_subdir_layout {
+        let selected_filter: Option<BTreeSet<String>> = sight.selected_targets.as_ref().map(|vs| {
+            vs.iter()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect()
+        });
         for (src, len, mtime) in blk_files {
             let Ok(sub_rel) = src.strip_prefix(&sight.stored_path) else {
                 continue;
             };
+            if let Some(allowed) = &selected_filter {
+                let top_dir = sub_rel
+                    .components()
+                    .next()
+                    .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase());
+                if !top_dir.is_some_and(|d| allowed.contains(&d)) {
+                    continue;
+                }
+            }
             let ledger_rel = PathBuf::from("UserSights").join(sub_rel);
             let key = normalize_rel_key(&ledger_rel);
             if desired_map.contains_key(&key) {
@@ -877,7 +892,6 @@ fn plan_sight_record(
     } else {
         let targets: Vec<String> = match &sight.scope {
             SightScope::AllTanks => vec!["all_tanks".to_string()],
-            SightScope::Vehicles(vs) if vs.is_empty() => vec!["all_tanks".to_string()],
             SightScope::Vehicles(vs) => vs.clone(),
         };
 

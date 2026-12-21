@@ -239,11 +239,15 @@ fn import_session_handles_single_exclusive_multi_and_sight_scope() {
     };
     assert!(needs_confirmation_sheet(&bare_sight));
     let mut sight_sess = ImportSession::from_ready(bare_sight, false).unwrap();
+    assert!(!sight_sess.sight_has_usersights_structure);
+    assert!(sight_sess.sight_missing_match_exp_class);
+    assert!(sight_sess.should_auto_add_match_exp_class());
     assert_eq!(
         sight_sess.resolve_sight_scope_override(""),
         Some(SightScope::AllTanks)
     );
     sight_sess.sight_scope_all_tanks = false;
+    assert!(!sight_sess.should_auto_add_match_exp_class());
     assert_eq!(
         sight_sess.resolve_sight_scope_override("germ_tiger_h1, ussr_t_34_85"),
         Some(SightScope::Vehicles(vec![
@@ -251,6 +255,53 @@ fn import_session_handles_single_exclusive_multi_and_sight_scope() {
             "ussr_t_34_85".into()
         ]))
     );
+
+    // 4. Structured `UserSights/<target>/` pack preserves its layout read-only and never overrides scope.
+    let structured_sight = SniffResult {
+        source_path: PathBuf::from("pack.zip"),
+        display_name: "Structured Sights".into(),
+        format: ArchiveFormat::Zip,
+        outcome: SniffOutcome::Ready {
+            kind: ModKind::Sight,
+            variants: vec![ImportVariant {
+                id: "s0".into(),
+                label: "Structured Sights".into(),
+                kind: ModKind::Sight,
+                relative_root: PathBuf::from("UserSights"),
+                byte_size: 2048,
+                file_count: 2,
+                selected_by_default: true,
+                metadata: VariantMetadata::Sight {
+                    blk_files: vec![
+                        "ussr_t_80u/t80.blk".into(),
+                        "germ_leopard_2a7v/leo.blk".into(),
+                    ],
+                    suggested_scope: SightScope::Vehicles(vec![
+                        "germ_leopard_2a7v".into(),
+                        "ussr_t_80u".into(),
+                    ]),
+                    has_usersights_structure: true,
+                    vehicle_targets: vec!["germ_leopard_2a7v".into(), "ussr_t_80u".into()],
+                    missing_match_exp_class: false,
+                },
+            }],
+            mutually_exclusive: false,
+        },
+        warnings: vec![SniffWarning::StrippedExecutables {
+            files: vec!["installer.exe".into()],
+        }],
+        total_files: 3,
+        total_bytes: 2048,
+    };
+    assert!(needs_confirmation_sheet(&structured_sight));
+    let struct_sess = ImportSession::from_ready(structured_sight, true).unwrap();
+    assert!(struct_sess.sight_has_usersights_structure);
+    assert_eq!(
+        struct_sess.sight_vehicle_targets,
+        vec!["germ_leopard_2a7v", "ussr_t_80u"]
+    );
+    assert_eq!(struct_sess.resolve_sight_scope_override("ignored"), None);
+    assert!(!struct_sess.should_auto_add_match_exp_class());
 }
 
 /// Serializes GPUI tests that read/write the process-global `rust_i18n` locale so concurrent
@@ -1774,7 +1825,7 @@ fn manage_playset_selection_is_decoupled_from_home_when_idle(cx: &mut TestAppCon
     let paths = DataPaths::from_root(temp.path().join("WT-Wingman-Data"));
     let initial_store = open_idle_store(paths);
 
-    let (store, ps_a_id, ps_b_id, skin1_id, skin2_id) = cx.update(|cx| {
+    let (store, ps_a_id, ps_b_id, _skin1_id, skin2_id) = cx.update(|cx| {
         gpui_material::init(build_theme(WindowAppearance::Light), cx);
         set_reduce_motion_preference(ReduceMotionPreference::Reduce, cx);
         apply_locale(AppLocale::ZhCn, cx);
@@ -1830,8 +1881,8 @@ fn manage_playset_selection_is_decoupled_from_home_when_idle(cx: &mut TestAppCon
         (entity, p_a.id, p_b.id, skin1_id, skin2_id)
     });
 
-    assert!(wt_dir.join("UserSkins").join(&skin1_id).is_dir());
-    assert!(!wt_dir.join("UserSkins").join(&skin2_id).exists());
+    assert!(wt_dir.join("UserSkins/SkinOne").is_dir());
+    assert!(!wt_dir.join("UserSkins/SkinTwo").exists());
 
     let store_for_window = store.clone();
     let (handle, _) = cx.open_material_window(WindowOptions::default(), move |window, cx| {
@@ -1863,7 +1914,7 @@ fn manage_playset_selection_is_decoupled_from_home_when_idle(cx: &mut TestAppCon
             Some(ps_a_id.as_str()),
             "Manage switch must NEVER modify Home's active_playset_id even when idle"
         );
-        assert!(wt_dir.join("UserSkins").join(&skin1_id).is_dir());
+        assert!(wt_dir.join("UserSkins/SkinOne").is_dir());
 
         // Toggle skin2 ON in `空战B` -> mutates settings.toml only, does NOT deploy skin2 to <WT_ROOT>
         window.click(SharedString::from(format!("mod-switch-{skin2_id}")), cx);
@@ -1875,9 +1926,9 @@ fn manage_playset_selection_is_decoupled_from_home_when_idle(cx: &mut TestAppCon
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert_eq!(store.read(cx).manage_snapshot().skins.enabled_count, 1);
-        assert!(wt_dir.join("UserSkins").join(&skin1_id).is_dir());
+        assert!(wt_dir.join("UserSkins/SkinOne").is_dir());
         assert!(
-            !wt_dir.join("UserSkins").join(&skin2_id).exists(),
+            !wt_dir.join("UserSkins/SkinTwo").exists(),
             "editing non-active playset in Manage must NOT deploy to <WT_ROOT>"
         );
 
@@ -3347,6 +3398,721 @@ fn snackbar_anchors_bottom_right_without_shifting_sidebar_settings(cx: &mut Test
             "Snackbar bottom edge ({:?}) must be anchored near viewport bottom ({:?})",
             snackbar.bottom(),
             viewport.height
+        );
+    })
+    .unwrap();
+}
+
+#[gpui::test]
+fn sight_detail_sheet_inspects_structured_pack_and_edits_bare_sight(cx: &mut TestAppContext) {
+    let _locale_guard = lock_locale();
+    let temp = TempDir::new().unwrap();
+    let wt_root = temp.path().join("War Thunder");
+    fs::create_dir_all(wt_root.join("UserSights")).unwrap();
+    fs::write(wt_root.join("config.blk"), "sound{\n  enable_mod:b=no\n}\n").unwrap();
+    fs::write(wt_root.join("aces.exe"), b"").unwrap();
+    write_file(
+        &wt_root.join("lang/units.csv"),
+        "\"<ID|readonly|noverify>\";\"<English>\";\"<Chinese>\"\r\n\
+         \"ussr_t_80u_shop\";\"T-80U\";\"T-80U\"\r\n\
+         \"germ_leopard_2a7v_shop\";\"Leopard 2A7V\";\"豹 2A7V\"\r\n\
+         \"us_m4a3_75_shop\";\"M4A3 (75) W\";\"M4A3 (75) W\"\r\n"
+            .as_bytes(),
+    );
+    let sights_root = wt_root.join("UserSights");
+
+    let paths = DataPaths::from_root(temp.path().join("WT-Wingman-Data"));
+    let initial_store = open_idle_store(paths);
+
+    // Prepare 1 structured UserSights pack and 1 bare `.blk` sight lacking `matchExpClass`.
+    let pack_dir = temp.path().join("PackSights");
+    fs::create_dir_all(pack_dir.join("UserSights/ussr_t_80u")).unwrap();
+    fs::create_dir_all(pack_dir.join("UserSights/germ_leopard_2a7v")).unwrap();
+    fs::write(
+        pack_dir.join("UserSights/ussr_t_80u/t80.blk"),
+        "thousandth:t=\"ussr\"\nlineSizeMult:r=1.0\n",
+    )
+    .unwrap();
+    fs::write(
+        pack_dir.join("UserSights/germ_leopard_2a7v/leo.blk"),
+        "thousandth:t=\"nato\"\nlineSizeMult:r=1.0\n",
+    )
+    .unwrap();
+
+    let bare_blk = temp.path().join("bare_reticle.blk");
+    fs::write(&bare_blk, "thousandth:t=\"real\"\nlineSizeMult:r=1.0\n").unwrap();
+
+    let store = cx.update(|cx| {
+        gpui_material::init(build_theme(WindowAppearance::Light), cx);
+        set_reduce_motion_preference(ReduceMotionPreference::Reduce, cx);
+        apply_locale(AppLocale::ZhCn, cx);
+        cx.new(|_| initial_store)
+    });
+
+    // Configure simulated game dir, create & activate playset, and import both sights.
+    let (pack_id, bare_id) = store.update(cx, |s, cx| {
+        s.set_game_dir(wt_root.clone(), cx).unwrap();
+        s.set_user_sights_dir(Some(sights_root.clone()), cx);
+        s.set_deploy_strategy(DeployStrategy::AlwaysCopy, cx)
+            .unwrap();
+        let ps = s.create_playset("Ground RB", cx).unwrap();
+        s.switch_playset_sync(Some(ps.id), cx).unwrap();
+
+        let core = s.core_handle();
+        let plan_pack = sniff_on_core(&core, &pack_dir).unwrap();
+        let (res_pack, snap1) = commit_import_on_core(
+            &core,
+            &plan_pack,
+            vec![],
+            CommitImportOptions {
+                enable_in_active_playset: true,
+                ..CommitImportOptions::default()
+            },
+        );
+        let pid = res_pack.unwrap().import_report.imported[0].id().to_string();
+        s.apply_snapshot(snap1, cx);
+
+        let plan_bare = sniff_on_core(&core, &bare_blk).unwrap();
+        let (res_bare, snap2) = commit_import_on_core(
+            &core,
+            &plan_bare,
+            vec![],
+            CommitImportOptions {
+                sight_scope_override: Some(SightScope::Vehicles(vec!["us_m4a3_75".into()])),
+                auto_add_match_exp_class: false,
+                enable_in_active_playset: true,
+                ..CommitImportOptions::default()
+            },
+        );
+        let bid = res_bare.unwrap().import_report.imported[0].id().to_string();
+        s.apply_snapshot(snap2, cx);
+        (pid, bid)
+    });
+    assert!(sights_root.join("us_m4a3_75/bare_reticle.blk").is_file());
+
+    let store_for_window = store.clone();
+    let (handle, _) = cx.open_material_window(WindowOptions::default(), move |window, cx| {
+        cx.new(|cx| AppShell::new(store_for_window, window, cx))
+    });
+
+    // 1. Structured pack: search dropdown shows ONLY supported vehicles (translated names),
+    //    clicking applies immediately, clicking capsule removes immediately!
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("sidebar-item-manage", cx);
+        window.render_frame(cx);
+        window.click((ElementId::from("manage-category-group"), "sights"), cx);
+        window.render_frame(cx);
+
+        window.click(
+            SharedString::from(format!("sight-detail-btn-{pack_id}")),
+            cx,
+        );
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("wingman-sight-detail-sheet").is_some());
+        assert!(window.try_find("sight-target-pill-all-supported").is_some());
+        window.click("sight-detail-target-search", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.simulate_input(handle, "豹");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find("sight-target-option-germ_leopard_2a7v")
+                .is_some(),
+            "dropdown should show supported vehicle `豹 2A7V`"
+        );
+        assert!(
+            window.try_find("sight-target-option-us_m4a3_75").is_none(),
+            "dropdown must NEVER list unsupported vehicles"
+        );
+        window.click("sight-target-option-germ_leopard_2a7v", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    assert!(sights_root.join("germ_leopard_2a7v/leo.blk").is_file());
+    assert!(!sights_root.join("ussr_t_80u/t80.blk").exists());
+
+    // Click applied capsule to un-apply it!
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find("sight-target-pill-germ_leopard_2a7v")
+                .is_some()
+        );
+        window.click("sight-target-pill-germ_leopard_2a7v", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(!sights_root.join("germ_leopard_2a7v/leo.blk").exists());
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("sight-detail-close", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    // 2. Bare sight: remove `us_m4a3_75` capsule, search & apply `全载具` -> deploys to `all_tanks/`
+    //    AND auto-patches `matchExpClass`!
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(
+            SharedString::from(format!("sight-detail-btn-{bare_id}")),
+            cx,
+        );
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("sight-target-pill-us_m4a3_75").is_some());
+        window.click("sight-target-pill-us_m4a3_75", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(!sights_root.join("us_m4a3_75/bare_reticle.blk").exists());
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("sight-detail-target-search", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.simulate_input(handle, "全载具");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("sight-target-option-all_tanks").is_some());
+        window.click("sight-target-option-all_tanks", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let deployed_all = sights_root.join("all_tanks/bare_reticle.blk");
+    assert!(deployed_all.is_file());
+    let content = fs::read_to_string(&deployed_all).unwrap();
+    assert!(
+        content.contains("matchExpClass") && content.contains("exp_tank:b=yes"),
+        "expected applied all_tanks sight to auto-patch matchExpClass, got:\n{content}"
+    );
+}
+
+fn synthetic_dxt5_header(width: u32, height: u32) -> Vec<u8> {
+    let mut buf = vec![0u8; 128];
+    buf[0..4].copy_from_slice(b"DDS ");
+    buf[4..8].copy_from_slice(&124u32.to_le_bytes());
+    buf[12..16].copy_from_slice(&height.to_le_bytes());
+    buf[16..20].copy_from_slice(&width.to_le_bytes());
+    buf[76..80].copy_from_slice(&32u32.to_le_bytes());
+    buf[80..84].copy_from_slice(&0x4u32.to_le_bytes());
+    buf[84..88].copy_from_slice(b"DXT5");
+    buf
+}
+
+#[gpui::test]
+fn manage_search_and_skin_detail_sheet_fix_extensions_and_rename(cx: &mut TestAppContext) {
+    let _locale_guard = lock_locale();
+    let temp = TempDir::new().unwrap();
+    let wt_dir = temp.path().join("War Thunder");
+    setup_mock_wt_dir(&wt_dir, Some("2.41.0.18"));
+    write_file(
+        &wt_dir.join("lang/units.csv"),
+        "\"<ID|readonly|noverify>\";\"<English>\";\"<Chinese>\"\r\n\"su_27_shop\";\"Su-27\";\"\u{200B}苏-27\"\r\n".as_bytes(),
+    );
+
+    let skin1_dir = temp.path().join("Su27_Azure");
+    write_file(
+        &skin1_dir.join("su_27.blk"),
+        b"name:t=\"user\"\nreplace_tex{\n from:t=\"su_27_c*\"\n to:t=\"su_27_c.tga\"\n}\n",
+    );
+    write_file(
+        &skin1_dir.join("su_27_c.dds"),
+        &synthetic_dxt5_header(4096, 4096),
+    );
+
+    let skin2_dir = temp.path().join("F16_Demo");
+    write_file(
+        &skin2_dir.join("f_16a.blk"),
+        b"name:t=\"user\"\nreplace_tex{\n from:t=\"f16*\"\n to:t=\"f16.dds\"\n}\n",
+    );
+    write_file(
+        &skin2_dir.join("f16.dds"),
+        &synthetic_dxt5_header(2048, 2048),
+    );
+
+    let paths = DataPaths::from_root(temp.path().join("WT-Wingman-Data"));
+    let initial_store = open_idle_store(paths);
+
+    let (store, skin1_id, skin2_id) = cx.update(|cx| {
+        gpui_material::init(build_theme(WindowAppearance::Light), cx);
+        set_reduce_motion_preference(ReduceMotionPreference::Reduce, cx);
+        apply_locale(AppLocale::ZhCn, cx);
+        let entity = cx.new(|_| initial_store);
+        entity
+            .update(cx, |s, cx| s.set_game_dir(wt_dir.clone(), cx))
+            .unwrap();
+        entity
+            .update(cx, |s, cx| {
+                s.set_deploy_strategy(DeployStrategy::AlwaysCopy, cx)
+            })
+            .unwrap();
+        let ps = entity
+            .update(cx, |s, cx| s.create_playset("Air RB", cx))
+            .unwrap();
+        entity
+            .update(cx, |s, cx| s.switch_playset_sync(Some(ps.id.clone()), cx))
+            .unwrap();
+        entity.update(cx, |s, cx| s.set_manage_playset_id(Some(ps.id), cx));
+
+        let core = entity.read(cx).core_handle();
+        let enable_opts = CommitImportOptions {
+            enable_in_active_playset: true,
+            ..Default::default()
+        };
+        let (r1, _) = commit_import_on_core(
+            &core,
+            &sniff_on_core(&core, &skin1_dir).unwrap(),
+            vec![],
+            enable_opts.clone(),
+        );
+        let s1 = r1.unwrap().import_report.imported[0].id().to_owned();
+        let (r2, snap) = commit_import_on_core(
+            &core,
+            &sniff_on_core(&core, &skin2_dir).unwrap(),
+            vec![],
+            enable_opts,
+        );
+        let s2 = r2.unwrap().import_report.imported[0].id().to_owned();
+        entity.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+        (entity, s1, s2)
+    });
+
+    let store_for_window = store.clone();
+    let (handle, _) = cx.open_material_window(WindowOptions::default(), move |window, cx| {
+        cx.new(|cx| AppShell::new(store_for_window, window, cx))
+    });
+
+    // 1. Live search by localized `units.csv` vehicle name (`苏-27`) filters to Su27_Azure only
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("sidebar-item-manage", cx);
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find(SharedString::from(format!("skin-card-{skin1_id}")))
+                .is_some()
+        );
+        assert!(
+            window
+                .try_find(SharedString::from(format!("skin-card-{skin2_id}")))
+                .is_some()
+        );
+
+        window.click("manage-search-input", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.simulate_input(handle, "苏-27");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find(SharedString::from(format!("skin-card-{skin1_id}")))
+                .is_some(),
+            "localized units.csv query `苏-27` should match Su27_Azure"
+        );
+        assert!(
+            window
+                .try_find(SharedString::from(format!("skin-card-{skin2_id}")))
+                .is_none(),
+            "F16_Demo should be filtered out by `苏-27`"
+        );
+
+        // Open Skin Detail sheet for Su27_Azure
+        window.click(
+            SharedString::from(format!("skin-detail-btn-{skin1_id}")),
+            cx,
+        );
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    // 2. Verify DDS mismatch banner + one-click fix + rename
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("wingman-skin-detail-sheet").is_some());
+        assert!(window.try_find("skin-detail-mismatch-banner").is_some());
+        assert_eq!(
+            window.find("skin-detail-deploy-folder").value(),
+            Some("UserSkins/Su27_Azure")
+        );
+        // Verify Skin card subtitle shows localized vehicle name (`苏-27`) and Skin Detail hides raw ID & file lists
+        assert_eq!(
+            window
+                .find(SharedString::from(format!("skin-card-{skin1_id}-subtitle")))
+                .value(),
+            Some("苏-27")
+        );
+        for el in window.elements() {
+            for txt in [el.label(), el.value()].into_iter().flatten() {
+                assert!(
+                    txt != "su_27" && !txt.contains("4096×4096"),
+                    "Skin Detail must show translated vehicle names only and no DDS file list; found `{txt}`"
+                );
+            }
+        }
+        window.click("skin-detail-fix-ext", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("skin-detail-mismatch-banner").is_none(),
+            "mismatch banner should vanish after lossless one-click fix"
+        );
+        let blk = fs::read_to_string(wt_dir.join("UserSkins/Su27_Azure/su_27.blk")).unwrap();
+        assert!(blk.contains("to:t=\"su_27_c.dds\""));
+
+        // Focus rename input and type a suffix, then save
+        window.click("skin-detail-rename-input", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.simulate_input(handle, "_V2");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("skin-detail-rename-save", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    assert!(wt_dir.join("UserSkins/Su27_Azure_V2").is_dir());
+    assert!(!wt_dir.join("UserSkins/Su27_Azure").exists());
+}
+
+#[gpui::test]
+fn sound_detail_sheet_per_bank_toggle_effective_map_and_staleness_verify(cx: &mut TestAppContext) {
+    let _locale_guard = lock_locale();
+    let temp = TempDir::new().unwrap();
+    let wt_dir = temp.path().join("War Thunder");
+    setup_mock_wt_dir(&wt_dir, Some("2.41.0.18"));
+
+    let snd1_dir = temp.path().join("PackAlpha");
+    write_file(&snd1_dir.join("aircraft_gui.bank"), b"ALPHA_BANK");
+    let snd2_dir = temp.path().join("PackBeta");
+    write_file(&snd2_dir.join("aircraft_gui.bank"), b"BETA_BANK_LONGER");
+    let snd3_dir = temp.path().join("PackDisabled");
+    write_file(&snd3_dir.join("aircraft_gui.bank"), b"DISABLED_BANK");
+
+    let paths = DataPaths::from_root(temp.path().join("WT-Wingman-Data"));
+    let initial_store = open_idle_store(paths);
+
+    let (store, snd1_id, snd2_id, snd3_id) = cx.update(|cx| {
+        gpui_material::init(build_theme(WindowAppearance::Light), cx);
+        set_reduce_motion_preference(ReduceMotionPreference::Reduce, cx);
+        apply_locale(AppLocale::ZhCn, cx);
+        let entity = cx.new(|_| initial_store);
+        entity
+            .update(cx, |s, cx| s.set_game_dir(wt_dir.clone(), cx))
+            .unwrap();
+        let ps = entity
+            .update(cx, |s, cx| s.create_playset("AudioMix", cx))
+            .unwrap();
+        entity
+            .update(cx, |s, cx| s.switch_playset_sync(Some(ps.id.clone()), cx))
+            .unwrap();
+        entity.update(cx, |s, cx| s.set_manage_playset_id(Some(ps.id), cx));
+
+        let core = entity.read(cx).core_handle();
+        let opts = CommitImportOptions {
+            enable_in_active_playset: true,
+            ..Default::default()
+        };
+        let (r1, _) = commit_import_on_core(
+            &core,
+            &sniff_on_core(&core, &snd1_dir).unwrap(),
+            vec![],
+            opts.clone(),
+        );
+        let id1 = r1.unwrap().import_report.imported[0].id().to_owned();
+        let (r2, _) = commit_import_on_core(
+            &core,
+            &sniff_on_core(&core, &snd2_dir).unwrap(),
+            vec![],
+            opts,
+        );
+        let id2 = r2.unwrap().import_report.imported[0].id().to_owned();
+        let (r3, snap) = commit_import_on_core(
+            &core,
+            &sniff_on_core(&core, &snd3_dir).unwrap(),
+            vec![],
+            CommitImportOptions {
+                enable_in_active_playset: false,
+                ..Default::default()
+            },
+        );
+        let id3 = r3.unwrap().import_report.imported[0].id().to_owned();
+        entity.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+
+        // Bump WT major.minor version -> sound packs become stale!
+        write_file(&wt_dir.join("content/pkg_main.ver"), b"2.43.0.10\n");
+        entity.update(cx, |s, cx| s.refresh_environment(cx));
+
+        (entity, id1, id2, id3)
+    });
+
+    let store_for_window = store.clone();
+    let (handle, _) = cx.open_material_window(WindowOptions::default(), move |window, cx| {
+        cx.new(|cx| AppShell::new(store_for_window, window, cx))
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("sidebar-item-manage", cx);
+        window.render_frame(cx);
+        window.click((ElementId::from("manage-category-group"), "sounds"), cx);
+        window.render_frame(cx);
+
+        assert!(
+            window.try_find("manage-sounds-stale-banner").is_some(),
+            "stale sound banner should render when major.minor game version advances"
+        );
+
+        // Open Effective sound/mod Map sheet
+        window.click("manage-sound-effective-map", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("wingman-sound-effective-sheet").is_some());
+        window.click("sound-effective-close", cx);
+        window.render_frame(cx);
+
+        // Open Sound Detail sheet for PackAlpha
+        window.click(
+            SharedString::from(format!("sound-detail-btn-{snd1_id}")),
+            cx,
+        );
+        window.render_frame(cx);
+        assert!(window.try_find("wingman-sound-detail-sheet").is_some());
+        assert!(window.try_find("sound-detail-stale-banner").is_some());
+        for el in window.elements() {
+            for txt in [el.label(), el.value()].into_iter().flatten() {
+                assert!(
+                    !txt.contains(" 文件") && !txt.contains(" files"),
+                    "sound detail sheet must omit file count pill; found `{txt}`"
+                );
+            }
+        }
+
+        // Mark compatible -> clears staleness for PackAlpha
+        window.click("sound-detail-verify-btn", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("sound-detail-stale-banner").is_none(),
+            "staleness banner should vanish after marking sound compatible"
+        );
+
+        // Toggle `aircraft_gui.bank` OFF on PackAlpha -> PackBeta wins it and conflict clears!
+        window.click("sound-bank-switch-aircraft_gui.bank", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let sounds = &store.read(cx).manage_snapshot().sounds;
+        assert!(
+            sounds.conflicts.is_empty(),
+            "disabling conflicting .bank on PackAlpha should resolve conflict"
+        );
+        assert_eq!(sounds.effective_banks.len(), 1);
+        assert_eq!(sounds.effective_banks[0].winner_mod_id, snd2_id);
+
+        // Close PackAlpha sheet and inspect DISABLED PackDisabled: must NEVER claim "被 ... 覆盖"!
+        window.click("sound-detail-close", cx);
+        window.render_frame(cx);
+        window.click(
+            SharedString::from(format!("sound-detail-btn-{snd3_id}")),
+            cx,
+        );
+        window.render_frame(cx);
+        for el in window.elements() {
+            for txt in [el.label(), el.value()].into_iter().flatten() {
+                assert!(
+                    !txt.contains("覆盖") && !txt.contains("Overridden"),
+                    "disabled sound mod must never claim to be overridden; found `{txt}`"
+                );
+            }
+        }
+    })
+    .unwrap();
+}
+
+#[gpui::test]
+fn hangar_mission_detail_sheet_overlaps_and_playset_clone_rename(cx: &mut TestAppContext) {
+    let _locale_guard = lock_locale();
+    let temp = TempDir::new().unwrap();
+    let wt_dir = temp.path().join("War Thunder");
+    setup_mock_wt_dir(&wt_dir, Some("2.41.0.18"));
+
+    let hangar_dir = temp.path().join("OverlapHangar");
+    write_file(
+        &hangar_dir.join("my_hangar.blk"),
+        b"hangarMission:t=\"my_hangar_m.blk\"\ncameraPlanes:p2=1,1000\n",
+    );
+    write_file(&hangar_dir.join("my_hangar_m.blk"), b"mission_settings{}\n");
+    write_file(
+        &hangar_dir.join("content/pkg_local/shared_asset.blk"),
+        b"v:i=1\n",
+    );
+
+    let mission_dir = temp.path().join("OverlapMission");
+    write_file(
+        &mission_dir.join("UserMissions/test_drive.blk"),
+        b"mission_settings{ mission{ name:t=\"td\" } }\n",
+    );
+    write_file(
+        &mission_dir.join("content/pkg_local/shared_asset.blk"),
+        b"v:i=2\n",
+    );
+
+    let paths = DataPaths::from_root(temp.path().join("WT-Wingman-Data"));
+    let initial_store = open_idle_store(paths);
+
+    let (store, hangar_id) = cx.update(|cx| {
+        gpui_material::init(build_theme(WindowAppearance::Light), cx);
+        set_reduce_motion_preference(ReduceMotionPreference::Reduce, cx);
+        apply_locale(AppLocale::ZhCn, cx);
+        let entity = cx.new(|_| initial_store);
+        entity
+            .update(cx, |s, cx| s.set_game_dir(wt_dir.clone(), cx))
+            .unwrap();
+        let ps = entity
+            .update(cx, |s, cx| s.create_playset("BaseSet", cx))
+            .unwrap();
+        entity
+            .update(cx, |s, cx| s.switch_playset_sync(Some(ps.id.clone()), cx))
+            .unwrap();
+        entity.update(cx, |s, cx| s.set_manage_playset_id(Some(ps.id), cx));
+
+        let core = entity.read(cx).core_handle();
+        let opts = CommitImportOptions {
+            enable_in_active_playset: true,
+            ..Default::default()
+        };
+        let (rh, _) = commit_import_on_core(
+            &core,
+            &sniff_on_core(&core, &hangar_dir).unwrap(),
+            vec![],
+            opts.clone(),
+        );
+        let hid = rh.unwrap().import_report.imported[0].id().to_owned();
+        let (_, snap) = commit_import_on_core(
+            &core,
+            &sniff_on_core(&core, &mission_dir).unwrap(),
+            vec![],
+            opts,
+        );
+        entity.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+        (entity, hid)
+    });
+
+    let store_for_window = store.clone();
+    let (handle, _) = cx.open_material_window(WindowOptions::default(), move |window, cx| {
+        cx.new(|cx| AppShell::new(store_for_window, window, cx))
+    });
+
+    // 1. Open Hangar detail sheet -> verify overlap banner
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("sidebar-item-manage", cx);
+        window.render_frame(cx);
+        window.click((ElementId::from("manage-category-group"), "hangars"), cx);
+        window.render_frame(cx);
+        window.click(
+            SharedString::from(format!("hangar-detail-btn-{hangar_id}")),
+            cx,
+        );
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("wingman-resource-detail-sheet").is_some());
+        assert!(
+            window.try_find("resource-detail-overlap-banner").is_some(),
+            "expected content/ overlap warning banner between enabled hangar and mission"
+        );
+        window.click("resource-detail-close", cx);
+        window.render_frame(cx);
+
+        // 2. Clone playset from Manage dropdown -> switches Manage to cloned copy!
+        window.click("manage-playset-menu-trigger", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("manage-playset-menu-clone").is_some());
+        assert!(window.try_find("manage-playset-menu-rename").is_some());
+        window.click("manage-playset-menu-clone", cx);
+        window.render_frame(cx);
+
+        let ov = &store.read(cx).snapshot().overview;
+        assert_eq!(ov.playsets.len(), 2);
+        assert_eq!(store.read(cx).manage_playset_name(), Some("BaseSet (副本)"));
+
+        // 3. Rename cloned playset via Rename Playset dialog
+        window.click("manage-playset-menu-trigger", cx);
+        window.render_frame(cx);
+        window.click("manage-playset-menu-rename", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("rename-playset-dialog").is_some());
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("rename-playset-name-field", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.simulate_input(handle, "2");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("confirm", cx);
+        window.render_frame(cx);
+        let renamed = store.read(cx).manage_playset_name().unwrap().to_owned();
+        assert_ne!(renamed, "BaseSet (副本)");
+        assert!(
+            renamed.contains("BaseSet") && renamed.contains('2'),
+            "expected renamed playset to include typed character, got `{renamed}`"
         );
     })
     .unwrap();

@@ -564,6 +564,7 @@ mod tests {
             stored_path: paths.skins_dir().join("skin-1"),
             byte_size: 42_000,
             imported_at: 1_700_000_000,
+            deploy_folder_name: None,
             vehicle_ids: vec!["j_35d".into()],
             blk_files: vec!["j_35d.blk".into()],
             missing_textures: vec![],
@@ -576,6 +577,7 @@ mod tests {
             imported_at: 1_700_000_000,
             bank_files: vec!["_crew_dialogs_ground_zh.bank".into()],
             domain_tags: vec![SoundDomainTag::Crew],
+            verified_game_version: None,
         });
         store.library.upsert_sight(SightRecord {
             id: "sight-1".into(),
@@ -585,6 +587,8 @@ mod tests {
             imported_at: 1_700_000_000,
             blk_files: vec!["universal.blk".into()],
             scope: SightScope::AllTanks,
+            has_usersights_structure: false,
+            selected_targets: None,
         });
         store.library.upsert_loc(LocModRecord {
             id: "loc-1".into(),

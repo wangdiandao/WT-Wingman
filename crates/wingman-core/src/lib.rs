@@ -33,7 +33,10 @@ pub use wingman_loc::{
     has_special_loc_chars, materialize_row_handle, query_workspace_handles,
 };
 pub use wingman_mods::{
-    ArchiveFormat, BankConflict, EffectiveBankEntry, ExtractedLocPackForDiff, ImportPlan,
-    ImportReport, ImportVariant, ImportedMod, IncompleteReason, ModKind, ReconcileReport,
-    RejectedReason, SniffOutcome, SniffResult, SniffWarning, UnsupportedKind, VariantMetadata,
+    ArchiveFormat, BankConflict, ContentOverlap, DdsTextureInfo, EffectiveBankEntry,
+    ExtractedLocPackForDiff, HangarDetails, ImportPlan, ImportReport, ImportVariant, ImportedMod,
+    IncompleteReason, MissionDetails, ModKind, ReconcileReport, RejectedReason, SightDetails,
+    SightPatchReport, SkinDetails, SkinExtensionMismatch, SkinFixReport, SniffOutcome, SniffResult,
+    SniffWarning, UnsupportedKind, VariantMetadata, is_sound_version_stale, major_minor_version,
+    normalize_sight_scope,
 };

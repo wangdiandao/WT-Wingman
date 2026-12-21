@@ -12,6 +12,8 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 ### Skins, Sounds & Sights
 
+- Added human-readable `UserSkins/` deploy folder naming, universal mod renaming, pure-Rust DDS texture header inspection, lossless `.tga`↔`.dds` skin `.blk` mismatch repair, FMOD major-version staleness tracking, `content/` asset overlap checks, local `lang/units.csv` vehicle name lookup, and multi-category adoption for existing `UserSights`, `sound/mod`, and `UserMissions`.
+- Added lossless `matchExpClass` auto-patching for bare UserSight `.blk` files targeting `all_tanks` and post-import sight scope / `matchExpClass` management without mutating `global.blk`.
 - Added 6-type content-based resource sniffing and archive ingestion (`.zip`, `.rar`, `.7z`, folders, and single files) for Skins, Sounds, Sights, Localization, Hangars, and User Missions / Test Drives, including multi-variant selection and diagnostics.
 - Added deterministic sound `.bank` conflict detection and priority layering, plus first-class Hangar and User Mission / Test Drive deployment.
 
@@ -22,6 +24,8 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 ### UI & UX
 
+- Added docked detail `SideSheet` drawers for Skins (preview image, DDS specs, missing textures, `.tga`↔`.dds` repair, rename), Sounds (per-`.bank` switches, conflict attribution, major-version verification, effective `sound/mod/` map), Hangars, and Missions (`content/` overlap detection, rename), plus localized vehicle names via local `lang/units.csv`, live Manage search, contextual adopt actions, and Playset Rename / Clone controls.
+- Upgraded UserSight import & management UX: structured `UserSights/<vehicle_id>/` packs display a read-only target summary instead of ignored scope inputs, bare `.blk` sights offer default-on automatic `matchExpClass` patching, and clicking a Sight card opens a docked detail `SideSheet` with a fuzzy vehicle search dropdown and clickable translated capsules to apply or remove targets.
 - Added `wingman-editor` crate (adapted from `verve-editor`) providing Material 3 syntax-highlighted editing (`CSV`, `BLK`, and localization text with `{placeholder}`, `<color=...>`, `\t`, and `U+200B` highlighting), Find & Replace, and diagnostic markers.
 - Redesigned `Manage → Text` (`自定义文本`) into a collapsible file-tree + virtualized 3-column CSV editor with direct inline auto-save, `Favorites` quick view & star bookmarking, read-only `Raw CSV` preview, unified `1120px` Manage top-bar & container alignment, and Import Pack Diff Review with off-thread cleanup and zero-clone indexed scrolling.
 - Aligned the Home bottom status cards (`config.blk` and Library) to equal height so their bottom edges stay flush.

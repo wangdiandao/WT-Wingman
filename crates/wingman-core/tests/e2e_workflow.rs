@@ -244,6 +244,10 @@ fn full_e2e_import_playset_conflicts_vanilla_rollback_and_delete() {
     // Inspect snapshot & filesystem after full deployment!
     let snap = core.snapshot();
     assert_eq!(snap.skins.enabled_count, 1);
+    let skin_deploy_folder = snap.skins.items[0]
+        .record
+        .effective_deploy_folder()
+        .to_owned();
     assert_eq!(snap.sounds.enabled_count, 3);
     assert_eq!(snap.sights.enabled_count, 1);
     assert_eq!(snap.localization.enabled_count, 1);
@@ -258,8 +262,8 @@ fn full_e2e_import_playset_conflicts_vanilla_rollback_and_delete() {
         snap.sounds.conflicts
     );
 
-    // Verify physical deployed files
-    assert!(wt_root.join("UserSkins").join(&skin_id).is_dir());
+    // Verify physical deployed files (skins use human-readable deploy folder name)
+    assert!(wt_root.join("UserSkins").join(&skin_deploy_folder).is_dir());
     assert!(wt_root.join("sound/mod/aircraft_gui.bank").is_file());
     assert!(
         wt_root
@@ -326,7 +330,7 @@ fn full_e2e_import_playset_conflicts_vanilla_rollback_and_delete() {
     assert!(core.snapshot().overview.is_vanilla);
     assert_eq!(core.snapshot().overview.deployed_entry_count, 0);
 
-    assert!(!wt_root.join("UserSkins").join(&skin_id).exists());
+    assert!(!wt_root.join("UserSkins").join(&skin_deploy_folder).exists());
     assert!(!wt_root.join("sound/mod/aircraft_gui.bank").exists());
     assert!(
         !wt_root
@@ -362,7 +366,7 @@ fn full_e2e_import_playset_conflicts_vanilla_rollback_and_delete() {
 
     // Switch BACK to Playset -> everything redeploys cleanly!
     core.switch_playset(Some(playset.id.clone())).unwrap();
-    assert!(wt_root.join("UserSkins").join(&skin_id).is_dir());
+    assert!(wt_root.join("UserSkins").join(&skin_deploy_folder).is_dir());
     assert!(wt_root.join("sound/mod/aircraft_gui.bank").is_file());
     assert!(modern_sights.join("all_tanks/sight.blk").is_file());
 
@@ -384,7 +388,7 @@ fn full_e2e_import_playset_conflicts_vanilla_rollback_and_delete() {
     let del_report = core.delete_playset(&playset.id).unwrap().unwrap();
     assert!(del_report.is_vanilla);
     assert!(core.snapshot().overview.is_vanilla);
-    assert!(!wt_root.join("UserSkins").join(&skin_id).exists());
+    assert!(!wt_root.join("UserSkins").join(&skin_deploy_folder).exists());
     assert!(!wt_root.join("sound/mod/aircraft_gui.bank").exists());
     assert!(!modern_sights.join("all_tanks/sight.blk").exists());
 
@@ -820,7 +824,17 @@ fn running_game_locks_active_playset_while_allowing_inactive_playset_edits_witho
         .to_string();
 
     // Confirm initial deployed state in <WT_ROOT>
-    assert!(wt_root.join("UserSkins").join(&skin1_id).is_dir());
+    let skin1_deploy = core
+        .snapshot()
+        .skins
+        .items
+        .iter()
+        .find(|i| i.record.id == skin1_id)
+        .unwrap()
+        .record
+        .effective_deploy_folder()
+        .to_owned();
+    assert!(wt_root.join("UserSkins").join(&skin1_deploy).is_dir());
     assert_eq!(
         fs::read(wt_root.join("sound/mod/aircraft_gui.bank")).unwrap(),
         b"SOUND1_GUI_DATA"
@@ -935,7 +949,17 @@ fn running_game_locks_active_playset_while_allowing_inactive_playset_edits_witho
         Some(ps_other.id.as_str())
     );
     assert!(imp_other.reconcile_report.is_none());
-    assert!(!wt_root.join("UserSkins").join(&skin2_id).exists());
+    let skin2_deploy = core
+        .snapshot()
+        .skins
+        .items
+        .iter()
+        .find(|i| i.record.id == skin2_id)
+        .unwrap()
+        .record
+        .effective_deploy_folder()
+        .to_owned();
+    assert!(!wt_root.join("UserSkins").join(&skin2_deploy).exists());
     assert_eq!(
         core.snapshot_for_playset(Some(&ps_other.id))
             .skins
@@ -960,7 +984,17 @@ fn running_game_locks_active_playset_while_allowing_inactive_playset_edits_witho
     let skin3_id = imp_active.import_report.imported[0].id().to_string();
     assert_eq!(imp_active.enabled_in_playset_id, None);
     assert!(imp_active.reconcile_report.is_none());
-    assert!(!wt_root.join("UserSkins").join(&skin3_id).exists());
+    let skin3_deploy = core
+        .snapshot()
+        .skins
+        .items
+        .iter()
+        .find(|i| i.record.id == skin3_id)
+        .unwrap()
+        .record
+        .effective_deploy_folder()
+        .to_owned();
+    assert!(!wt_root.join("UserSkins").join(&skin3_deploy).exists());
     assert_eq!(core.snapshot().skins.enabled_count, 1);
 
     // 4. Removing a mod NOT enabled in the active playset succeeds cleanly while running!
@@ -981,7 +1015,7 @@ fn running_game_locks_active_playset_while_allowing_inactive_playset_edits_witho
     assert_eq!(core.snapshot().overview.playsets.len(), 2);
 
     // 6. Verify <WT_ROOT> remained 100% untouched throughout all inactive playset operations!
-    assert!(wt_root.join("UserSkins").join(&skin1_id).is_dir());
+    assert!(wt_root.join("UserSkins").join(&skin1_deploy).is_dir());
     assert_eq!(
         fs::read(wt_root.join("sound/mod/aircraft_gui.bank")).unwrap(),
         b"SOUND1_GUI_DATA"
@@ -1114,14 +1148,34 @@ fn switch_playset_keeps_shared_mods_and_skips_config_rewrite() {
     assert!(rep_a.kept_paths.is_empty());
 
     // Switch Playset A -> Playset B: Sound1 kept, Skin1 removed, Skin2 deployed, config.blk untouched!
+    let skin1_deploy = core
+        .snapshot()
+        .skins
+        .items
+        .iter()
+        .find(|i| i.record.id == skin1_id)
+        .unwrap()
+        .record
+        .effective_deploy_folder()
+        .to_owned();
+    let skin2_deploy = core
+        .snapshot()
+        .skins
+        .items
+        .iter()
+        .find(|i| i.record.id == skin2_id)
+        .unwrap()
+        .record
+        .effective_deploy_folder()
+        .to_owned();
     let rep_b = core.switch_playset(Some(ps_b.id.clone())).unwrap().unwrap();
     assert_eq!(
         rep_b.removed_paths,
-        vec![PathBuf::from("UserSkins").join(&skin1_id)]
+        vec![PathBuf::from("UserSkins").join(&skin1_deploy)]
     );
     assert_eq!(
         rep_b.deployed_paths,
-        vec![PathBuf::from("UserSkins").join(&skin2_id)]
+        vec![PathBuf::from("UserSkins").join(&skin2_deploy)]
     );
     assert_eq!(
         rep_b.kept_paths,
@@ -1310,6 +1364,472 @@ fn reorder_sound_in_playset_handles_active_inactive_disabled_and_running_lock() 
         fs::read(wt_root.join("sound/mod/aircraft_gui.bank")).unwrap(),
         b"BETA_BANK_LONGER"
     );
+}
+
+#[test]
+fn sight_auto_patch_scope_update_and_structured_pack_inspection() {
+    let tmp = TempDir::new().unwrap();
+    let wt_root = tmp.path().join("War Thunder");
+    setup_simulated_wt_dir(&wt_root);
+    let sights_root = tmp.path().join("ModernUserSights");
+    fs::create_dir_all(&sights_root).unwrap();
+
+    let data_paths = DataPaths::from_root(tmp.path().join("WT-Wingman-Data"));
+    let proc_checker = ToggleProcessChecker::default();
+    let mut core =
+        WingmanCore::open_with_process_checker(data_paths, proc_checker.clone()).unwrap();
+    core.set_game_dir(wt_root.clone()).unwrap();
+    core.set_user_sights_dir(Some(sights_root.clone()));
+    core.set_deploy_strategy(DeployStrategy::AlwaysCopy)
+        .unwrap();
+
+    let ps = core.create_playset("Ground RB").unwrap();
+    core.switch_playset(Some(ps.id.clone())).unwrap();
+
+    // 1. Bare sight `.blk` lacking `matchExpClass` with `auto_add_match_exp_class = true`
+    let bare_blk = tmp.path().join("universal_bare.blk");
+    let raw_bare = "thousandth:t=\"ussr\"\r\nlineSizeMult:r=1.2\r\n";
+    fs::write(&bare_blk, raw_bare).unwrap();
+
+    let plan_bare = core.sniff_path(&bare_blk).unwrap();
+    let rep_bare = core
+        .commit_import(
+            &plan_bare,
+            vec![],
+            CommitImportOptions {
+                sight_scope_override: Some(wingman_core::SightScope::AllTanks),
+                auto_add_match_exp_class: true,
+                enable_in_active_playset: true,
+                ..CommitImportOptions::default()
+            },
+        )
+        .unwrap();
+    let bare_id = rep_bare.import_report.imported[0].id().to_string();
+
+    // Original source file untouched; deployed file patched with matchExpClass in `all_tanks/`
+    assert_eq!(fs::read_to_string(&bare_blk).unwrap(), raw_bare);
+    let deployed_all = sights_root.join("all_tanks/universal_bare.blk");
+    assert!(deployed_all.is_file());
+    let deployed_text = fs::read_to_string(&deployed_all).unwrap();
+    assert!(deployed_text.contains("matchExpClass"));
+    assert!(deployed_text.contains("exp_tank:b=yes"));
+
+    let details_bare = core.inspect_sight(&bare_id).unwrap();
+    assert!(!details_bare.has_subdir_layout);
+    assert_eq!(details_bare.target_dirs, vec!["all_tanks"]);
+    assert_eq!(details_bare.missing_match_exp_class_count, 0);
+
+    // 2. Bare sight imported for specific vehicle WITHOUT patching, then switched to all_tanks
+    //    with auto-patch!
+    let spec_blk = tmp.path().join("short_75.blk");
+    fs::write(&spec_blk, "thousandth:t=\"nato\"\nlineSizeMult:r=1.0\n").unwrap();
+    let plan_spec = core.sniff_path(&spec_blk).unwrap();
+    let rep_spec = core
+        .commit_import(
+            &plan_spec,
+            vec![],
+            CommitImportOptions {
+                sight_scope_override: Some(wingman_core::SightScope::Vehicles(vec![
+                    " us_m4a3_75 ".into(),
+                    "us_m4a3_75".into(),
+                ])),
+                auto_add_match_exp_class: false,
+                enable_in_active_playset: true,
+                ..CommitImportOptions::default()
+            },
+        )
+        .unwrap();
+    let spec_id = rep_spec.import_report.imported[0].id().to_string();
+    let deployed_veh = sights_root.join("us_m4a3_75/short_75.blk");
+    assert!(deployed_veh.is_file());
+    assert!(
+        !fs::read_to_string(&deployed_veh)
+            .unwrap()
+            .contains("matchExpClass")
+    );
+
+    let details_spec = core.inspect_sight(&spec_id).unwrap();
+    assert!(!details_spec.has_subdir_layout);
+    assert_eq!(details_spec.target_dirs, vec!["us_m4a3_75"]);
+    assert_eq!(details_spec.missing_match_exp_class_count, 1);
+
+    // Update scope to AllTanks with auto-patch -> old vehicle dir removed, all_tanks patched!
+    core.update_sight_scope(&spec_id, wingman_core::SightScope::AllTanks, true)
+        .unwrap();
+    assert!(!deployed_veh.exists());
+    let deployed_spec_all = sights_root.join("all_tanks/short_75.blk");
+    assert!(deployed_spec_all.is_file());
+    assert!(
+        fs::read_to_string(&deployed_spec_all)
+            .unwrap()
+            .contains("exp_SPAA:b=yes")
+    );
+    let details_after = core.inspect_sight(&spec_id).unwrap();
+    assert_eq!(details_after.target_dirs, vec!["all_tanks"]);
+    assert_eq!(details_after.missing_match_exp_class_count, 0);
+
+    // 3. Structured `UserSights/<vehicle_id>/` pack preserves layout and rejects scope mutation
+    let pack_zip = tmp.path().join("StructuredSights.zip");
+    make_synthetic_zip(
+        &pack_zip,
+        &[
+            (
+                "UserSights/ussr_t_80u/t80.blk",
+                b"thousandth:t=\"ussr\"\nlineSizeMult:r=1.0\n",
+            ),
+            (
+                "UserSights/germ_leopard_2a7v/leo.blk",
+                b"thousandth:t=\"nato\"\nlineSizeMult:r=1.0\n",
+            ),
+        ],
+    );
+    let plan_pack = core.sniff_path(&pack_zip).unwrap();
+    let rep_pack = core
+        .commit_import(
+            &plan_pack,
+            vec![],
+            CommitImportOptions {
+                // Attempted override must be ignored for structured packs!
+                sight_scope_override: Some(wingman_core::SightScope::AllTanks),
+                auto_add_match_exp_class: true,
+                enable_in_active_playset: true,
+                ..CommitImportOptions::default()
+            },
+        )
+        .unwrap();
+    let pack_id = rep_pack.import_report.imported[0].id().to_string();
+    assert!(sights_root.join("ussr_t_80u/t80.blk").is_file());
+    assert!(sights_root.join("germ_leopard_2a7v/leo.blk").is_file());
+
+    let details_pack = core.inspect_sight(&pack_id).unwrap();
+    assert!(details_pack.has_subdir_layout);
+    assert_eq!(
+        details_pack.target_dirs,
+        vec!["germ_leopard_2a7v", "ussr_t_80u"]
+    );
+    assert_eq!(details_pack.missing_match_exp_class_count, 0);
+    assert!(
+        core.update_sight_scope(&pack_id, wingman_core::SightScope::AllTanks, false)
+            .is_err()
+    );
+    assert!(core.patch_sight_match_exp_class(&pack_id).is_err());
+
+    // Selective target filtering on structured pack: keeps ONLY supported selected subdirs
+    core.update_sight_targets(
+        &pack_id,
+        Some(vec![
+            "germ_leopard_2a7v".into(),
+            "unsupported_vehicle_id".into(),
+        ]),
+        false,
+    )
+    .unwrap();
+    assert!(sights_root.join("germ_leopard_2a7v/leo.blk").is_file());
+    assert!(!sights_root.join("ussr_t_80u/t80.blk").exists());
+
+    // Clear all targets on structured pack -> removes remaining deployed sight file
+    core.update_sight_targets(&pack_id, Some(vec![]), false)
+        .unwrap();
+    assert!(!sights_root.join("germ_leopard_2a7v/leo.blk").exists());
+
+    // Restore all supported targets (`None`) -> redeploys both
+    core.update_sight_targets(&pack_id, None, false).unwrap();
+    assert!(sights_root.join("ussr_t_80u/t80.blk").is_file());
+    assert!(sights_root.join("germ_leopard_2a7v/leo.blk").is_file());
+}
+
+fn make_synthetic_dds_dxt5(width: u32, height: u32) -> Vec<u8> {
+    let mut buf = vec![0u8; 128];
+    buf[0..4].copy_from_slice(b"DDS ");
+    buf[4..8].copy_from_slice(&124u32.to_le_bytes());
+    buf[12..16].copy_from_slice(&height.to_le_bytes());
+    buf[16..20].copy_from_slice(&width.to_le_bytes());
+    buf[76..80].copy_from_slice(&32u32.to_le_bytes());
+    buf[80..84].copy_from_slice(&0x4u32.to_le_bytes()); // DDPF_FOURCC
+    buf[84..88].copy_from_slice(b"DXT5");
+    buf
+}
+
+fn make_synthetic_dds_dx10_bc7(width: u32, height: u32) -> Vec<u8> {
+    let mut buf = vec![0u8; 148];
+    buf[0..4].copy_from_slice(b"DDS ");
+    buf[4..8].copy_from_slice(&124u32.to_le_bytes());
+    buf[12..16].copy_from_slice(&height.to_le_bytes());
+    buf[16..20].copy_from_slice(&width.to_le_bytes());
+    buf[76..80].copy_from_slice(&32u32.to_le_bytes());
+    buf[80..84].copy_from_slice(&0x4u32.to_le_bytes());
+    buf[84..88].copy_from_slice(b"DX10");
+    buf[128..132].copy_from_slice(&98u32.to_le_bytes()); // DXGI_FORMAT_BC7_UNORM
+    buf
+}
+
+#[test]
+fn phase2_skins_sounds_hangars_missions_and_adopt_workflows() {
+    let tmp = TempDir::new().unwrap();
+    let wt_root = tmp.path().join("War Thunder");
+    setup_simulated_wt_dir(&wt_root);
+    // Write a realistic game version marker (`content/pkg_main.ver`) and `lang/units.csv`
+    fs::create_dir_all(wt_root.join("content")).unwrap();
+    fs::write(wt_root.join("content/pkg_main.ver"), "2.41.0.18\n").unwrap();
+    fs::write(
+        wt_root.join("lang/units.csv"),
+        "\"<ID|readonly|noverify>\";\"<English>\";\"<Chinese>\"\r\n\
+         \"su_27_shop\";\"Su-27\";\"\u{200B}苏-27\"\r\n\
+         \"ussr_t_80u_0\";\"T-80U\";\"T-80U 主战坦克\"\r\n",
+    )
+    .unwrap();
+
+    let sights_root = tmp.path().join("ModernUserSights");
+    fs::create_dir_all(&sights_root).unwrap();
+
+    let data_paths = DataPaths::from_root(tmp.path().join("WT-Wingman-Data"));
+    let proc_checker = ToggleProcessChecker::default();
+    let mut core =
+        WingmanCore::open_with_process_checker(data_paths, proc_checker.clone()).unwrap();
+    core.set_game_dir(wt_root.clone()).unwrap();
+    core.set_user_sights_dir(Some(sights_root.clone()));
+    core.set_deploy_strategy(DeployStrategy::AlwaysCopy)
+        .unwrap();
+
+    let ps = core.create_playset("FullSuite").unwrap();
+    core.switch_playset(Some(ps.id.clone())).unwrap();
+
+    // 1. Skin with human-readable deploy folder, DDS headers, `.tga`->`.dds` mismatch, cover, rename, units.csv lookup
+    let skin_zip = tmp.path().join("Su27_Azure.zip");
+    let dxt5_bytes = make_synthetic_dds_dxt5(4096, 4096);
+    let bc7_bytes = make_synthetic_dds_dx10_bc7(2048, 2048);
+    make_synthetic_zip(
+        &skin_zip,
+        &[
+            (
+                "su_27.blk",
+                b"name:t=\"user\"\r\n// preserve comment\r\nreplace_tex{\r\n  from:t=\"su_27_c*\"\r\n  to:t=\"su_27_c.tga\"\r\n}\r\nreplace_tex{\r\n  from:t=\"su_27_n*\"\r\n  to:t=\"su_27_n.dds\"\r\n}\r\n",
+            ),
+            ("su_27_c.dds", &dxt5_bytes),
+            ("su_27_n.dds", &bc7_bytes),
+        ],
+    );
+
+    let p_skin = core.sniff_path(&skin_zip).unwrap();
+    let r_skin = core
+        .commit_import(
+            &p_skin,
+            vec![],
+            CommitImportOptions {
+                enable_in_active_playset: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let skin_id = r_skin.import_report.imported[0].id().to_string();
+
+    // Verify localized vehicle name from `units.csv` (ZhCn default, `\u{200B}` stripped)
+    let snap_zh = core.snapshot();
+    let skin_item_zh = snap_zh
+        .skins
+        .items
+        .iter()
+        .find(|i| i.record.id == skin_id)
+        .unwrap();
+    assert_eq!(skin_item_zh.vehicle_display_names, vec!["苏-27"]);
+    let initial_folder = skin_item_zh.record.effective_deploy_folder().to_owned();
+    assert_eq!(initial_folder, "Su27_Azure");
+    assert!(wt_root.join("UserSkins").join("Su27_Azure").is_dir());
+
+    // Switch language to EnUs -> vehicle_display_names switches to English!
+    core.set_language(Language::EnUs).unwrap();
+    let snap_en = core.snapshot();
+    assert_eq!(snap_en.skins.items[0].vehicle_display_names, vec!["Su-27"]);
+    core.set_language(Language::ZhCn).unwrap();
+
+    // Inspect skin: DDS specs + `.tga`->`.dds` mismatch detected!
+    let skin_details = core.inspect_skin(&skin_id).unwrap();
+    assert_eq!(skin_details.dds_textures.len(), 2);
+    assert!(
+        skin_details
+            .dds_textures
+            .iter()
+            .any(|d| d.file_name == "su_27_c.dds" && d.width == 4096 && d.format == "DXT5")
+    );
+    assert!(
+        skin_details
+            .dds_textures
+            .iter()
+            .any(|d| d.file_name == "su_27_n.dds" && d.width == 2048 && d.format == "BC7")
+    );
+    assert_eq!(skin_details.extension_mismatches.len(), 1);
+    assert_eq!(
+        skin_details.extension_mismatches[0].referenced,
+        "su_27_c.tga"
+    );
+    assert_eq!(
+        skin_details.extension_mismatches[0].actual_on_disk,
+        "su_27_c.dds"
+    );
+
+    // One-click lossless fix -> re-inspect clears mismatch & preserves comment!
+    let (fix_report, _) = core.fix_skin_texture_extensions(&skin_id).unwrap();
+    assert_eq!(fix_report.fixed_entries, 1);
+    let skin_details_fixed = core.inspect_skin(&skin_id).unwrap();
+    assert!(skin_details_fixed.extension_mismatches.is_empty());
+    let deployed_blk = fs::read_to_string(wt_root.join("UserSkins/Su27_Azure/su_27.blk")).unwrap();
+    assert!(deployed_blk.contains("// preserve comment"));
+    assert!(deployed_blk.contains("to:t=\"su_27_c.dds\""));
+
+    // Set custom cover preview image
+    let cover_src = tmp.path().join("custom_cover.png");
+    fs::write(&cover_src, b"\x89PNG\r\n\x1a\nFAKEPNG").unwrap();
+    let saved_cover = core.set_skin_preview_image(&skin_id, &cover_src).unwrap();
+    assert!(saved_cover.is_file());
+    assert_eq!(
+        core.inspect_skin(&skin_id)
+            .unwrap()
+            .preview_image
+            .as_deref(),
+        Some(saved_cover.as_path())
+    );
+
+    // Rename skin -> moves UserSkins/Su27_Azure -> UserSkins/Su-27 Blue Flanker cleanly!
+    core.rename_mod(ModKind::Skin, &skin_id, "Su-27 Blue Flanker")
+        .unwrap();
+    assert!(!wt_root.join("UserSkins/Su27_Azure").exists());
+    assert!(wt_root.join("UserSkins/Su-27 Blue Flanker").is_dir());
+    assert_eq!(
+        core.snapshot().skins.items[0].record.display_name,
+        "Su-27 Blue Flanker"
+    );
+
+    // 2. Sound FMOD major-version staleness & mark_sound_verified
+    let snd_zip = tmp.path().join("CrewVoice.zip");
+    make_synthetic_zip(&snd_zip, &[("_crew_dialogs_ground_zh.bank", b"BANKDATA")]);
+    let p_snd = core.sniff_path(&snd_zip).unwrap();
+    let snd_id = core
+        .commit_import(
+            &p_snd,
+            vec![],
+            CommitImportOptions {
+                enable_in_active_playset: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .import_report
+        .imported[0]
+        .id()
+        .to_string();
+
+    // Freshly imported against 2.41.0.18 -> NOT stale
+    let snap_snd_ok = core.snapshot();
+    assert_eq!(snap_snd_ok.sounds.stale_count, 0);
+    assert!(!snap_snd_ok.sounds.items[0].is_version_stale);
+
+    // Game updates to 2.43.0.10 -> refresh_environment flags sound as stale!
+    fs::write(wt_root.join("content/pkg_main.ver"), "2.43.0.10\n").unwrap();
+    let snap_snd_stale = core.refresh_environment();
+    assert_eq!(snap_snd_stale.sounds.stale_count, 1);
+    assert!(snap_snd_stale.sounds.items[0].is_version_stale);
+
+    // Mark verified -> stale clears!
+    core.mark_sound_verified(&snd_id).unwrap();
+    let snap_snd_verified = core.snapshot();
+    assert_eq!(snap_snd_verified.sounds.stale_count, 0);
+    assert!(!snap_snd_verified.sounds.items[0].is_version_stale);
+
+    // 3. Hangar + Mission `content/` overlap detection
+    let hangar_zip = tmp.path().join("SharedHangar.zip");
+    make_synthetic_zip(
+        &hangar_zip,
+        &[
+            (
+                "my_hangar.blk",
+                b"hangarMission:t=\"my_hangar_m.blk\"\ncameraPlanes:p2=1,1000\n",
+            ),
+            ("my_hangar_m.blk", b"mission_settings{}\n"),
+            ("content/pkg_local/shared_asset.blk", b"v:i=1\n"),
+        ],
+    );
+    let mission_zip = tmp.path().join("SharedMission.zip");
+    make_synthetic_zip(
+        &mission_zip,
+        &[
+            (
+                "UserMissions/test_drive.blk",
+                b"mission_settings{ mission{ name:t=\"td\" } }\n",
+            ),
+            ("content/pkg_local/shared_asset.blk", b"v:i=2\n"),
+        ],
+    );
+    let hangar_id = core
+        .commit_import(
+            &core.sniff_path(&hangar_zip).unwrap(),
+            vec![],
+            CommitImportOptions {
+                enable_in_active_playset: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .import_report
+        .imported[0]
+        .id()
+        .to_string();
+    let mission_id = core
+        .commit_import(
+            &core.sniff_path(&mission_zip).unwrap(),
+            vec![],
+            CommitImportOptions {
+                enable_in_active_playset: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .import_report
+        .imported[0]
+        .id()
+        .to_string();
+
+    let h_details = core.inspect_hangar(&hangar_id, Some(&ps.id)).unwrap();
+    assert_eq!(h_details.content_overlaps.len(), 1);
+    assert_eq!(h_details.content_overlaps[0].other_mod_id, mission_id);
+    assert_eq!(
+        h_details.content_overlaps[0].relative_path,
+        "content/pkg_local/shared_asset.blk"
+    );
+
+    let m_details = core.inspect_mission(&mission_id, Some(&ps.id)).unwrap();
+    assert_eq!(m_details.content_overlaps.len(), 1);
+    assert_eq!(m_details.content_overlaps[0].other_mod_id, hangar_id);
+
+    // 4. Contextual non-destructive Adopt for Sights, Sounds, Missions
+    fs::create_dir_all(sights_root.join("germ_tiger_h1")).unwrap();
+    fs::write(
+        sights_root.join("germ_tiger_h1/tiger_manual.blk"),
+        "thousandth:t=\"real\"\n",
+    )
+    .unwrap();
+    let adopted_sights = core.adopt_existing_user_sights().unwrap();
+    assert_eq!(adopted_sights.len(), 1);
+    assert!(sights_root.join("germ_tiger_h1/tiger_manual.blk").is_file());
+    // Re-running adopt is idempotent (skips already-adopted name)
+    assert!(core.adopt_existing_user_sights().unwrap().is_empty());
+
+    fs::create_dir_all(wt_root.join("sound/mod")).unwrap();
+    fs::write(wt_root.join("sound/mod/manual_rwr.bank"), b"MANUAL_BANK").unwrap();
+    let adopted_sounds = core.adopt_existing_sound_mods().unwrap();
+    assert_eq!(adopted_sounds.len(), 1);
+    assert!(wt_root.join("sound/mod/manual_rwr.bank").is_file());
+    assert!(core.adopt_existing_sound_mods().unwrap().is_empty());
+
+    fs::create_dir_all(wt_root.join("UserMissions")).unwrap();
+    fs::write(
+        wt_root.join("UserMissions/manual_poly.blk"),
+        "mission_settings{ mission{ name:t=\"manual_poly\" } }\n",
+    )
+    .unwrap();
+    let adopted_missions = core.adopt_existing_user_missions().unwrap();
+    assert_eq!(adopted_missions.len(), 1);
+    assert!(wt_root.join("UserMissions/manual_poly.blk").is_file());
+    assert!(core.adopt_existing_user_missions().unwrap().is_empty());
 }
 
 #[test]
