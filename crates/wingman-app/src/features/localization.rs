@@ -44,7 +44,7 @@ use wingman_editor::{CodeEditor, EditorLanguage, EditorState, create_editor_stat
 use crate::components::import_sheet::loc_paradigm_label;
 use crate::components::{TOOLBAR_CONTROL_HEIGHT_PX, render_toolbar_search_field, tonal_pill};
 use crate::icons::{symbol_icon, symbol_icon_filled};
-use crate::store::{AppStore, format_core_error, lock_and_run};
+use crate::store::{AppStore, discard_staged_on_core, format_core_error, lock_and_run_for_manage};
 use crate::theme::role_color;
 
 const SIDEBAR_WIDTH_PX: f32 = 204.0;
@@ -466,25 +466,37 @@ impl LocalizationView {
         self.editing_cell = None;
         self.diff_search_input
             .update(cx, |input, cx| input.set_value("", window, cx));
+        let next_source_path = preview.source_path.clone();
         if let Some(old) = self
             .diff_session
             .replace(LocDiffSession::from_preview(preview))
         {
-            Self::drop_diff_session_off_thread(old, cx);
+            let discard_core = if old.preview.source_path != next_source_path {
+                Some(self.store.read(cx).core_handle())
+            } else {
+                None
+            };
+            Self::drop_diff_session_off_thread(old, discard_core, cx);
         }
         cx.notify();
     }
 
-    /// Closes the Diff Review workspace immediately and drops its heavy `Send` payload off-thread
-    /// so discarding a large localization pack never stalls the UI thread.
+    /// Closes the Diff Review workspace immediately, discards any cached staged extraction, and
+    /// drops its heavy `Send` payload off-thread so discarding a large localization pack never
+    /// stalls the UI thread.
     fn close_diff_session(&mut self, cx: &mut Context<Self>) {
         if let Some(old) = self.diff_session.take() {
-            Self::drop_diff_session_off_thread(old, cx);
+            let core = self.store.read(cx).core_handle();
+            Self::drop_diff_session_off_thread(old, Some(core), cx);
         }
         cx.notify();
     }
 
-    fn drop_diff_session_off_thread(old: LocDiffSession, cx: &App) {
+    fn drop_diff_session_off_thread(
+        old: LocDiffSession,
+        discard_core: Option<Arc<std::sync::Mutex<crate::store::AppCore>>>,
+        cx: &App,
+    ) {
         let LocDiffSession {
             preview,
             enabled_files,
@@ -494,6 +506,9 @@ impl LocalizationView {
         } = old;
         cx.background_executor()
             .spawn(async move {
+                if let Some(core) = discard_core {
+                    discard_staged_on_core(&core, &preview.source_path);
+                }
                 drop(filtered_indices);
                 drop(selected);
                 drop(enabled_files);
@@ -775,10 +790,11 @@ impl LocalizationView {
         let key_for_toast = key.clone();
 
         cx.spawn_in(window, async move |weak, cx| {
-            let (res, snap) = cx
+            let (res, active_snap, manage_snap) = cx
                 .background_executor()
                 .spawn(async move {
-                    lock_and_run(&core, |c| {
+                    let manage_id = Some(playset_id.clone());
+                    lock_and_run_for_manage(&core, manage_id, |c| {
                         c.set_loc_entry(
                             &playset_id,
                             &target_csv,
@@ -793,7 +809,7 @@ impl LocalizationView {
                 .await;
 
             let _ = cx.update(|window, cx| {
-                store.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+                store.update(cx, |s, cx| s.apply_snapshots(active_snap, manage_snap, cx));
                 let _ = weak.update(cx, |view, cx| {
                     view.invalidate_cache();
                     cx.notify();
@@ -837,10 +853,11 @@ impl LocalizationView {
         let key_for_toast = key.clone();
 
         cx.spawn_in(window, async move |weak, cx| {
-            let (res, snap) = cx
+            let (res, active_snap, manage_snap) = cx
                 .background_executor()
                 .spawn(async move {
-                    lock_and_run(&core, |c| {
+                    let manage_id = Some(playset_id.clone());
+                    lock_and_run_for_manage(&core, manage_id, |c| {
                         c.revert_loc_entry(&playset_id, &target_csv, &key, &language)
                             .map_err(Box::new)
                     })
@@ -848,7 +865,7 @@ impl LocalizationView {
                 .await;
 
             let _ = cx.update(|window, cx| {
-                store.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+                store.update(cx, |s, cx| s.apply_snapshots(active_snap, manage_snap, cx));
                 let _ = weak.update(cx, |view, cx| {
                     view.invalidate_cache();
                     cx.notify();
@@ -891,10 +908,11 @@ impl LocalizationView {
         let on_toast = Rc::clone(&self.callbacks.on_toast);
 
         cx.spawn_in(window, async move |weak, cx| {
-            let (res, snap) = cx
+            let (res, active_snap, manage_snap) = cx
                 .background_executor()
                 .spawn(async move {
-                    lock_and_run(&core, |c| {
+                    let manage_id = Some(playset_id.clone());
+                    lock_and_run_for_manage(&core, manage_id, |c| {
                         c.revert_loc_source(&playset_id, &source_id)
                             .map_err(Box::new)
                     })
@@ -902,7 +920,7 @@ impl LocalizationView {
                 .await;
 
             let _ = cx.update(|window, cx| {
-                store.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+                store.update(cx, |s, cx| s.apply_snapshots(active_snap, manage_snap, cx));
                 let _ = weak.update(cx, |view, cx| {
                     view.invalidate_cache();
                     cx.notify();
@@ -940,17 +958,18 @@ impl LocalizationView {
         let on_toast = Rc::clone(&self.callbacks.on_toast);
 
         cx.spawn_in(window, async move |weak, cx| {
-            let (res, snap) = cx
+            let (res, active_snap, manage_snap) = cx
                 .background_executor()
                 .spawn(async move {
-                    lock_and_run(&core, |c| {
+                    let manage_id = Some(playset_id.clone());
+                    lock_and_run_for_manage(&core, manage_id, |c| {
                         c.revert_all_loc_entries(&playset_id).map_err(Box::new)
                     })
                 })
                 .await;
 
             let _ = cx.update(|window, cx| {
-                store.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+                store.update(cx, |s, cx| s.apply_snapshots(active_snap, manage_snap, cx));
                 let _ = weak.update(cx, |view, cx| {
                     view.invalidate_cache();
                     cx.notify();
@@ -968,20 +987,25 @@ impl LocalizationView {
     }
 
     fn run_enable_test_localization(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let core = self.store.read(cx).core_handle();
+        let (core, manage_playset_id) = {
+            let s = self.store.read(cx);
+            (s.core_handle(), s.manage_playset_id().map(str::to_owned))
+        };
         let store = self.store.clone();
         let on_toast = Rc::clone(&self.callbacks.on_toast);
 
         cx.spawn_in(window, async move |weak, cx| {
-            let (res, snap) = cx
+            let (res, active_snap, manage_snap) = cx
                 .background_executor()
                 .spawn(async move {
-                    lock_and_run(&core, |c| c.enable_test_localization().map_err(Box::new))
+                    lock_and_run_for_manage(&core, manage_playset_id, |c| {
+                        c.enable_test_localization().map_err(Box::new)
+                    })
                 })
                 .await;
 
             let _ = cx.update(|window, cx| {
-                store.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+                store.update(cx, |s, cx| s.apply_snapshots(active_snap, manage_snap, cx));
                 let _ = weak.update(cx, |view, cx| {
                     view.invalidate_cache();
                     cx.notify();
@@ -997,20 +1021,25 @@ impl LocalizationView {
     }
 
     fn run_refresh_lang(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let core = self.store.read(cx).core_handle();
+        let (core, manage_playset_id) = {
+            let s = self.store.read(cx);
+            (s.core_handle(), s.manage_playset_id().map(str::to_owned))
+        };
         let store = self.store.clone();
 
         cx.spawn_in(window, async move |weak, cx| {
-            let snap = cx
+            let (_, active_snap, manage_snap) = cx
                 .background_executor()
                 .spawn(async move {
-                    let mut guard = core.lock().expect("WingmanCore mutex poisoned");
-                    guard.refresh_loc_base()
+                    lock_and_run_for_manage(&core, manage_playset_id, |c| {
+                        c.refresh_loc_base();
+                        Ok(())
+                    })
                 })
                 .await;
 
             let _ = cx.update(|_window, cx| {
-                store.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+                store.update(cx, |s, cx| s.apply_snapshots(active_snap, manage_snap, cx));
                 let _ = weak.update(cx, |view, cx| {
                     view.invalidate_cache();
                     cx.notify();
@@ -1054,10 +1083,11 @@ impl LocalizationView {
         let on_toast = Rc::clone(&self.callbacks.on_toast);
 
         cx.spawn_in(window, async move |weak, cx| {
-            let (res, snap) = cx
+            let (res, active_snap, manage_snap) = cx
                 .background_executor()
                 .spawn(async move {
-                    lock_and_run(&core, |c| {
+                    let manage_id = Some(playset_id.clone());
+                    lock_and_run_for_manage(&core, manage_id, |c| {
                         c.toggle_loc_favorite(&playset_id, &target_csv, &key)
                             .map_err(Box::new)
                     })
@@ -1065,7 +1095,7 @@ impl LocalizationView {
                 .await;
 
             let _ = cx.update(|window, cx| {
-                store.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+                store.update(cx, |s, cx| s.apply_snapshots(active_snap, manage_snap, cx));
                 let _ = weak.update(cx, |_view, cx| {
                     cx.notify();
                 });
@@ -1100,9 +1130,9 @@ impl LocalizationView {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    let guard = core.lock().expect("WingmanCore mutex poisoned");
+                    let mut guard = core.lock().expect("WingmanCore mutex poisoned");
                     guard
-                        .preview_loc_pack_diff(
+                        .preview_loc_pack_diff_mut(
                             playset_id.as_deref(),
                             &source_path,
                             variant_id.as_deref(),
@@ -1163,10 +1193,11 @@ impl LocalizationView {
         let pack_for_toast = pack_name.clone();
 
         cx.spawn_in(window, async move |weak, cx| {
-            let (res, snap) = cx
+            let (res, active_snap, manage_snap) = cx
                 .background_executor()
                 .spawn(async move {
-                    lock_and_run(&core, |c| {
+                    let manage_id = Some(playset_id.clone());
+                    lock_and_run_for_manage(&core, manage_id, |c| {
                         c.apply_loc_pack_diff(&playset_id, &pack_name, paradigm, &items)
                             .map_err(Box::new)
                     })
@@ -1174,7 +1205,7 @@ impl LocalizationView {
                 .await;
 
             let _ = cx.update(|window, cx| {
-                store.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+                store.update(cx, |s, cx| s.apply_snapshots(active_snap, manage_snap, cx));
                 match res {
                     Ok((_, count, _)) => {
                         let _ = weak.update(cx, |view, cx| {
