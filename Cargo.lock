@@ -7597,6 +7597,7 @@ dependencies = [
  "gpui_platform",
  "rust-i18n",
  "tempfile",
+ "wingman-blk",
  "wingman-core",
  "wingman-editor",
  "wingman-sys",

@@ -2,7 +2,9 @@
 
 pub mod import_sheet;
 pub mod playset_menu;
+pub mod preview_pane;
 pub mod resource_detail_sheet;
+pub mod sight_canvas;
 pub mod sight_detail_sheet;
 pub mod skin_detail_sheet;
 pub mod sound_detail_sheet;
