@@ -21,6 +21,7 @@ gpui-material.workspace = true
 gpui-material-symbols.workspace = true
 gpui_platform.workspace = true
 rust-i18n.workspace = true
+wingman-blk.workspace = true
 wingman-core.workspace = true
 wingman-editor.workspace = true
 wingman-sys.workspace = true
