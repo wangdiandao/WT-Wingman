@@ -20,15 +20,16 @@ pub mod sound;
 pub use archive::{
     ArchiveFormat, DANGEROUS_EXTENSIONS, DEFAULT_MAX_FILES, DEFAULT_MAX_NESTED_DEPTH,
     DEFAULT_MAX_TOTAL_BYTES, ExtractBudget, ExtractedFile, ExtractedSource, detect_archive_magic,
-    detect_source_format, extract_source, is_dangerous_executable, is_ignored_metadata_path,
-    sanitize_archive_path,
+    detect_source_format, extract_source, extract_source_in_dir, is_dangerous_executable,
+    is_ignored_metadata_path, sanitize_archive_path,
 };
-pub use deployer::{ReconcileOptions, ReconcileReport, reconcile_playset};
+pub use deployer::{ReconcileOptions, ReconcileReport, SurfaceMask, reconcile_playset};
 pub use error::{ModsError, SecurityViolation};
 pub use importer::{
     ExtractedLocPackForDiff, ImportOptions, ImportReport, ImportedMod, extract_loc_pack_for_diff,
-    import_from_path, import_from_path_with_budget, scan_and_adopt_sound_mods,
-    scan_and_adopt_user_missions, scan_and_adopt_user_sights, scan_and_adopt_user_skins,
+    extract_loc_pack_for_diff_from_extracted, import_from_extracted, import_from_path,
+    import_from_path_with_budget, scan_and_adopt_sound_mods, scan_and_adopt_user_missions,
+    scan_and_adopt_user_sights, scan_and_adopt_user_skins,
 };
 pub use inspect::{
     ContentOverlap, HangarDetails, MissionDetails, inspect_hangar_record, inspect_mission_record,
@@ -44,14 +45,15 @@ pub use sight::{
     normalize_sight_scope, patch_sight_dir_match_exp_class,
 };
 pub use skin::{
-    DdsTextureInfo, SkinDetails, SkinExtensionMismatch, SkinFixReport,
+    DdsTextureInfo, SkinDetails, SkinExtensionMismatch, SkinFixReport, compute_skin_dds_summary,
     fix_skin_extension_mismatches, inspect_skin_record, read_dds_header,
     sanitize_deploy_folder_name, unique_skin_deploy_folder_name,
 };
 pub use sniff::{
     DuplicateMatchReason, ExistingModMatch, ImportPlan, ImportVariant, IncompleteReason, ModKind,
     RejectedReason, SniffOutcome, SniffResult, SniffWarning, UnsupportedKind, VariantMetadata,
-    detect_existing_matches, sniff_extracted, sniff_path, sniff_path_with_budget,
+    detect_existing_matches, sniff_extracted, sniff_extracted_with_loc_cache, sniff_path,
+    sniff_path_staged, sniff_path_with_budget,
 };
 pub use sound::{
     BankConflict, EffectiveBankEntry, SoundConflictGraph, classify_bank_domain,

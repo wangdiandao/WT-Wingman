@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -7,21 +7,22 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use wingman_config::{
     DataPaths, DeploymentLedger, HangarRecord, LocModRecord, LocParadigm, MissionRecord,
-    ModLibrary, SightRecord, SightScope, SkinRecord, SoundModRecord,
+    ModLibrary, SightRecord, SightScope, SkinRecord, SoundModRecord, normalize_ledger_key,
 };
 use wingman_game::GamePaths;
 use wingman_loc::{
     CsvTable, extract_modular_overlay, extract_pack_json_overlay, import_csv_as_overlay,
     inspect_loc_directory,
 };
+use wingman_sys::is_same_volume;
 
-use crate::archive::{ExtractBudget, ExtractedSource, extract_source};
+use crate::archive::{ExtractBudget, ExtractedSource, extract_source, extract_source_in_dir};
 use crate::error::ModsError;
 use crate::preview::{MAX_PREVIEW_INPUT_BYTES, save_preview_from_bytes};
 use crate::sight::{normalize_sight_scope, patch_sight_dir_match_exp_class};
-use crate::skin::unique_skin_deploy_folder_name;
+use crate::skin::{compute_skin_dds_summary, unique_skin_deploy_folder_name};
 use crate::sniff::{
-    ImportVariant, ModKind, SniffOutcome, SniffWarning, VariantMetadata,
+    ImportVariant, ModKind, SniffOutcome, SniffResult, SniffWarning, VariantMetadata,
     collect_hangar_payload_files, collect_mission_payload_files, find_preview_image_file,
     sniff_extracted,
 };
@@ -155,11 +156,33 @@ pub fn import_from_path_with_budget(
     budget: ExtractBudget,
 ) -> Result<ImportReport, ModsError> {
     data_paths.ensure_dirs()?;
-    let extracted = extract_source(source_path, budget)?;
+    let staging_dir = data_paths.library_dir().join(".staging");
+    let extracted = extract_source_in_dir(source_path, Some(&staging_dir), budget)?;
     let sniffed = sniff_extracted(&extracted);
+    let report = import_from_extracted(&extracted, &sniffed, data_paths, library, options)?;
+    drop(extracted);
+    let _ = fs::remove_dir(&staging_dir);
+    Ok(report)
+}
 
-    let (variants, warnings) = match sniffed.outcome {
-        SniffOutcome::Ready { variants, .. } => (variants, sniffed.warnings),
+/// Imports selected variant(s) from an already extracted and sniffed [`ExtractedSource`] into
+/// `<data_paths>/library/` and registers them in `library`, performing zero second extraction and
+/// zero second sniffing.
+///
+/// When `extracted` owns a temporary staging directory on the same volume as
+/// `<data_paths>/library/` and a single variant is being imported, files/subtrees are moved into
+/// the library via `std::fs::rename` (0-byte copy) with transparent fallback to `std::fs::copy`.
+pub fn import_from_extracted(
+    extracted: &ExtractedSource,
+    sniffed: &SniffResult,
+    data_paths: &DataPaths,
+    library: &mut ModLibrary,
+    options: &ImportOptions,
+) -> Result<ImportReport, ModsError> {
+    data_paths.ensure_dirs()?;
+
+    let (variants, warnings) = match &sniffed.outcome {
+        SniffOutcome::Ready { variants, .. } => (variants.as_slice(), sniffed.warnings.clone()),
         SniffOutcome::Incomplete(reason) => {
             return Err(ModsError::InvalidImport(format!(
                 "incomplete mod package: {reason:?}"
@@ -204,6 +227,9 @@ pub fn import_from_path_with_budget(
 
     let imported_at = unix_timestamp_secs();
     let single_selection = selected.len() == 1;
+    let allow_move = extracted.is_temp_staged()
+        && single_selection
+        && is_same_volume(&extracted.root_dir, &data_paths.library_dir()).unwrap_or(false);
     let replace_target_id = options
         .replace_existing_id
         .as_deref()
@@ -280,26 +306,32 @@ pub fn import_from_path_with_budget(
                     (id, default_display_name, deploy_folder, dest_dir)
                 };
 
+                // Read any bundled preview BEFORE moving files out of staging.
+                let bundled_preview_bytes = read_bundled_preview_bytes_from_extracted(
+                    extracted,
+                    variant_preview.as_deref(),
+                    single_selection,
+                );
+
                 let byte_size = if existing.is_some() {
                     stage_and_replace_dir(&dest_dir, |stage| {
-                        copy_variant_tree(&extracted, &variant.relative_root, stage)
+                        copy_variant_tree(extracted, &variant.relative_root, stage, allow_move)
                     })?
                 } else {
-                    copy_variant_tree(&extracted, &variant.relative_root, &dest_dir)?
+                    copy_variant_tree(extracted, &variant.relative_root, &dest_dir, allow_move)?
                 };
 
-                let (preview_image, preview_dimensions) = maybe_save_bundled_preview(
-                    &extracted,
+                let (preview_image, preview_dimensions) = save_or_fallback_preview(
+                    bundled_preview_bytes.as_deref(),
                     &previews_dir,
                     ModKind::Skin,
                     &id,
-                    variant_preview.as_deref(),
-                    single_selection,
                     existing
                         .as_ref()
                         .map(|p| (p.preview_image.clone(), p.preview_dimensions))
                         .unwrap_or((None, None)),
                 );
+                let dds_summary = compute_skin_dds_summary(&dest_dir);
 
                 let rec = SkinRecord {
                     id,
@@ -319,6 +351,7 @@ pub fn import_from_path_with_budget(
                         .map(|p| p.tags.clone())
                         .unwrap_or_default(),
                     source_url: existing.as_ref().and_then(|p| p.source_url.clone()),
+                    dds_summary,
                 };
                 library.upsert_skin(rec.clone());
                 ImportedMod::Skin(rec)
@@ -344,21 +377,25 @@ pub fn import_from_path_with_budget(
                     (id, default_display_name, dest_dir)
                 };
 
+                let bundled_preview_bytes = read_bundled_preview_bytes_from_extracted(
+                    extracted,
+                    variant_preview.as_deref(),
+                    true,
+                );
+
                 let byte_size = if existing.is_some() {
                     stage_and_replace_dir(&dest_dir, |stage| {
-                        copy_sound_variant(&extracted, &variant.relative_root, stage)
+                        copy_sound_variant(extracted, &variant.relative_root, stage, allow_move)
                     })?
                 } else {
-                    copy_sound_variant(&extracted, &variant.relative_root, &dest_dir)?
+                    copy_sound_variant(extracted, &variant.relative_root, &dest_dir, allow_move)?
                 };
 
-                let (preview_image, preview_dimensions) = maybe_save_bundled_preview(
-                    &extracted,
+                let (preview_image, preview_dimensions) = save_or_fallback_preview(
+                    bundled_preview_bytes.as_deref(),
                     &previews_dir,
                     ModKind::Sound,
                     &id,
-                    variant_preview.as_deref(),
-                    true,
                     existing
                         .as_ref()
                         .map(|p| (p.preview_image.clone(), p.preview_dimensions))
@@ -420,21 +457,26 @@ pub fn import_from_path_with_budget(
                     normalize_sight_scope(suggested_scope.clone())
                 };
 
+                let bundled_preview_bytes =
+                    read_bundled_preview_bytes_from_extracted(extracted, None, true);
+
                 let mut byte_size = if existing.is_some() {
                     stage_and_replace_dir(&dest_dir, |stage| {
                         copy_sight_variant(
-                            &extracted,
+                            extracted,
                             &variant.relative_root,
                             *has_usersights_structure,
                             stage,
+                            allow_move,
                         )
                     })?
                 } else {
                     copy_sight_variant(
-                        &extracted,
+                        extracted,
                         &variant.relative_root,
                         *has_usersights_structure,
                         &dest_dir,
+                        allow_move,
                     )?
                 };
                 if !*has_usersights_structure
@@ -456,13 +498,11 @@ pub fn import_from_path_with_budget(
                     names
                 };
 
-                let (preview_image, preview_dimensions) = maybe_save_bundled_preview(
-                    &extracted,
+                let (preview_image, preview_dimensions) = save_or_fallback_preview(
+                    bundled_preview_bytes.as_deref(),
                     &previews_dir,
                     ModKind::Sight,
                     &id,
-                    None,
-                    true,
                     existing
                         .as_ref()
                         .map(|p| (p.preview_image.clone(), p.preview_dimensions))
@@ -524,7 +564,7 @@ pub fn import_from_path_with_budget(
                     &display_name,
                     *paradigm,
                     selected_csv_rel_path.as_deref(),
-                    &extracted,
+                    extracted,
                     options,
                 )?;
                 overlay.save_json(&overlay_path)?;
@@ -555,6 +595,9 @@ pub fn import_from_path_with_budget(
                     (id, default_display_name, dest_dir)
                 };
 
+                let bundled_preview_bytes =
+                    read_bundled_preview_bytes_from_extracted(extracted, None, true);
+
                 let hangar_root = path_to_forward(&variant.relative_root);
                 let payload = collect_hangar_payload_files(
                     &extracted.files,
@@ -563,18 +606,18 @@ pub fn import_from_path_with_budget(
                     mission_blk.as_deref(),
                 );
                 let byte_size = if existing.is_some() {
-                    stage_and_replace_dir(&dest_dir, |stage| copy_mapped_payload(&payload, stage))?
+                    stage_and_replace_dir(&dest_dir, |stage| {
+                        copy_mapped_payload(&payload, stage, allow_move)
+                    })?
                 } else {
-                    copy_mapped_payload(&payload, &dest_dir)?
+                    copy_mapped_payload(&payload, &dest_dir, allow_move)?
                 };
 
-                let (preview_image, preview_dimensions) = maybe_save_bundled_preview(
-                    &extracted,
+                let (preview_image, preview_dimensions) = save_or_fallback_preview(
+                    bundled_preview_bytes.as_deref(),
                     &previews_dir,
                     ModKind::Hangar,
                     &id,
-                    None,
-                    true,
                     existing
                         .as_ref()
                         .map(|p| (p.preview_image.clone(), p.preview_dimensions))
@@ -625,20 +668,23 @@ pub fn import_from_path_with_budget(
                     (id, default_display_name, dest_dir)
                 };
 
+                let bundled_preview_bytes =
+                    read_bundled_preview_bytes_from_extracted(extracted, None, true);
+
                 let (_, payload) = collect_mission_payload_files(&extracted.files);
                 let byte_size = if existing.is_some() {
-                    stage_and_replace_dir(&dest_dir, |stage| copy_mapped_payload(&payload, stage))?
+                    stage_and_replace_dir(&dest_dir, |stage| {
+                        copy_mapped_payload(&payload, stage, allow_move)
+                    })?
                 } else {
-                    copy_mapped_payload(&payload, &dest_dir)?
+                    copy_mapped_payload(&payload, &dest_dir, allow_move)?
                 };
 
-                let (preview_image, preview_dimensions) = maybe_save_bundled_preview(
-                    &extracted,
+                let (preview_image, preview_dimensions) = save_or_fallback_preview(
+                    bundled_preview_bytes.as_deref(),
                     &previews_dir,
                     ModKind::Mission,
                     &id,
-                    None,
-                    true,
                     existing
                         .as_ref()
                         .map(|p| (p.preview_image.clone(), p.preview_dimensions))
@@ -703,13 +749,32 @@ pub fn extract_loc_pack_for_diff(
 ) -> Result<ExtractedLocPackForDiff, ModsError> {
     let extracted = extract_source(source_path, ExtractBudget::default())?;
     let sniffed = sniff_extracted(&extracted);
+    extract_loc_pack_for_diff_from_extracted(
+        &extracted,
+        &sniffed,
+        selected_variant_id,
+        include_unreferenced_loc_csvs,
+    )
+}
 
-    let (variants, mutually_exclusive, warnings) = match sniffed.outcome {
+/// Builds a 3-way localization diff preview directly from an already extracted and sniffed
+/// [`ExtractedSource`], eliminating duplicate archive extraction and CSV inspection.
+pub fn extract_loc_pack_for_diff_from_extracted(
+    extracted: &ExtractedSource,
+    sniffed: &SniffResult,
+    selected_variant_id: Option<&str>,
+    include_unreferenced_loc_csvs: bool,
+) -> Result<ExtractedLocPackForDiff, ModsError> {
+    let (variants, mutually_exclusive, warnings) = match &sniffed.outcome {
         SniffOutcome::Ready {
             kind: ModKind::Localization,
             variants,
             mutually_exclusive,
-        } => (variants, mutually_exclusive, sniffed.warnings),
+        } => (
+            variants.as_slice(),
+            *mutually_exclusive,
+            sniffed.warnings.clone(),
+        ),
         SniffOutcome::Ready { kind, .. } => {
             return Err(ModsError::InvalidImport(format!(
                 "expected localization pack, detected {kind:?}"
@@ -765,7 +830,7 @@ pub fn extract_loc_pack_for_diff(
         &chosen.label,
         paradigm,
         selected_csv_rel_path,
-        &extracted,
+        extracted,
         &opts,
     )?;
 
@@ -780,7 +845,7 @@ pub fn extract_loc_pack_for_diff(
     Ok(ExtractedLocPackForDiff {
         pack_name,
         paradigm,
-        variants: variants.clone(),
+        variants: variants.to_vec(),
         selected_variant_id: chosen.id.clone(),
         mutually_exclusive,
         warnings,
@@ -810,6 +875,7 @@ pub fn scan_and_adopt_user_skins(
         .collect();
     entries.sort();
 
+    let managed = ledger.managed_path_set();
     let mut adopted = Vec::new();
     for entry in entries {
         if !entry.is_dir() {
@@ -819,7 +885,7 @@ pub fn scan_and_adopt_user_skins(
             continue;
         };
         let rel = PathBuf::from("UserSkins").join(folder_name);
-        if ledger.is_managed_path(&rel) {
+        if managed.contains(&normalize_ledger_key(&rel)) {
             continue;
         }
 
@@ -867,12 +933,17 @@ pub fn scan_and_adopt_user_sights(
         .collect();
     entries.sort();
 
+    let managed = ledger.managed_path_set();
     let mut adopted = Vec::new();
     for entry in entries {
         let Some(name) = entry.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
         if entry.is_dir() {
+            let dir_rel = PathBuf::from("UserSights").join(name);
+            if managed.contains(&normalize_ledger_key(&dir_rel)) {
+                continue;
+            }
             let mut blk_children: Vec<PathBuf> = fs::read_dir(&entry)
                 .ok()
                 .into_iter()
@@ -893,7 +964,7 @@ pub fn scan_and_adopt_user_sights(
                     continue;
                 };
                 let ledger_rel = PathBuf::from("UserSights").join(name).join(fname);
-                if ledger.is_managed_path(&ledger_rel) {
+                if managed.contains(&normalize_ledger_key(&ledger_rel)) {
                     continue;
                 }
                 let stem = blk.file_stem().and_then(|s| s.to_str()).unwrap_or(fname);
@@ -956,6 +1027,7 @@ pub fn scan_and_adopt_sound_mods(
         .collect();
     entries.sort();
 
+    let managed = ledger.managed_path_set();
     for entry in entries {
         if !entry.is_file() {
             continue;
@@ -967,7 +1039,7 @@ pub fn scan_and_adopt_sound_mods(
             continue;
         }
         let ledger_rel = PathBuf::from("sound").join("mod").join(fname);
-        if ledger.is_managed_path(&ledger_rel) {
+        if managed.contains(&normalize_ledger_key(&ledger_rel)) {
             continue;
         }
         unmanaged_banks.push((fname.to_owned(), entry));
@@ -1040,22 +1112,23 @@ pub fn scan_and_adopt_user_missions(
         .collect();
     entries.sort();
 
+    let managed = ledger.managed_path_set();
+    let managed_mission_roots: HashSet<String> = managed
+        .iter()
+        .filter_map(|key| key.strip_prefix("usermissions/"))
+        .filter_map(|rest| rest.split('/').next())
+        .map(str::to_owned)
+        .collect();
+
     let mut adopted = Vec::new();
     for entry in entries {
         let Some(name) = entry.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
         let rel = PathBuf::from("UserMissions").join(name);
-        let rel_prefix = format!("usermissions/{}/", name.to_ascii_lowercase());
-        let has_managed_descendant = ledger.entries.iter().any(|e| {
-            let norm = e
-                .relative_path
-                .to_string_lossy()
-                .replace('\\', "/")
-                .to_ascii_lowercase();
-            norm.starts_with(&rel_prefix)
-        });
-        if ledger.is_managed_path(&rel) || has_managed_descendant {
+        if managed.contains(&normalize_ledger_key(&rel))
+            || managed_mission_roots.contains(&name.to_ascii_lowercase())
+        {
             continue;
         }
         let is_mission_file = entry.is_file()
@@ -1099,7 +1172,13 @@ fn build_loc_overlay(
     extracted: &ExtractedSource,
     options: &ImportOptions,
 ) -> Result<wingman_loc::LocOverlay, ModsError> {
-    let detected = inspect_loc_directory(&extracted.root_dir)?;
+    let detected = if let Some(cached) = extracted.cached_loc_pack() {
+        cached.clone()
+    } else {
+        let parsed = inspect_loc_directory(&extracted.root_dir)?;
+        extracted.cache_loc_pack(parsed.clone());
+        parsed
+    };
     let langs_slice = options.loc_languages.as_deref();
 
     match paradigm {
@@ -1195,13 +1274,60 @@ fn load_base_csv_table(
     Ok(Some(CsvTable::parse_file(&path)?))
 }
 
+fn ensure_parent_dir(parent: &Path, created_dirs: &mut HashSet<PathBuf>) -> Result<(), ModsError> {
+    if !created_dirs.contains(parent) {
+        fs::create_dir_all(parent).map_err(|e| ModsError::io(parent, e))?;
+        created_dirs.insert(parent.to_path_buf());
+    }
+    Ok(())
+}
+
+fn transfer_file(
+    src: &Path,
+    dst: &Path,
+    expected_bytes: u64,
+    allow_move: bool,
+) -> Result<u64, ModsError> {
+    if allow_move && fs::rename(src, dst).is_ok() {
+        return Ok(expected_bytes);
+    }
+    fs::copy(src, dst).map_err(|e| ModsError::io(dst, e))
+}
+
 fn copy_variant_tree(
     extracted: &ExtractedSource,
     rel_root: &Path,
     dest_dir: &Path,
+    allow_move: bool,
 ) -> Result<u64, ModsError> {
-    fs::create_dir_all(dest_dir).map_err(|e| ModsError::io(dest_dir, e))?;
     let prefix = path_to_forward(rel_root);
+
+    // Zero-copy whole-subtree move when staging lives on the same volume as the managed library.
+    if allow_move && !prefix.is_empty() && !dest_dir.exists() {
+        let src_dir = extracted.root_dir.join(rel_root);
+        if src_dir.is_dir() {
+            if let Some(parent) = dest_dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+                fs::create_dir_all(parent).map_err(|e| ModsError::io(parent, e))?;
+            }
+            if fs::rename(&src_dir, dest_dir).is_ok() {
+                let total_bytes: u64 = extracted
+                    .files
+                    .iter()
+                    .filter(|f| {
+                        f.relative_path
+                            .strip_prefix(&prefix)
+                            .is_some_and(|r| r.starts_with('/'))
+                    })
+                    .map(|f| f.byte_size)
+                    .sum();
+                return Ok(total_bytes);
+            }
+        }
+    }
+
+    fs::create_dir_all(dest_dir).map_err(|e| ModsError::io(dest_dir, e))?;
+    let mut created_dirs: HashSet<PathBuf> = HashSet::new();
+    created_dirs.insert(dest_dir.to_path_buf());
     let mut total_bytes = 0u64;
 
     for f in &extracted.files {
@@ -1219,10 +1345,10 @@ fn copy_variant_tree(
 
         let target = dest_dir.join(sub_rel.replace('/', std::path::MAIN_SEPARATOR_STR));
         if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent).map_err(|e| ModsError::io(parent, e))?;
+            ensure_parent_dir(parent, &mut created_dirs)?;
         }
-        let copied = fs::copy(&f.disk_path, &target).map_err(|e| ModsError::io(&target, e))?;
-        total_bytes = total_bytes.saturating_add(copied);
+        let transferred = transfer_file(&f.disk_path, &target, f.byte_size, allow_move)?;
+        total_bytes = total_bytes.saturating_add(transferred);
     }
 
     Ok(total_bytes)
@@ -1232,6 +1358,7 @@ fn copy_sound_variant(
     extracted: &ExtractedSource,
     rel_root: &Path,
     dest_dir: &Path,
+    allow_move: bool,
 ) -> Result<u64, ModsError> {
     fs::create_dir_all(dest_dir).map_err(|e| ModsError::io(dest_dir, e))?;
     let prefix = path_to_forward(rel_root);
@@ -1258,8 +1385,8 @@ fn copy_sound_variant(
             .next()
             .unwrap_or(&f.relative_path);
         let target = dest_dir.join(fname);
-        let copied = fs::copy(&f.disk_path, &target).map_err(|e| ModsError::io(&target, e))?;
-        total_bytes = total_bytes.saturating_add(copied);
+        let transferred = transfer_file(&f.disk_path, &target, f.byte_size, allow_move)?;
+        total_bytes = total_bytes.saturating_add(transferred);
     }
 
     Ok(total_bytes)
@@ -1313,15 +1440,11 @@ fn stage_and_replace_dir(
     Ok(byte_size)
 }
 
-fn maybe_save_bundled_preview(
+fn read_bundled_preview_bytes_from_extracted(
     extracted: &ExtractedSource,
-    previews_dir: &Path,
-    kind: ModKind,
-    mod_id: &str,
     variant_preview_rel: Option<&str>,
     allow_root_fallback: bool,
-    fallback_existing: (Option<String>, Option<[u32; 2]>),
-) -> (Option<String>, Option<[u32; 2]>) {
+) -> Option<Vec<u8>> {
     let empty_excluded = BTreeSet::new();
     let file = variant_preview_rel
         .and_then(|rel| extracted.files.iter().find(|f| f.relative_path == rel))
@@ -1331,17 +1454,26 @@ fn maybe_save_bundled_preview(
             } else {
                 None
             }
-        });
+        })?;
 
-    if let Some(prev_file) = file
-        && prev_file.byte_size > 0
-        && prev_file.byte_size <= MAX_PREVIEW_INPUT_BYTES as u64
-        && let Ok(bytes) = fs::read(&prev_file.disk_path)
-        && let Ok(saved) = save_preview_from_bytes(previews_dir, kind, mod_id, &bytes)
+    if file.byte_size == 0 || file.byte_size > MAX_PREVIEW_INPUT_BYTES as u64 {
+        return None;
+    }
+    fs::read(&file.disk_path).ok()
+}
+
+fn save_or_fallback_preview(
+    raw_bytes: Option<&[u8]>,
+    previews_dir: &Path,
+    kind: ModKind,
+    mod_id: &str,
+    fallback_existing: (Option<String>, Option<[u32; 2]>),
+) -> (Option<String>, Option<[u32; 2]>) {
+    if let Some(bytes) = raw_bytes
+        && let Ok(saved) = save_preview_from_bytes(previews_dir, kind, mod_id, bytes)
     {
         return (Some(saved.rel_path), Some(saved.dimensions));
     }
-
     fallback_existing
 }
 
@@ -1350,8 +1482,11 @@ fn copy_sight_variant(
     rel_root: &Path,
     has_usersights_structure: bool,
     dest_dir: &Path,
+    allow_move: bool,
 ) -> Result<u64, ModsError> {
     fs::create_dir_all(dest_dir).map_err(|e| ModsError::io(dest_dir, e))?;
+    let mut created_dirs: HashSet<PathBuf> = HashSet::new();
+    created_dirs.insert(dest_dir.to_path_buf());
     let prefix = path_to_forward(rel_root);
     let mut total_bytes = 0u64;
 
@@ -1379,10 +1514,10 @@ fn copy_sight_variant(
         };
 
         if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent).map_err(|e| ModsError::io(parent, e))?;
+            ensure_parent_dir(parent, &mut created_dirs)?;
         }
-        let copied = fs::copy(&f.disk_path, &target).map_err(|e| ModsError::io(&target, e))?;
-        total_bytes = total_bytes.saturating_add(copied);
+        let transferred = transfer_file(&f.disk_path, &target, f.byte_size, allow_move)?;
+        total_bytes = total_bytes.saturating_add(transferred);
     }
 
     Ok(total_bytes)
@@ -1391,18 +1526,21 @@ fn copy_sight_variant(
 fn copy_mapped_payload(
     payload: &[(&crate::archive::ExtractedFile, String)],
     dest_dir: &Path,
+    allow_move: bool,
 ) -> Result<u64, ModsError> {
     fs::create_dir_all(dest_dir).map_err(|e| ModsError::io(dest_dir, e))?;
+    let mut created_dirs: HashSet<PathBuf> = HashSet::new();
+    created_dirs.insert(dest_dir.to_path_buf());
     let mut total_bytes = 0u64;
 
     for (src_file, mapped_rel) in payload {
         let target = dest_dir.join(mapped_rel.replace('/', std::path::MAIN_SEPARATOR_STR));
         if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent).map_err(|e| ModsError::io(parent, e))?;
+            ensure_parent_dir(parent, &mut created_dirs)?;
         }
-        let copied =
-            fs::copy(&src_file.disk_path, &target).map_err(|e| ModsError::io(&target, e))?;
-        total_bytes = total_bytes.saturating_add(copied);
+        let transferred =
+            transfer_file(&src_file.disk_path, &target, src_file.byte_size, allow_move)?;
+        total_bytes = total_bytes.saturating_add(transferred);
     }
 
     Ok(total_bytes)

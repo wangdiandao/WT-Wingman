@@ -268,8 +268,20 @@ fn save_preview_from_bytes_with_hint(
     let thumb_img = downscale_if_needed(&main_img, MAX_THUMB_LONG_EDGE);
     let dimensions = [main_img.width(), main_img.height()];
 
-    let (ext, main_encoded) = encode_webp_or_png(&main_img)?;
-    let thumb_encoded = encode_with_ext(&thumb_img, ext)?;
+    let (main_res, thumb_webp_res) = std::thread::scope(|scope| {
+        let thumb_handle = scope.spawn(|| encode_webp(&thumb_img));
+        let main_res = encode_webp_or_png(&main_img);
+        let thumb_webp_res = thumb_handle
+            .join()
+            .expect("preview thumbnail encoder thread panicked");
+        (main_res, thumb_webp_res)
+    });
+    let (ext, main_encoded) = main_res?;
+    let thumb_encoded = if ext == "webp" {
+        thumb_webp_res?
+    } else {
+        encode_png(&thumb_img)?
+    };
 
     let kind_dir = preview_kind_dir(kind);
     let target_dir = previews_dir.join(kind_dir);
@@ -560,26 +572,54 @@ fn encode_webp_or_png(img: &DynamicImage) -> Result<(&'static str, Vec<u8>), Mod
     Ok(("png", bytes))
 }
 
-fn encode_with_ext(img: &DynamicImage, ext: &str) -> Result<Vec<u8>, ModsError> {
-    if ext == "webp" {
-        encode_webp(img)
-    } else {
-        encode_png(img)
-    }
-}
-
 fn encode_webp(img: &DynamicImage) -> Result<Vec<u8>, ModsError> {
     let mut out = Vec::new();
     let encoder = image::codecs::webp::WebPEncoder::new_lossless(&mut out);
-    let rgba = img.to_rgba8();
+
+    if !img.color().has_alpha() {
+        if let Some(rgb) = img.as_rgb8() {
+            encoder
+                .encode(
+                    rgb.as_raw(),
+                    rgb.width(),
+                    rgb.height(),
+                    ExtendedColorType::Rgb8,
+                )
+                .map_err(|e| ModsError::InvalidImport(format!("WebP encode failed: {e}")))?;
+        } else {
+            let rgb = img.to_rgb8();
+            encoder
+                .encode(
+                    rgb.as_raw(),
+                    rgb.width(),
+                    rgb.height(),
+                    ExtendedColorType::Rgb8,
+                )
+                .map_err(|e| ModsError::InvalidImport(format!("WebP encode failed: {e}")))?;
+        }
+        return Ok(out);
+    }
+
+    let rgba_owned;
+    let rgba = match img.as_rgba8() {
+        Some(buf) => buf,
+        None => {
+            rgba_owned = img.to_rgba8();
+            &rgba_owned
+        }
+    };
     let is_opaque = rgba.pixels().all(|p| p[3] == 255);
     if is_opaque {
-        let rgb = img.to_rgb8();
+        let mut rgb_raw =
+            Vec::with_capacity((rgba.width() as usize) * (rgba.height() as usize) * 3);
+        for px in rgba.as_raw().as_chunks::<4>().0 {
+            rgb_raw.extend_from_slice(&px[..3]);
+        }
         encoder
             .encode(
-                rgb.as_raw(),
-                rgb.width(),
-                rgb.height(),
+                &rgb_raw,
+                rgba.width(),
+                rgba.height(),
                 ExtendedColorType::Rgb8,
             )
             .map_err(|e| ModsError::InvalidImport(format!("WebP encode failed: {e}")))?;
@@ -772,6 +812,7 @@ mod tests {
             favorite: false,
             tags: vec![],
             source_url: None,
+            dds_summary: None,
         };
 
         let saved = generate_skin_dds_preview(&previews_dir, &rec).unwrap();

@@ -69,24 +69,76 @@ impl SkinDetails {
     /// Returns `None` when the skin contains no readable `.dds` textures.
     #[must_use]
     pub fn resolution_format_summary(&self) -> Option<String> {
-        let primary = self.dds_textures.first()?;
-        let max_dim = primary.width.max(primary.height);
-        if max_dim == 0 {
-            return Some(primary.format.clone());
+        self.dds_textures.first().map(format_dds_summary)
+    }
+}
+
+fn format_dds_summary(primary: &DdsTextureInfo) -> String {
+    let max_dim = primary.width.max(primary.height);
+    if max_dim == 0 {
+        return primary.format.clone();
+    }
+    let res = match max_dim {
+        8192.. => "8K".to_owned(),
+        4096..=8191 => "4K".to_owned(),
+        2048..=4095 => "2K".to_owned(),
+        1024..=2047 => "1K".to_owned(),
+        _ => format!("{}×{}", primary.width, primary.height),
+    };
+    if primary.format.trim().is_empty() {
+        res
+    } else {
+        format!("{res} · {}", primary.format)
+    }
+}
+
+/// Scans `skin_dir` for `.dds` headers (reading only the first 148 bytes per texture) and returns
+/// a concise resolution & compression summary (e.g. `"8K · BC7"`, `"4K · DXT5"`) for persistence
+/// onto [`SkinRecord::dds_summary`].
+#[must_use]
+pub fn compute_skin_dds_summary(skin_dir: &Path) -> Option<String> {
+    if !skin_dir.is_dir() {
+        return None;
+    }
+    let mut all_files = Vec::new();
+    collect_files_recursive(skin_dir, &mut all_files).ok()?;
+
+    let mut primary: Option<DdsTextureInfo> = None;
+    for full in &all_files {
+        let is_dds = full
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("dds"));
+        if !is_dds {
+            continue;
         }
-        let res = match max_dim {
-            8192.. => "8K".to_owned(),
-            4096..=8191 => "4K".to_owned(),
-            2048..=4095 => "2K".to_owned(),
-            1024..=2047 => "1K".to_owned(),
-            _ => format!("{}×{}", primary.width, primary.height),
+        let rel_str = full
+            .strip_prefix(skin_dir)
+            .ok()
+            .map(|r| {
+                r.components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/")
+            })
+            .unwrap_or_default();
+        let Some(info) = read_dds_header(full, rel_str) else {
+            continue;
         };
-        if primary.format.trim().is_empty() {
-            Some(res)
-        } else {
-            Some(format!("{res} · {}", primary.format))
+        let replace = match &primary {
+            None => true,
+            Some(best) => {
+                let cand_key = (info.width.max(info.height), info.byte_size);
+                let best_key = (best.width.max(best.height), best.byte_size);
+                cand_key > best_key || (cand_key == best_key && info.file_name < best.file_name)
+            }
+        };
+        if replace {
+            primary = Some(info);
         }
     }
+
+    primary.as_ref().map(format_dds_summary)
 }
 
 /// Result returned after losslessly repairing `.tga` ↔ `.dds` extension mismatches in skin `.blk`s.
@@ -98,6 +150,10 @@ pub struct SkinFixReport {
     pub fixed_entries: usize,
     /// Updated total byte size of the managed skin directory.
     pub total_bytes: u64,
+    /// Refreshed primary DDS resolution & format summary (e.g. `"4K · DXT5"`), suitable for
+    /// persisting onto [`SkinRecord::dds_summary`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dds_summary: Option<String>,
 }
 
 /// Sanitizes a human-readable skin display name into a valid Windows `UserSkins/<folder>` name
@@ -389,12 +445,14 @@ pub fn inspect_skin_record(skin: &SkinRecord) -> Result<SkinDetails, ModsError> 
 /// files so they match the actual texture files present on disk.
 pub fn fix_skin_extension_mismatches(skin: &SkinRecord) -> Result<SkinFixReport, ModsError> {
     let details = inspect_skin_record(skin)?;
+    let dds_summary = details.resolution_format_summary();
     if details.extension_mismatches.is_empty() {
         let total_bytes = directory_total_bytes(&skin.stored_path).unwrap_or(skin.byte_size);
         return Ok(SkinFixReport {
             patched_blks: 0,
             fixed_entries: 0,
             total_bytes,
+            dds_summary,
         });
     }
 
@@ -436,6 +494,7 @@ pub fn fix_skin_extension_mismatches(skin: &SkinRecord) -> Result<SkinFixReport,
         patched_blks,
         fixed_entries,
         total_bytes,
+        dds_summary,
     })
 }
 

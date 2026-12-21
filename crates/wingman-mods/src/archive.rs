@@ -1,10 +1,13 @@
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
 
 use encoding_rs::GB18030;
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
+use wingman_loc::DetectedLocPack;
 use zip::ExtraField;
 
 use crate::error::{ModsError, SecurityViolation};
@@ -79,6 +82,7 @@ pub struct ExtractedFile {
 #[derive(Debug)]
 pub struct ExtractedSource {
     _temp_dir: Option<TempDir>,
+    loc_pack_cache: OnceLock<Option<DetectedLocPack>>,
     pub root_dir: PathBuf,
     pub source_path: PathBuf,
     pub format: ArchiveFormat,
@@ -92,6 +96,25 @@ impl ExtractedSource {
     #[must_use]
     pub fn total_bytes(&self) -> u64 {
         self.files.iter().map(|f| f.byte_size).sum()
+    }
+
+    /// Returns `true` when this source owns a temporary staging directory (so same-volume import
+    /// can move files directly into the managed library without copying).
+    #[must_use]
+    pub fn is_temp_staged(&self) -> bool {
+        self._temp_dir.is_some()
+    }
+
+    /// Returns a previously cached [`DetectedLocPack`] populated during sniffing, if any.
+    #[must_use]
+    pub(crate) fn cached_loc_pack(&self) -> Option<&DetectedLocPack> {
+        self.loc_pack_cache.get().and_then(|opt| opt.as_ref())
+    }
+
+    /// Caches a [`DetectedLocPack`] parsed from `self.root_dir` so subsequent import or diff
+    /// operations avoid re-scanning and re-parsing localization CSVs.
+    pub(crate) fn cache_loc_pack(&self, detected: DetectedLocPack) {
+        let _ = self.loc_pack_cache.set(Some(detected));
     }
 }
 
@@ -262,21 +285,45 @@ pub fn sanitize_archive_path(raw: &str) -> Result<Option<(String, PathBuf)>, Sec
 /// into a temporary workspace with all security guards and single-level nested archive unwrapping
 /// applied.
 pub fn extract_source(path: &Path, budget: ExtractBudget) -> Result<ExtractedSource, ModsError> {
+    extract_source_in_dir(path, None, budget)
+}
+
+/// Same as [`extract_source`], but when `staging_parent` is `Some(dir)`, creates temporary
+/// extraction directories inside `dir` (e.g. `<data_root>/library/.staging`) so extracted files
+/// land on the same volume as the managed library and can be moved with zero byte copying.
+pub fn extract_source_in_dir(
+    path: &Path,
+    staging_parent: Option<&Path>,
+    budget: ExtractBudget,
+) -> Result<ExtractedSource, ModsError> {
     let format = detect_source_format(path)?;
-    extract_source_inner(path, format, budget, 0)
+    extract_source_inner(path, format, staging_parent, budget, 0)
+}
+
+fn create_staging_temp_dir(
+    staging_parent: Option<&Path>,
+    err_path: &Path,
+) -> Result<TempDir, ModsError> {
+    if let Some(dir) = staging_parent {
+        fs::create_dir_all(dir).map_err(|e| ModsError::io(dir, e))?;
+        TempDir::new_in(dir).map_err(|e| ModsError::io(dir, e))
+    } else {
+        TempDir::new().map_err(|e| ModsError::io(err_path, e))
+    }
 }
 
 fn extract_source_inner(
     path: &Path,
     format: ArchiveFormat,
+    staging_parent: Option<&Path>,
     budget: ExtractBudget,
     depth: usize,
 ) -> Result<ExtractedSource, ModsError> {
     match format {
         ArchiveFormat::Directory => scan_raw_directory(path, budget),
-        ArchiveFormat::SingleFile => stage_single_file(path),
+        ArchiveFormat::SingleFile => stage_single_file(path, staging_parent),
         ArchiveFormat::Zip | ArchiveFormat::Rar | ArchiveFormat::SevenZip => {
-            let temp_dir = TempDir::new().map_err(|e| ModsError::io(path, e))?;
+            let temp_dir = create_staging_temp_dir(staging_parent, path)?;
             let root = temp_dir.path().to_path_buf();
 
             let mut stripped_executables = Vec::new();
@@ -327,8 +374,13 @@ fn extract_source_inner(
                     let inner = nested_archives[0];
                     let inner_name = inner.relative_path.clone();
                     let inner_format = detect_source_format(&inner.disk_path)?;
-                    let mut inner_source =
-                        extract_source_inner(&inner.disk_path, inner_format, budget, depth + 1)?;
+                    let mut inner_source = extract_source_inner(
+                        &inner.disk_path,
+                        inner_format,
+                        staging_parent,
+                        budget,
+                        depth + 1,
+                    )?;
                     inner_source.source_path = path.to_path_buf();
                     inner_source.format = format;
                     inner_source
@@ -342,6 +394,7 @@ fn extract_source_inner(
 
             Ok(ExtractedSource {
                 _temp_dir: Some(temp_dir),
+                loc_pack_cache: OnceLock::new(),
                 root_dir: root,
                 source_path: path.to_path_buf(),
                 format,
@@ -377,7 +430,10 @@ fn is_archive_file_by_magic(path: &Path) -> bool {
     detect_archive_magic(&header[..n]).is_some()
 }
 
-fn stage_single_file(path: &Path) -> Result<ExtractedSource, ModsError> {
+fn stage_single_file(
+    path: &Path,
+    staging_parent: Option<&Path>,
+) -> Result<ExtractedSource, ModsError> {
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -388,10 +444,11 @@ fn stage_single_file(path: &Path) -> Result<ExtractedSource, ModsError> {
     };
 
     if is_dangerous_executable(&normalized) {
-        let temp_dir = TempDir::new().map_err(|e| ModsError::io(path, e))?;
+        let temp_dir = create_staging_temp_dir(staging_parent, path)?;
         return Ok(ExtractedSource {
             root_dir: temp_dir.path().to_path_buf(),
             _temp_dir: Some(temp_dir),
+            loc_pack_cache: OnceLock::new(),
             source_path: path.to_path_buf(),
             format: ArchiveFormat::SingleFile,
             files: Vec::new(),
@@ -400,13 +457,14 @@ fn stage_single_file(path: &Path) -> Result<ExtractedSource, ModsError> {
         });
     }
 
-    let temp_dir = TempDir::new().map_err(|e| ModsError::io(path, e))?;
+    let temp_dir = create_staging_temp_dir(staging_parent, path)?;
     let dest = temp_dir.path().join(&rel_path);
     let byte_size = fs::copy(path, &dest).map_err(|e| ModsError::io(path, e))?;
 
     Ok(ExtractedSource {
         root_dir: temp_dir.path().to_path_buf(),
         _temp_dir: Some(temp_dir),
+        loc_pack_cache: OnceLock::new(),
         source_path: path.to_path_buf(),
         format: ArchiveFormat::SingleFile,
         files: vec![ExtractedFile {
@@ -438,6 +496,7 @@ fn scan_raw_directory(root: &Path, budget: ExtractBudget) -> Result<ExtractedSou
 
     Ok(ExtractedSource {
         _temp_dir: None,
+        loc_pack_cache: OnceLock::new(),
         root_dir: root.to_path_buf(),
         source_path: root.to_path_buf(),
         format: ArchiveFormat::Directory,
@@ -540,6 +599,14 @@ fn decode_zip_entry_name<R: Read>(file: &zip::read::ZipFile<'_, R>) -> String {
     decoded.into_owned()
 }
 
+fn ensure_parent_dir(parent: &Path, created_dirs: &mut HashSet<PathBuf>) -> Result<(), ModsError> {
+    if !created_dirs.contains(parent) {
+        fs::create_dir_all(parent).map_err(|e| ModsError::io(parent, e))?;
+        created_dirs.insert(parent.to_path_buf());
+    }
+    Ok(())
+}
+
 fn extract_zip(
     archive_path: &Path,
     dest_root: &Path,
@@ -554,6 +621,8 @@ fn extract_zip(
     })?;
 
     let mut total_bytes = 0u64;
+    let mut created_dirs: HashSet<PathBuf> = HashSet::new();
+    created_dirs.insert(dest_root.to_path_buf());
 
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i).map_err(|e| ModsError::ArchiveCorrupt {
@@ -600,7 +669,7 @@ fn extract_zip(
 
         let out_path = dest_root.join(&rel_path);
         if let Some(parent) = out_path.parent() {
-            fs::create_dir_all(parent).map_err(|e| ModsError::io(parent, e))?;
+            ensure_parent_dir(parent, &mut created_dirs)?;
         }
 
         let written = copy_bounded(
@@ -635,6 +704,8 @@ fn extract_rar(
         })?;
 
     let mut total_bytes = 0u64;
+    let mut created_dirs: HashSet<PathBuf> = HashSet::new();
+    created_dirs.insert(dest_root.to_path_buf());
 
     while let Some(header_cursor) = cursor
         .read_header()
@@ -710,7 +781,7 @@ fn extract_rar(
 
         let out_path = dest_root.join(&rel_path);
         if let Some(parent) = out_path.parent() {
-            fs::create_dir_all(parent).map_err(|e| ModsError::io(parent, e))?;
+            ensure_parent_dir(parent, &mut created_dirs)?;
         }
 
         cursor = header_cursor
@@ -752,6 +823,8 @@ fn extract_7z(
 ) -> Result<(), ModsError> {
     let mut total_bytes = 0u64;
     let mut first_error: Option<ModsError> = None;
+    let mut created_dirs: HashSet<PathBuf> = HashSet::new();
+    created_dirs.insert(dest_root.to_path_buf());
 
     let res = sevenz_rust2::decompress_file_with_extract_fn(
         archive_path,
@@ -818,9 +891,9 @@ fn extract_7z(
 
             let out_path = dest_root.join(&rel_path);
             if let Some(parent) = out_path.parent()
-                && let Err(e) = fs::create_dir_all(parent)
+                && let Err(e) = ensure_parent_dir(parent, &mut created_dirs)
             {
-                first_error = Some(ModsError::io(parent, e));
+                first_error = Some(e);
                 return Ok(false);
             }
 
