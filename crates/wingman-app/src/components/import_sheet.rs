@@ -18,7 +18,7 @@ use gpui_material::{
 use gpui_material_symbols::Symbol;
 use wingman_core::{
     ImportVariant, LocParadigm, ModKind, SightScope, SniffOutcome, SniffResult, SniffWarning,
-    SoundDomainTag, VariantMetadata,
+    VariantMetadata,
 };
 
 use crate::components::tonal_pill;
@@ -457,7 +457,10 @@ fn render_sheet_body(
             .into_any_element()
         };
 
-        let meta_summary = format_variant_metadata(&variant.metadata);
+        let meta_line = match format_variant_metadata(&variant.metadata) {
+            Some(summary) => format!("{summary} · {}", format_bytes(variant.byte_size)),
+            None => format_bytes(variant.byte_size),
+        };
 
         variants_col = variants_col.child(
             div()
@@ -487,14 +490,10 @@ fn render_sheet_body(
                                 .truncate_to_container(),
                         )
                         .child(
-                            Text::label_medium(format!(
-                                "{} · {}",
-                                meta_summary,
-                                format_bytes(variant.byte_size)
-                            ))
-                            .monospace(true)
-                            .color(ColorRole::OnSurfaceVariant)
-                            .truncate_to_container(),
+                            Text::label_medium(meta_line)
+                                .monospace(true)
+                                .color(ColorRole::OnSurfaceVariant)
+                                .truncate_to_container(),
                         ),
                 ),
         );
@@ -641,86 +640,20 @@ fn format_warning(warning: &SniffWarning) -> (SemanticTone, String) {
 }
 
 /// Formats real variant metadata into a concise, zero-fabrication summary line.
-fn format_variant_metadata(meta: &VariantMetadata) -> String {
+fn format_variant_metadata(meta: &VariantMetadata) -> Option<String> {
     match meta {
-        VariantMetadata::Skin {
-            vehicle_ids,
-            blk_files,
-            ..
-        } => {
-            if !vehicle_ids.is_empty() {
-                vehicle_ids.join(", ")
-            } else {
-                rust_i18n::t!("manage.skins.blk_count", count = blk_files.len()).into_owned()
-            }
+        VariantMetadata::Skin { vehicle_ids, .. } => {
+            (!vehicle_ids.is_empty()).then(|| vehicle_ids.join(", "))
         }
-        VariantMetadata::Sound {
-            bank_files,
-            domain_tags,
-            ..
-        } => {
-            let banks =
-                rust_i18n::t!("manage.sounds.banks_count", count = bank_files.len()).into_owned();
-            if domain_tags.is_empty() {
-                banks
-            } else {
-                let domains: Vec<String> = domain_tags.iter().map(sound_domain_label).collect();
-                format!("{banks} · {}", domains.join(", "))
-            }
+        VariantMetadata::Sound { .. } => None,
+        VariantMetadata::Sight { blk_files, .. } => {
+            (blk_files.len() == 1).then(|| blk_files[0].clone())
         }
-        VariantMetadata::Sight {
-            blk_files,
-            suggested_scope,
-            ..
-        } => {
-            let blks =
-                rust_i18n::t!("manage.sights.blk_count", count = blk_files.len()).into_owned();
-            let scope = match suggested_scope {
-                SightScope::AllTanks => rust_i18n::t!("manage.sights.all_tanks").into_owned(),
-                SightScope::Vehicles(vs) => {
-                    if vs.len() <= 2 {
-                        vs.join(", ")
-                    } else {
-                        rust_i18n::t!("manage.sights.vehicles_count", count = vs.len()).into_owned()
-                    }
-                }
-            };
-            format!("{blks} · {scope}")
-        }
-        VariantMetadata::Localization { paradigm, .. } => loc_paradigm_label(*paradigm),
-        VariantMetadata::Hangar {
-            entry_blk,
-            has_custom_content,
-            ..
-        } => {
-            let mut parts = vec![entry_blk.clone()];
-            if *has_custom_content {
-                parts.push(rust_i18n::t!("manage.hangars.custom_assets").into_owned());
-            }
-            parts.join(" · ")
-        }
+        VariantMetadata::Localization { paradigm, .. } => Some(loc_paradigm_label(*paradigm)),
+        VariantMetadata::Hangar { entry_blk, .. } => Some(entry_blk.clone()),
         VariantMetadata::Mission { mission_blks, .. } => {
-            if mission_blks.len() == 1 {
-                mission_blks[0].clone()
-            } else {
-                rust_i18n::t!("manage.missions.blk_count", count = mission_blks.len()).into_owned()
-            }
+            (mission_blks.len() == 1).then(|| mission_blks[0].clone())
         }
-    }
-}
-
-/// Localized label for a real [`SoundDomainTag`].
-pub fn sound_domain_label(tag: &SoundDomainTag) -> String {
-    match tag {
-        SoundDomainTag::Crew => rust_i18n::t!("manage.sounds.domain.crew").into_owned(),
-        SoundDomainTag::Radio => rust_i18n::t!("manage.sounds.domain.radio").into_owned(),
-        SoundDomainTag::Weapons => rust_i18n::t!("manage.sounds.domain.weapons").into_owned(),
-        SoundDomainTag::Engines => rust_i18n::t!("manage.sounds.domain.engines").into_owned(),
-        SoundDomainTag::Effects => rust_i18n::t!("manage.sounds.domain.effects").into_owned(),
-        SoundDomainTag::Ui => rust_i18n::t!("manage.sounds.domain.ui").into_owned(),
-        SoundDomainTag::Music => rust_i18n::t!("manage.sounds.domain.music").into_owned(),
-        SoundDomainTag::Ambient => rust_i18n::t!("manage.sounds.domain.ambient").into_owned(),
-        SoundDomainTag::Other(raw) => raw.clone(),
     }
 }
 

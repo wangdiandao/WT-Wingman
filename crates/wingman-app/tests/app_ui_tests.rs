@@ -2901,12 +2901,39 @@ fn manage_and_home_cards_declutter_sights_loc_hangars_and_missions(cx: &mut Test
     let _locale_guard = lock_locale();
     let temp = TempDir::new().unwrap();
 
-    // 1. Universal Sight (all_tanks)
+    // 1a. Universal Sight (all_tanks)
     let sight_dir = temp.path().join("UniversalSight");
     write_file(
         &sight_dir.join("all_tanks/clean_reticle.blk"),
         b"crosshairHorVertSize:p2=3,2\nrangefinderProgressBarColor1:c=0,255,0,64\nmatchExpClass{\n  exp_tank:b=yes\n}\n",
     );
+
+    // 1b. Two-vehicle Sight (1..=2 vehicles)
+    let twin_sight_dir = temp.path().join("TwinVehicleSight");
+    for (veh, file) in [("ussr_t_80bvm", "t1.blk"), ("ussr_t_90m", "t2.blk")] {
+        write_file(
+            &twin_sight_dir.join(format!("UserSights/{veh}/{file}")),
+            b"crosshairHorVertSize:p2=3,2\nrangefinderProgressBarColor1:c=0,255,0,64\n",
+        );
+    }
+
+    // 1c. Multi-vehicle, multi-.blk Sight (>2 vehicles, >1 .blk)
+    let multi_sight_dir = temp.path().join("MultiVehicleSight");
+    for (veh, file) in [
+        ("ussr_t_80bvm", "s1.blk"),
+        ("ussr_t_90m", "s2.blk"),
+        ("ussr_t_72b3", "s3.blk"),
+    ] {
+        write_file(
+            &multi_sight_dir.join(format!("UserSights/{veh}/{file}")),
+            b"crosshairHorVertSize:p2=3,2\nrangefinderProgressBarColor1:c=0,255,0,64\n",
+        );
+    }
+
+    // 1d. Sound mod with multiple .bank files
+    let sound_dir = temp.path().join("CleanSoundPack");
+    write_file(&sound_dir.join("aircraft_gui.bank"), b"BANK_GUI_BYTES");
+    write_file(&sound_dir.join("aircraft_engines.bank"), b"BANK_ENG_BYTES");
 
     // 2. Localization pack with CSVs and entries
     let loc_dir = temp.path().join("CleanLocPack");
@@ -2934,10 +2961,14 @@ fn manage_and_home_cards_declutter_sights_loc_hangars_and_missions(cx: &mut Test
         b"BIN_PAYLOAD",
     );
 
-    // 4. Mission with bundled usr_*.csv localization
+    // 4. Mission with multiple .blk files and bundled usr_*.csv localization
     let mission_dir = temp.path().join("CleanMission");
     write_file(
         &mission_dir.join("UserMissions/clean_test.blk"),
+        b"selected_tag:t=\"\"\nmission_settings{\n  mission{\n    type:t=\"singleMission\"\n  }\n}\n",
+    );
+    write_file(
+        &mission_dir.join("UserMissions/clean_test_2.blk"),
         b"selected_tag:t=\"\"\nmission_settings{\n  mission{\n    type:t=\"singleMission\"\n  }\n}\n",
     );
     write_file(
@@ -2968,7 +2999,15 @@ fn manage_and_home_cards_declutter_sights_loc_hangars_and_missions(cx: &mut Test
             ..Default::default()
         };
 
-        for dir in [&sight_dir, &loc_dir, &hangar_dir, &mission_dir] {
+        for dir in [
+            &sight_dir,
+            &twin_sight_dir,
+            &multi_sight_dir,
+            &sound_dir,
+            &loc_dir,
+            &hangar_dir,
+            &mission_dir,
+        ] {
             let plan = sniff_on_core(&core, dir).unwrap();
             let (_, snap) = commit_import_on_core(&core, &plan, vec![], opts.clone());
             entity.update(cx, |s, cx| s.apply_snapshot(snap, cx));
@@ -3001,48 +3040,103 @@ fn manage_and_home_cards_declutter_sights_loc_hangars_and_missions(cx: &mut Test
             "Home Localization summary card must display byte size `{expected_loc_size}`"
         );
 
-        // 2. Manage -> Sights: shows `全载具` / `All vehicles`, NEVER `(all_tanks)` / `all_tanks`
+        // 2a. Manage -> Sounds: NO `.bank` file count (`N .bank`) and NO domain tags
         window.click("sidebar-item-manage", cx);
         window.render_frame(cx);
-        window.click((ElementId::from("manage-category-group"), "sights"), cx);
+        window.click((ElementId::from("manage-category-group"), "sounds"), cx);
         window.render_frame(cx);
-        let sight_id = store.read(cx).manage_snapshot().sights.items[0]
+        let sound_id = store.read(cx).manage_snapshot().sounds.items[0]
             .record
             .id
             .clone();
         assert!(
             window
-                .try_find(SharedString::from(format!("sight-card-{sight_id}")))
+                .try_find(SharedString::from(format!("sound-row-{sound_id}")))
                 .is_some(),
-            "expected sight card to render"
-        );
-        let sight_scope = window.find(SharedString::from(format!("sight-scope-{sight_id}")));
-        assert!(
-            matches!(sight_scope.value(), Some("全载具" | "All vehicles")),
-            "expected Sights card to render clean `全载具` / `All vehicles` pill, got {:?}",
-            sight_scope.value()
+            "expected sound row to render"
         );
         for el in window.elements() {
             for txt in [el.label(), el.value()].into_iter().flatten() {
                 assert!(
-                    !txt.contains("(all_tanks)"),
-                    "Sights card must not display `(all_tanks)`; found `{txt}`"
+                    !txt.contains(" .bank")
+                        && !txt.contains("界面音效")
+                        && !txt.contains("引擎音效")
+                        && !txt.contains("车组语音")
+                        && txt != "UI"
+                        && txt != "Engines"
+                        && txt != "Crew",
+                    "Sounds row must not display `.bank` count or domain tags; found `{txt}`"
                 );
             }
         }
 
-        // Verify both locale files define clean labels without `(all_tanks)` or removed keys
+        // 2b. Manage -> Sights: NO scope badge at all (no `全载具` / `All vehicles`,
+        // no 1..=2 vehicle IDs, no `N 载具` / `N vehicles`), and NO `.blk` count subtitle
+        window.click((ElementId::from("manage-category-group"), "sights"), cx);
+        window.render_frame(cx);
+        let sight_items = store.read(cx).manage_snapshot().sights.items.clone();
+        assert_eq!(sight_items.len(), 3, "expected 3 imported sight fixtures");
+        for item in &sight_items {
+            let sid = &item.record.id;
+            assert!(
+                window
+                    .try_find(SharedString::from(format!("sight-card-{sid}")))
+                    .is_some(),
+                "expected sight card `{sid}` to render"
+            );
+            assert!(
+                window
+                    .try_find(SharedString::from(format!("sight-scope-{sid}")))
+                    .is_none(),
+                "Sight card `{sid}` must not render any scope/vehicle badge"
+            );
+            assert!(
+                window
+                    .try_find(SharedString::from(format!("sight-size-{sid}")))
+                    .is_some(),
+                "Sight card `{sid}` must keep byte size pill"
+            );
+            if item.record.blk_files.len() > 1 {
+                assert!(
+                    window
+                        .try_find(SharedString::from(format!("sight-card-{sid}-subtitle")))
+                        .is_none(),
+                    "Multi-.blk sight card `{sid}` must omit `.blk` count subtitle"
+                );
+            }
+        }
+        for el in window.elements() {
+            for txt in [el.label(), el.value()].into_iter().flatten() {
+                assert!(
+                    !txt.contains("全载具")
+                        && !txt.contains("All vehicles")
+                        && !txt.contains("(all_tanks)")
+                        && !txt.contains("ussr_t_80bvm")
+                        && !txt.contains("ussr_t_90m")
+                        && !txt.contains(" .blk")
+                        && !txt.contains(" 载具")
+                        && !txt.contains(" vehicles"),
+                    "Sights card must not display scope/vehicle pills or `.blk` count; found `{txt}`"
+                );
+            }
+        }
+
+        // Verify both locale files define clean labels without removed card keys
         let zh_raw = include_str!("../locales/zh-CN.yml");
         let en_raw = include_str!("../locales/en-US.yml");
-        assert!(zh_raw.contains("all_tanks: \"全载具\""));
         assert!(zh_raw.contains("sight_scope_all: \"全载具\""));
-        assert!(en_raw.contains("all_tanks: \"All vehicles\""));
         assert!(en_raw.contains("sight_scope_all: \"All vehicles\""));
         for removed in [
             "entries_count:",
             "entries_badge:",
             "csv_count:",
             "has_loc:",
+            "blk_count:",
+            "banks_count:",
+            "vehicles_count:",
+            "all_tanks:",
+            "domain:",
+            "custom_assets:",
             "(all_tanks)",
         ] {
             assert!(
@@ -3094,7 +3188,7 @@ fn manage_and_home_cards_declutter_sights_loc_hangars_and_missions(cx: &mut Test
             }
         }
 
-        // 4. Manage -> Hangars: NO file count (`N 文件` / `N files`)
+        // 4. Manage -> Hangars: NO file count (`N 文件` / `N files`) and NO custom-assets tag
         window.click((ElementId::from("manage-category-group"), "hangars"), cx);
         window.render_frame(cx);
         let hangar_id = store.read(cx).manage_snapshot().hangars.items[0]
@@ -3107,16 +3201,25 @@ fn manage_and_home_cards_declutter_sights_loc_hangars_and_missions(cx: &mut Test
                 .is_some(),
             "expected hangar card to render"
         );
+        assert!(
+            window
+                .try_find(SharedString::from(format!("hangar-custom-{hangar_id}")))
+                .is_none(),
+            "Hangars card must not render custom-assets badge"
+        );
         for el in window.elements() {
             for txt in [el.label(), el.value()].into_iter().flatten() {
                 assert!(
-                    !txt.contains(" 文件") && !txt.contains(" files"),
-                    "Hangars card must not display file count; found `{txt}`"
+                    !txt.contains(" 文件")
+                        && !txt.contains(" files")
+                        && !txt.contains("自定义地图")
+                        && !txt.contains("Custom assets"),
+                    "Hangars card must not display file count or custom-assets badge; found `{txt}`"
                 );
             }
         }
 
-        // 5. Manage -> Missions: NO `含本地化` / `Localized` badge
+        // 5. Manage -> Missions: NO `.blk` count subtitle and NO `含本地化` / `Localized` badge
         window.click((ElementId::from("manage-category-group"), "missions"), cx);
         window.render_frame(cx);
         let mission_id = store.read(cx).manage_snapshot().missions.items[0]
@@ -3129,11 +3232,19 @@ fn manage_and_home_cards_declutter_sights_loc_hangars_and_missions(cx: &mut Test
                 .is_some(),
             "expected mission card to render"
         );
+        assert!(
+            window
+                .try_find(SharedString::from(format!(
+                    "mission-card-{mission_id}-subtitle"
+                )))
+                .is_none(),
+            "Multi-.blk mission card must omit `.blk` count subtitle"
+        );
         for el in window.elements() {
             for txt in [el.label(), el.value()].into_iter().flatten() {
                 assert!(
-                    !txt.contains("含本地化") && !txt.contains("Localized"),
-                    "Missions card must not display localization badge; found `{txt}`"
+                    !txt.contains("含本地化") && !txt.contains("Localized") && !txt.contains(" .blk"),
+                    "Missions card must not display localization badge or `.blk` count; found `{txt}`"
                 );
             }
         }
