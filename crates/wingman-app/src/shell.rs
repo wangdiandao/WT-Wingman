@@ -31,9 +31,11 @@ use wingman_core::{
 };
 
 use crate::components::import_sheet::{
-    ImportSession, ImportSheetCallbacks, needs_confirmation_sheet, render_import_sheet,
+    ImportSession, ImportSheetCallbacks, localized_import_preview_labels, needs_confirmation_sheet,
+    render_import_sheet,
 };
 use crate::components::playset_menu::PlaysetMenuActions;
+use crate::components::preview_pane::{PreviewLightboxProps, render_preview_lightbox};
 use crate::features::home::HomeView;
 use crate::features::manage::{ManageCallbacks, ManageView};
 use crate::features::settings::{SettingsCallbacks, SettingsView};
@@ -110,6 +112,12 @@ pub struct AppShell {
     pending_rename_playset: Option<(String, String)>,
     rename_playset_error: Option<SharedString>,
 
+    // Duplicate Playset dialog state
+    duplicate_playset_dialog: Entity<DialogState>,
+    duplicate_playset_input: Entity<TextFieldState>,
+    pending_duplicate_playset: Option<(String, String, CreatePlaysetOrigin)>,
+    duplicate_playset_error: Option<SharedString>,
+
     // Delete Playset confirmation dialog state
     delete_playset_dialog: Entity<DialogState>,
     pending_delete_playset: Option<(String, String)>,
@@ -123,6 +131,9 @@ pub struct AppShell {
     import_sheet_scroll: ScrollHandle,
     sight_scope_input: Entity<TextFieldState>,
     import_session: Option<ImportSession>,
+    import_preview_lightbox_open: bool,
+    import_lightbox_focus: FocusHandle,
+    import_lightbox_scroll: ScrollHandle,
     import_queue: VecDeque<PathBuf>,
     import_in_flight: bool,
 
@@ -166,6 +177,8 @@ impl AppShell {
         let create_playset_input = cx.new(|cx| TextFieldState::new(window, cx));
         let rename_playset_dialog = cx.new(DialogState::new);
         let rename_playset_input = cx.new(|cx| TextFieldState::new(window, cx));
+        let duplicate_playset_dialog = cx.new(DialogState::new);
+        let duplicate_playset_input = cx.new(|cx| TextFieldState::new(window, cx));
         let delete_playset_dialog = cx.new(DialogState::new);
         let delete_mod_dialog = cx.new(DialogState::new);
         let import_sheet_state = cx.new(DialogState::new);
@@ -216,6 +229,20 @@ impl AppShell {
                     });
                 })
             },
+            on_duplicate: Some({
+                let weak = weak_shell.clone();
+                Rc::new(move |id, name, window, cx| {
+                    let _ = weak.update(cx, |shell, cx| {
+                        shell.open_duplicate_playset_dialog(
+                            id,
+                            name,
+                            CreatePlaysetOrigin::Home,
+                            window,
+                            cx,
+                        );
+                    });
+                })
+            }),
             on_delete: {
                 let weak = weak_shell.clone();
                 Rc::new(move |id, name, window, cx| {
@@ -251,6 +278,20 @@ impl AppShell {
                     });
                 })
             },
+            on_duplicate: Some({
+                let weak = weak_shell.clone();
+                Rc::new(move |id, name, window, cx| {
+                    let _ = weak.update(cx, |shell, cx| {
+                        shell.open_duplicate_playset_dialog(
+                            id,
+                            name,
+                            CreatePlaysetOrigin::Manage,
+                            window,
+                            cx,
+                        );
+                    });
+                })
+            }),
             on_delete: Rc::clone(&home_playset_actions.on_delete),
         };
 
@@ -451,6 +492,21 @@ impl AppShell {
                 _ => {}
             },
         ));
+        subscriptions.push(cx.subscribe_in(
+            &duplicate_playset_input,
+            window,
+            |this, _, event: &TextFieldEvent, window, cx| match event {
+                TextFieldEvent::Change if this.duplicate_playset_error.is_some() => {
+                    this.duplicate_playset_error = None;
+                    cx.notify();
+                }
+                TextFieldEvent::PressEnter { .. } if this.submit_duplicate_playset(window, cx) => {
+                    this.duplicate_playset_dialog
+                        .update(cx, |d, cx| d.close(window, cx));
+                }
+                _ => {}
+            },
+        ));
 
         let poll_store = store.clone();
         let game_status_poll_task = cx.spawn_in(window, async move |_, cx| {
@@ -482,6 +538,10 @@ impl AppShell {
             rename_playset_input,
             pending_rename_playset: None,
             rename_playset_error: None,
+            duplicate_playset_dialog,
+            duplicate_playset_input,
+            pending_duplicate_playset: None,
+            duplicate_playset_error: None,
             delete_playset_dialog,
             pending_delete_playset: None,
             delete_mod_dialog,
@@ -490,6 +550,9 @@ impl AppShell {
             import_sheet_scroll: ScrollHandle::new(),
             sight_scope_input,
             import_session: None,
+            import_preview_lightbox_open: false,
+            import_lightbox_focus: cx.focus_handle(),
+            import_lightbox_scroll: ScrollHandle::new(),
             import_queue: VecDeque::new(),
             import_in_flight: false,
             import_error_dialog,
@@ -665,14 +728,7 @@ impl AppShell {
         }
     }
 
-    fn clone_playset(
-        &mut self,
-        source_id: String,
-        source_name: String,
-        origin: CreatePlaysetOrigin,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn suggest_duplicate_playset_name(&self, source_name: &str, cx: &App) -> String {
         let suffix = rust_i18n::t!("playset.clone_suffix").into_owned();
         let existing_names: Vec<String> = self
             .store
@@ -692,6 +748,88 @@ impl AppShell {
             candidate = format!("{source_name} ({suffix} {n})");
             n += 1;
         }
+        candidate
+    }
+
+    fn open_duplicate_playset_dialog(
+        &mut self,
+        source_id: String,
+        source_name: String,
+        origin: CreatePlaysetOrigin,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let suggested = self.suggest_duplicate_playset_name(&source_name, cx);
+        self.duplicate_playset_error = None;
+        self.pending_duplicate_playset = Some((source_id, source_name, origin));
+        self.duplicate_playset_input.update(cx, |input, cx| {
+            input.set_value(suggested, window, cx);
+        });
+        self.duplicate_playset_dialog
+            .update(cx, |d, cx| d.open(window, cx));
+        cx.notify();
+    }
+
+    fn submit_duplicate_playset(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some((source_id, _, origin)) = self.pending_duplicate_playset.clone() else {
+            return true;
+        };
+        let raw_name = self.duplicate_playset_input.read(cx).value().to_string();
+        let trimmed = raw_name.trim().to_owned();
+        if trimmed.is_empty() {
+            self.duplicate_playset_error =
+                Some(rust_i18n::t!("playset.empty_name_err").into_owned().into());
+            cx.notify();
+            return false;
+        }
+
+        let (core, game_running) = {
+            let s = self.store.read(cx);
+            (s.core_handle(), s.snapshot().overview.game_running)
+        };
+        let (res, snap) = lock_and_run(&core, |c| {
+            c.duplicate_playset(&source_id, trimmed.clone())
+                .map_err(Box::new)
+        });
+        self.store.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+
+        match res {
+            Ok(new_id) => {
+                self.pending_duplicate_playset = None;
+                self.duplicate_playset_error = None;
+                let msg =
+                    rust_i18n::t!("import_playset.duplicated_toast", name = trimmed).into_owned();
+                self.show_toast(msg, window, cx);
+                match origin {
+                    CreatePlaysetOrigin::Manage => {
+                        self.store
+                            .update(cx, |s, cx| s.set_manage_playset_id(Some(new_id), cx));
+                    }
+                    CreatePlaysetOrigin::Home => {
+                        if !game_running {
+                            self.switch_playset(Some(new_id), window, cx);
+                        }
+                    }
+                }
+                true
+            }
+            Err(err) => {
+                self.duplicate_playset_error = Some(format_core_error(&err).into());
+                cx.notify();
+                false
+            }
+        }
+    }
+
+    fn clone_playset(
+        &mut self,
+        source_id: String,
+        source_name: String,
+        origin: CreatePlaysetOrigin,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let candidate = self.suggest_duplicate_playset_name(&source_name, cx);
 
         match self
             .store
@@ -1451,7 +1589,7 @@ impl AppShell {
             include_unreferenced_loc_csvs: session.include_unreferenced_csvs,
             enable_in_active_playset: allow_enable && session.enable_in_playset,
             target_playset_id,
-            replace_existing_id: None,
+            replace_existing_id: session.effective_replace_existing_id(),
         };
         let plan = session.plan.clone();
         let kind = session.kind;
@@ -1474,6 +1612,7 @@ impl AppShell {
         self.store.update(cx, |s, cx| {
             s.set_busy_message(Some(rust_i18n::t!("import.importing").into_owned()), cx);
         });
+        let is_replace = options.replace_existing_id.is_some();
         let core = self.store.read(cx).core_handle();
 
         cx.spawn_in(window, async move |weak, cx| {
@@ -1491,6 +1630,7 @@ impl AppShell {
                     s.apply_snapshot(snap, cx);
                 });
                 shell.import_session = None;
+                shell.import_preview_lightbox_open = false;
                 shell
                     .import_sheet_state
                     .update(cx, |d, cx| d.close(window, cx));
@@ -1498,7 +1638,11 @@ impl AppShell {
                 match res {
                     Ok(report) => {
                         let count = report.import_report.imported.len();
-                        let msg = if count == 1 {
+                        let msg = if is_replace && count == 1 {
+                            let name = report.import_report.imported[0].display_name();
+                            rust_i18n::t!("import_playset.replaced_single", name = name)
+                                .into_owned()
+                        } else if count == 1 {
                             let name = report.import_report.imported[0].display_name();
                             rust_i18n::t!("import.imported_single", name = name).into_owned()
                         } else {
@@ -1832,6 +1976,36 @@ impl AppShell {
         )
     }
 
+    fn render_duplicate_playset_dialog(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let weak_submit = cx.entity().downgrade();
+        let mut field = TextField::outlined(
+            "duplicate-playset-name-field",
+            rust_i18n::t!("playset.name_label").into_owned(),
+            &self.duplicate_playset_input,
+        )
+        .placeholder(rust_i18n::t!("playset.name_placeholder").into_owned())
+        .clearable(true);
+        if let Some(err) = &self.duplicate_playset_error {
+            field = field.error(err.clone());
+        }
+
+        Dialog::new(
+            "duplicate-playset-dialog",
+            &self.duplicate_playset_dialog,
+            rust_i18n::t!("import_playset.duplicate_dialog_title").into_owned(),
+        )
+        .icon(symbol_icon(Symbol::CONTENT_COPY).size(px(24.)))
+        .body(div().w_full().pt(px(4.)).child(field))
+        .confirm(
+            rust_i18n::t!("import_playset.duplicate_confirm").into_owned(),
+            move |window, cx| {
+                weak_submit
+                    .update(cx, |shell, cx| shell.submit_duplicate_playset(window, cx))
+                    .unwrap_or(true)
+            },
+        )
+    }
+
     fn render_delete_playset_dialog(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let name = self
             .pending_delete_playset
@@ -2034,6 +2208,49 @@ impl Render for AppShell {
                     });
                 })
             },
+            on_sight_canvas_state_change: {
+                let weak = weak_sheet.clone();
+                Rc::new(move |next_state, _, cx| {
+                    let _ = weak.update(cx, |shell, cx| {
+                        if let Some(sess) = shell.import_session.as_mut() {
+                            sess.sight_canvas_state = next_state;
+                            cx.notify();
+                        }
+                    });
+                })
+            },
+            on_set_preview_mode: {
+                let weak = weak_sheet.clone();
+                Rc::new(move |mode, _, cx| {
+                    let _ = weak.update(cx, |shell, cx| {
+                        if let Some(sess) = shell.import_session.as_mut() {
+                            sess.preview_mode = mode;
+                            cx.notify();
+                        }
+                    });
+                })
+            },
+            on_open_preview_lightbox: Some({
+                let weak = weak_sheet.clone();
+                Rc::new(move |window, cx| {
+                    let _ = weak.update(cx, |shell, cx| {
+                        shell.import_preview_lightbox_open = true;
+                        shell.import_lightbox_focus.focus(window, cx);
+                        cx.notify();
+                    });
+                })
+            }),
+            on_set_replace_existing: {
+                let weak = weak_sheet.clone();
+                Rc::new(move |replace_id, _, cx| {
+                    let _ = weak.update(cx, |shell, cx| {
+                        if let Some(sess) = shell.import_session.as_mut() {
+                            sess.set_replace_existing_id(replace_id);
+                            cx.notify();
+                        }
+                    });
+                })
+            },
             on_confirm: {
                 let weak = weak_sheet.clone();
                 Rc::new(move |window, cx| {
@@ -2045,6 +2262,7 @@ impl Render for AppShell {
                 Rc::new(move |window, cx| {
                     let _ = weak.update(cx, |shell, cx| {
                         shell.import_session = None;
+                        shell.import_preview_lightbox_open = false;
                         shell
                             .import_sheet_state
                             .update(cx, |d, cx| d.close(window, cx));
@@ -2056,6 +2274,7 @@ impl Render for AppShell {
                 let weak = weak_sheet;
                 Rc::new(move |_, window, cx| {
                     let _ = weak.update(cx, |shell, cx| {
+                        shell.import_preview_lightbox_open = false;
                         if shell.import_session.as_ref().is_some_and(|s| !s.committing) {
                             shell.import_session = None;
                             shell.process_next_import(window, cx);
@@ -2063,6 +2282,32 @@ impl Render for AppShell {
                     });
                 })
             },
+        };
+
+        let import_lightbox = if self.import_preview_lightbox_open
+            && let Some(source) = self
+                .import_session
+                .as_ref()
+                .and_then(|s| s.preview_source())
+        {
+            let weak_close = cx.entity().downgrade();
+            let mut props = PreviewLightboxProps::new("import-cover-preview", &source);
+            props.focus_handle = Some(&self.import_lightbox_focus);
+            props.scroll = Some(&self.import_lightbox_scroll);
+            props.labels = localized_import_preview_labels();
+            Some(render_preview_lightbox(
+                props,
+                Rc::new(move |_, cx| {
+                    let _ = weak_close.update(cx, |shell, cx| {
+                        shell.import_preview_lightbox_open = false;
+                        cx.notify();
+                    });
+                }),
+                window,
+                cx,
+            ))
+        } else {
+            None
         };
 
         let import_sheet = render_import_sheet(
@@ -2149,10 +2394,12 @@ impl Render for AppShell {
             )
             .child(self.render_create_playset_dialog(cx))
             .child(self.render_rename_playset_dialog(cx))
+            .child(self.render_duplicate_playset_dialog(cx))
             .child(self.render_delete_playset_dialog(cx))
             .child(self.render_delete_mod_dialog(cx))
             .child(self.render_import_error_dialog(cx))
             .child(import_sheet)
+            .when_some(import_lightbox, |root, overlay| root.child(overlay))
             .child(
                 div()
                     .id("wingman-snackbar-overlay")
