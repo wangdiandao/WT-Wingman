@@ -47,6 +47,10 @@ pub enum ConfigError {
     /// Rejected an unsafe relative path (e.g. path traversal `..` or absolute path) in the ledger.
     #[error("unsafe deployment path '{0}': must be a normalized relative path without '..'")]
     UnsafeRelativePath(PathBuf),
+
+    /// Rejected an invalid mod source URL (must be `http://` or `https://`).
+    #[error("invalid source URL '{0}': only http:// or https:// URLs are allowed")]
+    InvalidSourceUrl(String),
 }
 
 impl ConfigError {

@@ -18,12 +18,15 @@ pub use snapshot::{
 };
 
 // Re-export key domain types so UI layers only need to depend on `wingman-core`.
-pub use wingman_blk::ConfigSwitches;
+pub use wingman_blk::{
+    ConfigSwitches, SightCircle, SightColor, SightDistanceMark, SightGeometry, SightHorRangeMark,
+    SightLine, SightQuad, SightText,
+};
 pub use wingman_config::{
     AppSettings, DEFAULT_THEME_SEED, DataPaths, DeployStrategy, HangarRecord, Language,
     LocModRecord, LocParadigm, MissionRecord, Playset, SightRecord, SightScope, SkinRecord,
     SoundDomainTag, SoundModRecord, StoreNotice, ThemeMode, UiDensity, VANILLA_DISPLAY_NAME_EN,
-    VANILLA_DISPLAY_NAME_ZH, WindowGeometry,
+    VANILLA_DISPLAY_NAME_ZH, WindowGeometry, normalize_mod_tags, normalize_source_url,
 };
 pub use wingman_game::{ConfigBlkStatus, DetectedInstallation, UserSightsLocation};
 pub use wingman_loc::{
@@ -33,10 +36,11 @@ pub use wingman_loc::{
     has_special_loc_chars, materialize_row_handle, query_workspace_handles,
 };
 pub use wingman_mods::{
-    ArchiveFormat, BankConflict, ContentOverlap, DdsTextureInfo, EffectiveBankEntry,
-    ExtractedLocPackForDiff, HangarDetails, ImportPlan, ImportReport, ImportVariant, ImportedMod,
-    IncompleteReason, MissionDetails, ModKind, ReconcileReport, RejectedReason, SightDetails,
-    SightPatchReport, SkinDetails, SkinExtensionMismatch, SkinFixReport, SniffOutcome, SniffResult,
-    SniffWarning, UnsupportedKind, VariantMetadata, is_sound_version_stale, major_minor_version,
-    normalize_sight_scope,
+    ArchiveFormat, BankConflict, ContentOverlap, DdsTextureInfo, DuplicateMatchReason,
+    EffectiveBankEntry, ExistingModMatch, ExtractedLocPackForDiff, HangarDetails, ImportPlan,
+    ImportReport, ImportVariant, ImportedMod, IncompleteReason, MissionDetails, ModKind,
+    ReconcileReport, RejectedReason, SavedPreview, SightDetails, SightPatchReport, SkinDetails,
+    SkinExtensionMismatch, SkinFixReport, SniffOutcome, SniffResult, SniffWarning, UnsupportedKind,
+    VariantMetadata, classify_bank_domain, classify_bank_domains, detect_existing_matches,
+    is_sound_version_stale, major_minor_version, normalize_sight_scope, thumb_rel_path,
 };

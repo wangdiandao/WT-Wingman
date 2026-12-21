@@ -5,10 +5,12 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use wingman_blk::SightGeometry;
 use wingman_config::{
     ConfigStore, DataPaths, DeployStrategy, DetectedGameDirRecord, GameDirSource, Language,
-    LocParadigm, MissionRecord, Playset, SightRecord, SightScope, SkinRecord, SoundModRecord,
-    StoreNotice, ThemeMode, UiDensity, WindowGeometry, backups_dir_for, library_dir_for,
+    LocParadigm, MissionRecord, Playset, SightRecord, SightScope, SkinRecord, SoundDomainTag,
+    SoundModRecord, StoreNotice, ThemeMode, UiDensity, WindowGeometry, backups_dir_for,
+    library_dir_for, normalize_mod_tags, normalize_source_url,
 };
 use wingman_game::{
     ConfigBlkManager, ConfigBlkStatus, ConfigPatchRequest, DetectedInstallation, GamePaths,
@@ -23,13 +25,16 @@ use wingman_loc::{
 };
 use wingman_mods::{
     HangarDetails, ImportOptions, ImportReport, ImportVariant, MissionDetails, ModKind,
-    ReconcileOptions, ReconcileReport, SightDetails, SightPatchReport, SkinDetails, SkinFixReport,
-    SniffResult, SniffWarning, compute_sound_conflicts, extract_loc_pack_for_diff,
-    fix_skin_extension_mismatches, import_from_path, inspect_hangar_record, inspect_mission_record,
-    inspect_sight_record, inspect_skin_record, is_sound_version_stale, normalize_sight_scope,
-    patch_sight_dir_match_exp_class, reconcile_playset, scan_and_adopt_sound_mods,
+    ReconcileOptions, ReconcileReport, SavedPreview, SightDetails, SightPatchReport, SkinDetails,
+    SkinFixReport, SniffOutcome, SniffResult, SniffWarning, classify_bank_domain,
+    compute_sound_conflicts, detect_existing_matches, extract_loc_pack_for_diff,
+    fix_skin_extension_mismatches, generate_skin_dds_preview as mods_generate_skin_dds_preview,
+    import_from_path, inspect_hangar_record, inspect_mission_record, inspect_sight_record,
+    inspect_skin_record, is_sound_version_stale, load_sight_geometry as mods_load_sight_geometry,
+    normalize_sight_scope, patch_sight_dir_match_exp_class, reconcile_playset, remove_preview,
+    save_preview_from_bytes, save_preview_from_path, scan_and_adopt_sound_mods,
     scan_and_adopt_user_missions, scan_and_adopt_user_sights, scan_and_adopt_user_skins,
-    sniff_path, unique_skin_deploy_folder_name,
+    sniff_path, thumb_rel_path, unique_skin_deploy_folder_name,
 };
 use wingman_sys::{ProcessChecker, SystemProcessChecker, open_path, reveal_in_file_explorer};
 
@@ -63,6 +68,12 @@ pub struct CommitImportOptions {
     /// `enable_in_active_playset` is `true`. When `None`, falls back to `active_playset_id`.
     #[serde(default)]
     pub target_playset_id: Option<String>,
+    /// Optional existing library mod ID to replace in-place (valid for single-variant imports of
+    /// matching [`ModKind`]). Preserves ID, display name (unless overridden), preview image
+    /// (unless incoming package brings a fresh preview), favorite, tags, source URL, and all
+    /// playset bindings / sound priority / sight target overrides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replace_existing_id: Option<String>,
 }
 
 /// Combined result of importing mod(s) and optionally enabling & reconciling them.
@@ -125,6 +136,7 @@ pub struct WingmanCore<P: ProcessChecker = SystemProcessChecker> {
     cached_game_version: Option<String>,
     cached_running_processes: Vec<String>,
     cached_vehicle_names: VehicleNameCache,
+    cached_skin_dds_summaries: HashMap<String, (u64, Option<String>)>,
     loc_base_catalog: Arc<LocBaseCatalog>,
     loc_workspace_cache: HashMap<String, Arc<LocWorkspace>>,
     revision: u64,
@@ -159,6 +171,7 @@ impl<P: ProcessChecker> WingmanCore<P> {
         lib_paths.ensure_dirs()?;
 
         let empty_names = VehicleNameCache::new();
+        let empty_dds_cache: HashMap<String, (u64, Option<String>)> = HashMap::new();
         let empty_catalog = Arc::new(LocBaseCatalog::default());
         let empty_ws_cache = HashMap::new();
         let placeholder_snapshot = build_snapshot(
@@ -171,6 +184,7 @@ impl<P: ProcessChecker> WingmanCore<P> {
             None,
             &[],
             &empty_names,
+            &empty_dds_cache,
             &empty_catalog,
             &empty_ws_cache,
             None,
@@ -186,6 +200,7 @@ impl<P: ProcessChecker> WingmanCore<P> {
             cached_game_version: None,
             cached_running_processes: Vec::new(),
             cached_vehicle_names: empty_names,
+            cached_skin_dds_summaries: empty_dds_cache,
             loc_base_catalog: empty_catalog,
             loc_workspace_cache: HashMap::new(),
             revision: 0,
@@ -229,6 +244,7 @@ impl<P: ProcessChecker> WingmanCore<P> {
             self.cached_game_version.clone(),
             &self.cached_running_processes,
             &self.cached_vehicle_names,
+            &self.cached_skin_dds_summaries,
             &self.loc_base_catalog,
             &self.loc_workspace_cache,
             viewed_playset_id,
@@ -374,6 +390,11 @@ impl<P: ProcessChecker> WingmanCore<P> {
             if old_ws.is_dir() {
                 copy_dir_recursive(&old_ws, &new_ws)?;
             }
+            let old_previews = DataPaths::from_root(old_backup_dir.clone()).previews_dir();
+            let new_previews = new_paths.previews_dir();
+            if old_previews.is_dir() {
+                copy_dir_recursive(&old_previews, &new_previews)?;
+            }
             remap_library_paths(&mut self.store.library, &old_lib, &new_lib);
             self.store.save_library()?;
         }
@@ -456,19 +477,49 @@ impl<P: ProcessChecker> WingmanCore<P> {
     }
 
     /// Inspects any dropped or selected archive (`.zip`, `.rar`, `.7z`), raw folder, or single
-    /// file (`.blk`, `.csv`, `.bank`) without mutating the library or game directory.
+    /// file (`.blk`, `.csv`, `.bank`) without mutating the library or game directory, populating
+    /// duplicate/update matches against the current managed library.
     pub fn sniff_path(&self, path: &Path) -> Result<SniffResult, CoreError> {
-        Ok(sniff_path(path)?)
+        let mut res = sniff_path(path)?;
+        res.existing_matches = detect_existing_matches(&res, &self.store.library);
+        Ok(res)
     }
 
-    /// Commits a sniffed [`SniffResult`] into the managed library, optionally enabling imported
-    /// mod(s) in the active playset and reconciling `<WT_ROOT>`.
+    /// Commits a sniffed [`SniffResult`] into the managed library, optionally replacing an
+    /// existing mod in-place or enabling imported mod(s) in the active playset and reconciling
+    /// `<WT_ROOT>`.
     pub fn commit_import(
         &mut self,
         plan: &SniffResult,
         selected_variants: Vec<String>,
         options: CommitImportOptions,
     ) -> Result<CommitImportReport, CoreError> {
+        let replace_id = options
+            .replace_existing_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        let replaced_was_active = if let Some(ref target_id) = replace_id {
+            let kind_opt = match &plan.outcome {
+                SniffOutcome::Ready { kind, .. } => Some(*kind),
+                _ => None,
+            };
+            let is_active_mod = kind_opt.is_some_and(|k| {
+                self.store
+                    .syncable
+                    .active_playset()
+                    .is_some_and(|ps| ps.is_mod_enabled(k, target_id))
+            });
+            if is_active_mod {
+                self.ensure_game_not_running()?;
+            }
+            is_active_mod
+        } else {
+            false
+        };
+
         let lib_paths = self.library_data_paths();
         let loc_base_lang_dir = self
             .store
@@ -487,6 +538,7 @@ impl<P: ProcessChecker> WingmanCore<P> {
             loc_languages: options.loc_languages,
             include_unreferenced_loc_csvs: options.include_unreferenced_loc_csvs,
             current_game_version: self.cached_game_version.clone(),
+            replace_existing_id: replace_id.clone(),
         };
 
         let import_report = import_from_path(
@@ -495,10 +547,23 @@ impl<P: ProcessChecker> WingmanCore<P> {
             &mut self.store.library,
             &import_opts,
         )?;
+        for item in &import_report.imported {
+            self.cached_skin_dds_summaries.remove(item.id());
+        }
         self.store.save_library()?;
 
         let mut enabled_in_playset_id = None;
         let mut reconcile_report = None;
+
+        if let Some(ref target_id) = replace_id
+            && replaced_was_active
+        {
+            for entry in &mut self.store.ledger.entries {
+                if entry.mod_id == *target_id {
+                    entry.source_mtime_secs = None;
+                }
+            }
+        }
 
         if options.enable_in_active_playset
             && let Some(target_id) = options
@@ -532,6 +597,8 @@ impl<P: ProcessChecker> WingmanCore<P> {
             }
             // When targeting the active playset while War Thunder is running, keep the imported
             // mod safely in the library without mutating the locked active playset or <WT_ROOT>.
+        } else if replaced_was_active && self.store.local.game_dir.is_some() {
+            reconcile_report = Some(self.reconcile_active_playset()?);
         }
 
         self.rebuild_snapshot();
@@ -893,6 +960,17 @@ impl<P: ProcessChecker> WingmanCore<P> {
         Ok(cloned)
     }
 
+    /// Duplicates an existing playset (including its localization workspace JSON if present) under
+    /// a new unique name, returning the newly created playset ID.
+    pub fn duplicate_playset(
+        &mut self,
+        source_playset_id: &str,
+        new_name: String,
+    ) -> Result<String, CoreError> {
+        let cloned = self.clone_playset(source_playset_id, new_name)?;
+        Ok(cloned.id)
+    }
+
     /// Deletes a playset. If it was currently active, refuses while War Thunder is running;
     /// otherwise falls back cleanly to Vanilla (`纯净模式`) and reconciles `<WT_ROOT>` when
     /// configured. Deleting a non-active playset always succeeds without touching `<WT_ROOT>`.
@@ -1247,36 +1325,41 @@ impl<P: ProcessChecker> WingmanCore<P> {
             self.ensure_game_not_running()?;
         }
 
-        let stored_path = match kind {
+        let (stored_path, preview_image) = match kind {
             ModKind::Skin => self
                 .store
                 .library
                 .remove_skin(mod_id)
-                .map(|r| r.stored_path),
+                .map(|r| (r.stored_path, r.preview_image)),
             ModKind::Sound => self
                 .store
                 .library
                 .remove_sound(mod_id)
-                .map(|r| r.stored_path),
+                .map(|r| (r.stored_path, r.preview_image)),
             ModKind::Sight => self
                 .store
                 .library
                 .remove_sight(mod_id)
-                .map(|r| r.stored_path),
-            ModKind::Localization => self.store.library.remove_loc(mod_id).map(|r| r.stored_path),
+                .map(|r| (r.stored_path, r.preview_image)),
+            ModKind::Localization => self
+                .store
+                .library
+                .remove_loc(mod_id)
+                .map(|r| (r.stored_path, None)),
             ModKind::Hangar => self
                 .store
                 .library
                 .remove_hangar(mod_id)
-                .map(|r| r.stored_path),
+                .map(|r| (r.stored_path, r.preview_image)),
             ModKind::Mission => self
                 .store
                 .library
                 .remove_mission(mod_id)
-                .map(|r| r.stored_path),
+                .map(|r| (r.stored_path, r.preview_image)),
         }
         .ok_or_else(|| CoreError::ModNotFound(mod_id.to_string()))?;
 
+        self.cached_skin_dds_summaries.remove(mod_id);
         self.store.prune_playsets_against_library();
         self.store.save_settings()?;
         self.store.save_library()?;
@@ -1297,9 +1380,530 @@ impl<P: ProcessChecker> WingmanCore<P> {
                 let _ = fs::remove_file(&stored_path);
             }
         }
+        if let Some(rel) = preview_image {
+            remove_preview(&self.library_data_paths().previews_dir(), &rel);
+        }
 
         self.rebuild_snapshot();
         Ok(report)
+    }
+
+    /// Sets or replaces a managed mod's preview image from raw image bytes (PNG/JPEG/WebP/BMP/GIF/TGA).
+    ///
+    /// Stored strictly under `<data_root>/previews/` (never inside `<WT_ROOT>`), so this works
+    /// safely even while War Thunder is running.
+    pub fn set_mod_preview_bytes(
+        &mut self,
+        kind: ModKind,
+        id: &str,
+        bytes: &[u8],
+    ) -> Result<SavedPreview, CoreError> {
+        self.ensure_preview_supported_mod_exists(kind, id)?;
+        let previews_dir = self.library_data_paths().previews_dir();
+        let saved = save_preview_from_bytes(&previews_dir, kind, id, bytes)?;
+        self.apply_saved_preview(kind, id, &saved)?;
+        Ok(saved)
+    }
+
+    /// Sets or replaces a managed mod's preview image from a local image file path.
+    pub fn set_mod_preview_from_path(
+        &mut self,
+        kind: ModKind,
+        id: &str,
+        path: &Path,
+    ) -> Result<SavedPreview, CoreError> {
+        self.ensure_preview_supported_mod_exists(kind, id)?;
+        let previews_dir = self.library_data_paths().previews_dir();
+        let saved = save_preview_from_path(&previews_dir, kind, id, path)?;
+        self.apply_saved_preview(kind, id, &saved)?;
+        Ok(saved)
+    }
+
+    /// Generates a 2D preview image from a managed skin's primary diffuse `.dds`/`.tga` texture.
+    pub fn generate_skin_dds_preview(&mut self, skin_id: &str) -> Result<SavedPreview, CoreError> {
+        let skin = self
+            .store
+            .library
+            .get_skin(skin_id)
+            .cloned()
+            .ok_or_else(|| CoreError::ModNotFound(skin_id.to_string()))?;
+        let previews_dir = self.library_data_paths().previews_dir();
+        let saved = mods_generate_skin_dds_preview(&previews_dir, &skin)?;
+        self.apply_saved_preview(ModKind::Skin, skin_id, &saved)?;
+        Ok(saved)
+    }
+
+    /// Removes a managed mod's preview image and thumbnail from `<data_root>/previews/` and clears
+    /// its preview metadata.
+    pub fn clear_mod_preview(&mut self, kind: ModKind, id: &str) -> Result<(), CoreError> {
+        self.ensure_preview_supported_mod_exists(kind, id)?;
+        let old_rel = self.set_mod_preview_fields(kind, id, None, None)?;
+        if let Some(rel) = old_rel {
+            remove_preview(&self.library_data_paths().previews_dir(), &rel);
+        }
+        self.store.save_library()?;
+        self.rebuild_snapshot();
+        Ok(())
+    }
+
+    /// Sets or clears the favorite star on a managed mod (never touches `<WT_ROOT>`).
+    pub fn set_mod_favorite(
+        &mut self,
+        kind: ModKind,
+        id: &str,
+        favorite: bool,
+    ) -> Result<(), CoreError> {
+        self.ensure_preview_supported_mod_exists(kind, id)?;
+        match kind {
+            ModKind::Skin => {
+                self.store
+                    .library
+                    .get_skin_mut(id)
+                    .ok_or_else(|| CoreError::ModNotFound(id.to_string()))?
+                    .favorite = favorite;
+            }
+            ModKind::Sound => {
+                self.store
+                    .library
+                    .get_sound_mut(id)
+                    .ok_or_else(|| CoreError::ModNotFound(id.to_string()))?
+                    .favorite = favorite;
+            }
+            ModKind::Sight => {
+                self.store
+                    .library
+                    .get_sight_mut(id)
+                    .ok_or_else(|| CoreError::ModNotFound(id.to_string()))?
+                    .favorite = favorite;
+            }
+            ModKind::Hangar => {
+                self.store
+                    .library
+                    .get_hangar_mut(id)
+                    .ok_or_else(|| CoreError::ModNotFound(id.to_string()))?
+                    .favorite = favorite;
+            }
+            ModKind::Mission => {
+                self.store
+                    .library
+                    .get_mission_mut(id)
+                    .ok_or_else(|| CoreError::ModNotFound(id.to_string()))?
+                    .favorite = favorite;
+            }
+            ModKind::Localization => unreachable!("checked by ensure_preview_supported_mod_exists"),
+        }
+        self.store.save_library()?;
+        self.rebuild_snapshot();
+        Ok(())
+    }
+
+    /// Replaces a managed mod's custom tag list with trimmed, case-insensitively deduplicated tags.
+    pub fn set_mod_tags(
+        &mut self,
+        kind: ModKind,
+        id: &str,
+        tags: Vec<String>,
+    ) -> Result<(), CoreError> {
+        self.ensure_preview_supported_mod_exists(kind, id)?;
+        let normalized = normalize_mod_tags(tags);
+        match kind {
+            ModKind::Skin => {
+                self.store
+                    .library
+                    .get_skin_mut(id)
+                    .ok_or_else(|| CoreError::ModNotFound(id.to_string()))?
+                    .tags = normalized;
+            }
+            ModKind::Sound => {
+                self.store
+                    .library
+                    .get_sound_mut(id)
+                    .ok_or_else(|| CoreError::ModNotFound(id.to_string()))?
+                    .tags = normalized;
+            }
+            ModKind::Sight => {
+                self.store
+                    .library
+                    .get_sight_mut(id)
+                    .ok_or_else(|| CoreError::ModNotFound(id.to_string()))?
+                    .tags = normalized;
+            }
+            ModKind::Hangar => {
+                self.store
+                    .library
+                    .get_hangar_mut(id)
+                    .ok_or_else(|| CoreError::ModNotFound(id.to_string()))?
+                    .tags = normalized;
+            }
+            ModKind::Mission => {
+                self.store
+                    .library
+                    .get_mission_mut(id)
+                    .ok_or_else(|| CoreError::ModNotFound(id.to_string()))?
+                    .tags = normalized;
+            }
+            ModKind::Localization => unreachable!("checked by ensure_preview_supported_mod_exists"),
+        }
+        self.store.save_library()?;
+        self.rebuild_snapshot();
+        Ok(())
+    }
+
+    /// Sets or clears a managed mod's optional external source URL (`http://` or `https://` only).
+    pub fn set_mod_source_url(
+        &mut self,
+        kind: ModKind,
+        id: &str,
+        url: Option<String>,
+    ) -> Result<(), CoreError> {
+        self.ensure_preview_supported_mod_exists(kind, id)?;
+        let normalized = normalize_source_url(url)?;
+        match kind {
+            ModKind::Skin => {
+                self.store
+                    .library
+                    .get_skin_mut(id)
+                    .ok_or_else(|| CoreError::ModNotFound(id.to_string()))?
+                    .source_url = normalized;
+            }
+            ModKind::Sound => {
+                self.store
+                    .library
+                    .get_sound_mut(id)
+                    .ok_or_else(|| CoreError::ModNotFound(id.to_string()))?
+                    .source_url = normalized;
+            }
+            ModKind::Sight => {
+                self.store
+                    .library
+                    .get_sight_mut(id)
+                    .ok_or_else(|| CoreError::ModNotFound(id.to_string()))?
+                    .source_url = normalized;
+            }
+            ModKind::Hangar => {
+                self.store
+                    .library
+                    .get_hangar_mut(id)
+                    .ok_or_else(|| CoreError::ModNotFound(id.to_string()))?
+                    .source_url = normalized;
+            }
+            ModKind::Mission => {
+                self.store
+                    .library
+                    .get_mission_mut(id)
+                    .ok_or_else(|| CoreError::ModNotFound(id.to_string()))?
+                    .source_url = normalized;
+            }
+            ModKind::Localization => unreachable!("checked by ensure_preview_supported_mod_exists"),
+        }
+        self.store.save_library()?;
+        self.rebuild_snapshot();
+        Ok(())
+    }
+
+    /// Batch disables or re-enables all `.bank` files belonging to `domain` within `sound_id`
+    /// inside `playset_id` (or the active playset when `None`), reconciling `<WT_ROOT>` once if
+    /// targeting the active playset.
+    pub fn set_sound_domain_disabled(
+        &mut self,
+        playset_id: Option<&str>,
+        sound_id: &str,
+        domain: SoundDomainTag,
+        disabled: bool,
+    ) -> Result<(), CoreError> {
+        let target_playset_id = match playset_id {
+            Some(id) => id.to_owned(),
+            None => self
+                .store
+                .syncable
+                .active_playset_id
+                .clone()
+                .ok_or(CoreError::NoActivePlayset)?,
+        };
+        if self
+            .store
+            .syncable
+            .get_playset(&target_playset_id)
+            .is_none()
+        {
+            return Err(wingman_config::ConfigError::PlaysetNotFound(target_playset_id).into());
+        }
+
+        let matching_banks: Vec<String> = {
+            let sound = self
+                .store
+                .library
+                .get_sound(sound_id)
+                .ok_or_else(|| CoreError::ModNotFound(sound_id.to_string()))?;
+            sound
+                .bank_files
+                .iter()
+                .filter(|b| classify_bank_domain(b) == domain)
+                .cloned()
+                .collect()
+        };
+        if matching_banks.is_empty() {
+            return Ok(());
+        }
+
+        let is_active =
+            self.store.syncable.active_playset_id.as_deref() == Some(target_playset_id.as_str());
+        if is_active {
+            self.ensure_game_not_running()?;
+        }
+
+        let ps = self
+            .store
+            .syncable
+            .get_playset_mut(&target_playset_id)
+            .ok_or(wingman_config::ConfigError::PlaysetNotFound(
+                target_playset_id,
+            ))?;
+        for bank in &matching_banks {
+            ps.set_sound_bank_disabled(sound_id, bank, disabled);
+        }
+
+        self.store.save_settings()?;
+        if is_active {
+            let _ = self.reconcile_if_game_configured()?;
+        } else {
+            self.rebuild_snapshot();
+        }
+        Ok(())
+    }
+
+    /// Batch enables or disables multiple mods of `kind` inside `playset_id` (or the active
+    /// playset when `None`) in a single atomic reconciliation. Returns the number of mods whose
+    /// enabled state changed.
+    pub fn batch_set_mods_enabled(
+        &mut self,
+        playset_id: Option<&str>,
+        kind: ModKind,
+        ids: &[String],
+        enabled: bool,
+    ) -> Result<usize, CoreError> {
+        let target_playset_id = match playset_id {
+            Some(id) => id.to_owned(),
+            None => self
+                .store
+                .syncable
+                .active_playset_id
+                .clone()
+                .ok_or(CoreError::NoActivePlayset)?,
+        };
+        if self
+            .store
+            .syncable
+            .get_playset(&target_playset_id)
+            .is_none()
+        {
+            return Err(wingman_config::ConfigError::PlaysetNotFound(target_playset_id).into());
+        }
+
+        let mut unique_valid: Vec<String> = Vec::new();
+        let mut seen = BTreeSet::new();
+        for id in ids {
+            if seen.insert(id.as_str()) && self.ensure_mod_exists(kind, id).is_ok() {
+                unique_valid.push(id.clone());
+            }
+        }
+        if unique_valid.is_empty() {
+            return Ok(0);
+        }
+
+        let is_active =
+            self.store.syncable.active_playset_id.as_deref() == Some(target_playset_id.as_str());
+        if is_active {
+            self.ensure_game_not_running()?;
+        }
+
+        let ps = self
+            .store
+            .syncable
+            .get_playset_mut(&target_playset_id)
+            .ok_or(wingman_config::ConfigError::PlaysetNotFound(
+                target_playset_id,
+            ))?;
+        let mut changed = 0usize;
+        for id in &unique_valid {
+            let was = ps.is_mod_enabled(kind, id);
+            if was != enabled {
+                ps.toggle_mod(kind, id, enabled);
+                changed += 1;
+            }
+        }
+
+        if changed == 0 {
+            return Ok(0);
+        }
+
+        self.store.save_settings()?;
+        if is_active {
+            let _ = self.reconcile_if_game_configured()?;
+        } else {
+            self.rebuild_snapshot();
+        }
+        Ok(changed)
+    }
+
+    /// Permanently deletes multiple mods of `kind` from the managed library, prunes playsets,
+    /// performs at most one `<WT_ROOT>` reconciliation if any deleted mod was active, and removes
+    /// both managed library folders and preview files. Returns the number of deleted mods.
+    pub fn batch_delete_mods(&mut self, kind: ModKind, ids: &[String]) -> Result<usize, CoreError> {
+        let mut unique_valid: Vec<String> = Vec::new();
+        let mut seen = BTreeSet::new();
+        for id in ids {
+            if seen.insert(id.as_str()) && self.ensure_mod_exists(kind, id).is_ok() {
+                unique_valid.push(id.clone());
+            }
+        }
+        if unique_valid.is_empty() {
+            return Ok(0);
+        }
+
+        let any_active = self
+            .store
+            .syncable
+            .active_playset()
+            .is_some_and(|ps| unique_valid.iter().any(|id| ps.is_mod_enabled(kind, id)));
+        if any_active {
+            self.ensure_game_not_running()?;
+        }
+
+        let mut removed_assets: Vec<(PathBuf, Option<String>)> =
+            Vec::with_capacity(unique_valid.len());
+        for mod_id in &unique_valid {
+            let entry = match kind {
+                ModKind::Skin => self
+                    .store
+                    .library
+                    .remove_skin(mod_id)
+                    .map(|r| (r.stored_path, r.preview_image)),
+                ModKind::Sound => self
+                    .store
+                    .library
+                    .remove_sound(mod_id)
+                    .map(|r| (r.stored_path, r.preview_image)),
+                ModKind::Sight => self
+                    .store
+                    .library
+                    .remove_sight(mod_id)
+                    .map(|r| (r.stored_path, r.preview_image)),
+                ModKind::Localization => self
+                    .store
+                    .library
+                    .remove_loc(mod_id)
+                    .map(|r| (r.stored_path, None)),
+                ModKind::Hangar => self
+                    .store
+                    .library
+                    .remove_hangar(mod_id)
+                    .map(|r| (r.stored_path, r.preview_image)),
+                ModKind::Mission => self
+                    .store
+                    .library
+                    .remove_mission(mod_id)
+                    .map(|r| (r.stored_path, r.preview_image)),
+            };
+            if let Some(pair) = entry {
+                self.cached_skin_dds_summaries.remove(mod_id);
+                removed_assets.push(pair);
+            }
+        }
+
+        let deleted_count = removed_assets.len();
+        if deleted_count == 0 {
+            return Ok(0);
+        }
+
+        self.store.prune_playsets_against_library();
+        self.store.save_settings()?;
+        self.store.save_library()?;
+
+        if any_active {
+            let _ = self.reconcile_if_game_configured()?;
+        }
+
+        let previews_dir = self.library_data_paths().previews_dir();
+        for (stored_path, preview_image) in removed_assets {
+            if stored_path.exists() {
+                if stored_path.is_dir() {
+                    let _ = fs::remove_dir_all(&stored_path);
+                } else {
+                    let _ = fs::remove_file(&stored_path);
+                }
+            }
+            if let Some(rel) = preview_image {
+                remove_preview(&previews_dir, &rel);
+            }
+        }
+
+        self.rebuild_snapshot();
+        Ok(deleted_count)
+    }
+
+    /// Adds a trimmed custom tag to each existing mod in `ids` (skipping mods that already carry
+    /// the tag case-insensitively). Returns the number of mods updated.
+    pub fn batch_add_tag(
+        &mut self,
+        kind: ModKind,
+        ids: &[String],
+        tag: &str,
+    ) -> Result<usize, CoreError> {
+        if kind == ModKind::Localization {
+            return Err(wingman_mods::ModsError::InvalidImport(
+                "custom tags are not supported on localization records".to_owned(),
+            )
+            .into());
+        }
+        let clean = tag.trim();
+        if clean.is_empty() {
+            return Ok(0);
+        }
+
+        let mut seen = BTreeSet::new();
+        let mut updated = 0usize;
+        for id in ids {
+            if !seen.insert(id.as_str()) {
+                continue;
+            }
+            let tags_opt: Option<&mut Vec<String>> = match kind {
+                ModKind::Skin => self.store.library.get_skin_mut(id).map(|r| &mut r.tags),
+                ModKind::Sound => self.store.library.get_sound_mut(id).map(|r| &mut r.tags),
+                ModKind::Sight => self.store.library.get_sight_mut(id).map(|r| &mut r.tags),
+                ModKind::Hangar => self.store.library.get_hangar_mut(id).map(|r| &mut r.tags),
+                ModKind::Mission => self.store.library.get_mission_mut(id).map(|r| &mut r.tags),
+                ModKind::Localization => None,
+            };
+            if let Some(tags) = tags_opt
+                && !tags.iter().any(|t| t.eq_ignore_ascii_case(clean))
+            {
+                tags.push(clean.to_owned());
+                updated += 1;
+            }
+        }
+
+        if updated > 0 {
+            self.store.save_library()?;
+            self.rebuild_snapshot();
+        }
+        Ok(updated)
+    }
+
+    /// Loads and parses [`SightGeometry`] from a `.blk` file inside a managed custom sight.
+    ///
+    /// When `blk_rel_path` is `None`, selects the first `.blk` file in the sight package.
+    pub fn load_sight_geometry(
+        &self,
+        sight_id: &str,
+        blk_rel_path: Option<&str>,
+    ) -> Result<(String, SightGeometry), CoreError> {
+        let sight = self
+            .store
+            .library
+            .get_sight(sight_id)
+            .ok_or_else(|| CoreError::ModNotFound(sight_id.to_string()))?;
+        Ok(mods_load_sight_geometry(sight, blk_rel_path)?)
     }
 
     /// Reconciles `<WT_ROOT>` (and `UserSights`) to match the current active playset or Vanilla.
@@ -2194,6 +2798,141 @@ impl<P: ProcessChecker> WingmanCore<P> {
         }
     }
 
+    fn ensure_preview_supported_mod_exists(
+        &self,
+        kind: ModKind,
+        mod_id: &str,
+    ) -> Result<(), CoreError> {
+        if kind == ModKind::Localization {
+            return Err(wingman_mods::ModsError::InvalidImport(
+                "preview/metadata actions are not supported for localization records".to_owned(),
+            )
+            .into());
+        }
+        self.ensure_mod_exists(kind, mod_id)
+    }
+
+    fn set_mod_preview_fields(
+        &mut self,
+        kind: ModKind,
+        id: &str,
+        rel_path: Option<String>,
+        dimensions: Option<[u32; 2]>,
+    ) -> Result<Option<String>, CoreError> {
+        let old = match kind {
+            ModKind::Skin => {
+                let rec = self
+                    .store
+                    .library
+                    .get_skin_mut(id)
+                    .ok_or_else(|| CoreError::ModNotFound(id.to_string()))?;
+                let old = rec.preview_image.clone();
+                rec.preview_image = rel_path;
+                rec.preview_dimensions = dimensions;
+                old
+            }
+            ModKind::Sound => {
+                let rec = self
+                    .store
+                    .library
+                    .get_sound_mut(id)
+                    .ok_or_else(|| CoreError::ModNotFound(id.to_string()))?;
+                let old = rec.preview_image.clone();
+                rec.preview_image = rel_path;
+                rec.preview_dimensions = dimensions;
+                old
+            }
+            ModKind::Sight => {
+                let rec = self
+                    .store
+                    .library
+                    .get_sight_mut(id)
+                    .ok_or_else(|| CoreError::ModNotFound(id.to_string()))?;
+                let old = rec.preview_image.clone();
+                rec.preview_image = rel_path;
+                rec.preview_dimensions = dimensions;
+                old
+            }
+            ModKind::Hangar => {
+                let rec = self
+                    .store
+                    .library
+                    .get_hangar_mut(id)
+                    .ok_or_else(|| CoreError::ModNotFound(id.to_string()))?;
+                let old = rec.preview_image.clone();
+                rec.preview_image = rel_path;
+                rec.preview_dimensions = dimensions;
+                old
+            }
+            ModKind::Mission => {
+                let rec = self
+                    .store
+                    .library
+                    .get_mission_mut(id)
+                    .ok_or_else(|| CoreError::ModNotFound(id.to_string()))?;
+                let old = rec.preview_image.clone();
+                rec.preview_image = rel_path;
+                rec.preview_dimensions = dimensions;
+                old
+            }
+            ModKind::Localization => {
+                return Err(wingman_mods::ModsError::InvalidImport(
+                    "preview images are not supported for localization records".to_owned(),
+                )
+                .into());
+            }
+        };
+        Ok(old)
+    }
+
+    fn apply_saved_preview(
+        &mut self,
+        kind: ModKind,
+        id: &str,
+        saved: &SavedPreview,
+    ) -> Result<(), CoreError> {
+        let old = self.set_mod_preview_fields(
+            kind,
+            id,
+            Some(saved.rel_path.clone()),
+            Some(saved.dimensions),
+        )?;
+        if let Some(old_rel) = old
+            && old_rel != saved.rel_path
+        {
+            remove_preview(&self.library_data_paths().previews_dir(), &old_rel);
+        }
+        self.store.save_library()?;
+        self.rebuild_snapshot();
+        Ok(())
+    }
+
+    fn refresh_skin_dds_summary_cache(&mut self) {
+        let valid_ids: BTreeSet<&str> = self
+            .store
+            .library
+            .skins
+            .iter()
+            .map(|s| s.id.as_str())
+            .collect();
+        self.cached_skin_dds_summaries
+            .retain(|id, _| valid_ids.contains(id.as_str()));
+
+        for skin in &self.store.library.skins {
+            let needs_compute = match self.cached_skin_dds_summaries.get(&skin.id) {
+                Some((cached_bytes, _)) => *cached_bytes != skin.byte_size,
+                None => true,
+            };
+            if needs_compute {
+                let summary = inspect_skin_record(skin)
+                    .ok()
+                    .and_then(|d| d.resolution_format_summary());
+                self.cached_skin_dds_summaries
+                    .insert(skin.id.clone(), (skin.byte_size, summary));
+            }
+        }
+    }
+
     fn reconcile_if_game_configured(&mut self) -> Result<Option<ReconcileReport>, CoreError> {
         if self.store.local.game_dir.is_some() {
             Ok(Some(self.reconcile_active_playset()?))
@@ -2204,6 +2943,7 @@ impl<P: ProcessChecker> WingmanCore<P> {
     }
 
     fn rebuild_snapshot(&mut self) {
+        self.refresh_skin_dds_summary_cache();
         self.revision = self.revision.saturating_add(1);
         let active_sights = self.resolve_effective_user_sights_dir().or_else(|| {
             self.store
@@ -2223,6 +2963,7 @@ impl<P: ProcessChecker> WingmanCore<P> {
             self.cached_game_version.clone(),
             &self.cached_running_processes,
             &self.cached_vehicle_names,
+            &self.cached_skin_dds_summaries,
             &self.loc_base_catalog,
             &self.loc_workspace_cache,
             self.store.syncable.active_playset_id.as_deref(),
@@ -2241,6 +2982,7 @@ fn build_snapshot(
     game_version: Option<String>,
     running_processes: &[String],
     vehicle_names: &VehicleNameCache,
+    skin_dds_summaries: &HashMap<String, (u64, Option<String>)>,
     loc_base_catalog: &LocBaseCatalog,
     loc_workspace_cache: &HashMap<String, Arc<LocWorkspace>>,
     viewed_playset_id: Option<&str>,
@@ -2248,6 +2990,7 @@ fn build_snapshot(
     let active_ps = store.syncable.active_playset();
     let viewed_ps = viewed_playset_id.and_then(|id| store.syncable.get_playset(id));
     let is_vanilla = active_ps.is_none();
+    let lib_paths = DataPaths::from_root(store.local.backup_dir.clone());
 
     let enabled_skins_set: BTreeSet<&str> = viewed_ps
         .map(|p| p.enabled_skins.iter().map(String::as_str).collect())
@@ -2294,10 +3037,19 @@ fn build_snapshot(
                     }
                 })
                 .collect();
+            let (preview_path, thumb_path) =
+                resolve_preview_paths(&lib_paths, rec.preview_image.as_deref());
+            let dds_summary = skin_dds_summaries
+                .get(&rec.id)
+                .and_then(|(_, summary)| summary.clone());
             SkinViewItem {
                 enabled: enabled_skins_set.contains(rec.id.as_str()),
                 has_missing_textures: !rec.missing_textures.is_empty(),
                 vehicle_display_names,
+                preview_path,
+                thumb_path,
+                preview_dimensions: rec.preview_dimensions,
+                dds_summary,
                 record: rec.clone(),
             }
         })
@@ -2334,6 +3086,8 @@ fn build_snapshot(
                 rec.verified_game_version.as_deref(),
                 game_version.as_deref(),
             );
+            let (preview_path, thumb_path) =
+                resolve_preview_paths(&lib_paths, rec.preview_image.as_deref());
             SoundViewItem {
                 record: rec.clone(),
                 enabled: priority_index.is_some(),
@@ -2341,6 +3095,9 @@ fn build_snapshot(
                 disabled_banks,
                 conflicting_banks,
                 is_version_stale,
+                preview_path,
+                thumb_path,
+                preview_dimensions: rec.preview_dimensions,
             }
         })
         .collect();
@@ -2362,9 +3119,16 @@ fn build_snapshot(
         .library
         .sights
         .iter()
-        .map(|rec| SightViewItem {
-            enabled: enabled_sights_set.contains(rec.id.as_str()),
-            record: rec.clone(),
+        .map(|rec| {
+            let (preview_path, thumb_path) =
+                resolve_preview_paths(&lib_paths, rec.preview_image.as_deref());
+            SightViewItem {
+                enabled: enabled_sights_set.contains(rec.id.as_str()),
+                preview_path,
+                thumb_path,
+                preview_dimensions: rec.preview_dimensions,
+                record: rec.clone(),
+            }
         })
         .collect();
     let enabled_sights_count = sight_items.iter().filter(|i| i.enabled).count();
@@ -2397,7 +3161,6 @@ fn build_snapshot(
         })
         .unwrap_or((false, false));
 
-    let lib_paths = DataPaths::from_root(store.local.backup_dir.clone());
     let load_ws_stats = |ps_id: Option<&str>| -> (Arc<LocWorkspace>, u64) {
         let Some(id) = ps_id else {
             return (Arc::new(LocWorkspace::new("vanilla")), 0);
@@ -2464,9 +3227,16 @@ fn build_snapshot(
         .library
         .hangars
         .iter()
-        .map(|rec| HangarItem {
-            enabled: enabled_hangar_id == Some(rec.id.as_str()),
-            record: rec.clone(),
+        .map(|rec| {
+            let (preview_path, thumb_path) =
+                resolve_preview_paths(&lib_paths, rec.preview_image.as_deref());
+            HangarItem {
+                enabled: enabled_hangar_id == Some(rec.id.as_str()),
+                preview_path,
+                thumb_path,
+                preview_dimensions: rec.preview_dimensions,
+                record: rec.clone(),
+            }
         })
         .collect();
     let enabled_hangars_count = hangar_items.iter().filter(|i| i.enabled).count();
@@ -2477,9 +3247,16 @@ fn build_snapshot(
         .library
         .missions
         .iter()
-        .map(|rec| MissionItem {
-            enabled: enabled_missions_set.contains(rec.id.as_str()),
-            record: rec.clone(),
+        .map(|rec| {
+            let (preview_path, thumb_path) =
+                resolve_preview_paths(&lib_paths, rec.preview_image.as_deref());
+            MissionItem {
+                enabled: enabled_missions_set.contains(rec.id.as_str()),
+                preview_path,
+                thumb_path,
+                preview_dimensions: rec.preview_dimensions,
+                record: rec.clone(),
+            }
         })
         .collect();
     let enabled_missions_count = mission_items.iter().filter(|i| i.enabled).count();
@@ -2650,6 +3427,28 @@ fn build_snapshot(
         missions,
         settings,
     }
+}
+
+fn resolve_preview_paths(
+    lib_paths: &DataPaths,
+    preview_rel: Option<&str>,
+) -> (Option<PathBuf>, Option<PathBuf>) {
+    let Some(rel) = preview_rel else {
+        return (None, None);
+    };
+    let Ok(main_path) = lib_paths.preview_file(rel) else {
+        return (None, None);
+    };
+    if !main_path.is_file() {
+        return (None, None);
+    }
+    let thumb_rel = thumb_rel_path(rel);
+    let thumb_path = lib_paths
+        .preview_file(&thumb_rel)
+        .ok()
+        .filter(|p| p.is_file())
+        .or_else(|| Some(main_path.clone()));
+    (Some(main_path), thumb_path)
 }
 
 fn load_vehicle_names_from_lang(game_dir: &Path) -> VehicleNameCache {

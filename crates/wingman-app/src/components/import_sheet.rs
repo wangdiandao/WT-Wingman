@@ -3,12 +3,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, Entity, InteractiveElement, IntoElement, ParentElement, ScrollHandle, SharedString,
     StatefulInteractiveElement, Styled, Window, div, px,
 };
+use gpui_base::TestSupportExt as _;
 use gpui_material::theme::ColorRole;
 use gpui_material::{
     Banner, Button, Checkbox, CheckboxState, Chip, ControlSize, DialogCloseReason, DialogState,
@@ -17,14 +19,34 @@ use gpui_material::{
 };
 use gpui_material_symbols::Symbol;
 use wingman_core::{
-    ImportVariant, LocParadigm, ModKind, SightScope, SniffOutcome, SniffResult, SniffWarning,
-    VariantMetadata,
+    DuplicateMatchReason, ImportVariant, LocParadigm, ModKind, SightScope, SniffOutcome,
+    SniffResult, SniffWarning, VariantMetadata,
 };
 
+use crate::components::detail_meta::render_compact_mode_switcher;
+use crate::components::preview_pane::{
+    PreviewActionFn, PreviewPaneCallbacks, PreviewPaneLabels, PreviewPaneProps, PreviewSource,
+    render_preview_pane,
+};
+use crate::components::sight_canvas::{
+    SIGHT_CANVAS_HEIGHT_PX, SightCanvasLabels, SightCanvasProps, SightCanvasState,
+    SightCanvasStateChangeFn, render_sight_canvas,
+};
 use crate::components::tonal_pill;
 use crate::icons::symbol_icon;
 use crate::store::{format_bytes, localized_vehicle_name};
 use crate::theme::role_color;
+
+/// Active pre-import preview tab when a sight package supplies both parsed reticle geometry and a
+/// bundled screenshot image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ImportPreviewMode {
+    /// Live native GPUI sight reticle canvas.
+    #[default]
+    Reticle,
+    /// Bundled screenshot/cover image extracted from the package.
+    Screenshot,
+}
 
 /// Active import confirmation session rendered inside the floating M3 SideSheet.
 #[derive(Debug, Clone)]
@@ -56,6 +78,14 @@ pub struct ImportSession {
     pub auto_add_match_exp_class: bool,
     /// Initial custom vehicle IDs string derived from `suggested_scope`.
     pub initial_sight_vehicles: String,
+    /// Local interactive state for the pre-import live sight reticle canvas.
+    pub sight_canvas_state: SightCanvasState,
+    /// Active preview mode when both sight geometry and a bundled screenshot are available.
+    pub preview_mode: ImportPreviewMode,
+    /// Optional existing library mod ID to update/replace in place (`None` = import as new).
+    pub replace_existing_id: Option<String>,
+    /// Cached shared buffer of `plan.preview_bytes` so renders never re-clone raw image bytes.
+    preview_image_bytes: Option<Arc<Vec<u8>>>,
     /// `true` while committing this import on a background thread.
     pub committing: bool,
 }
@@ -123,6 +153,11 @@ impl ImportSession {
             }
         }
 
+        let preview_image_bytes = plan
+            .preview_bytes
+            .as_ref()
+            .map(|bytes| Arc::new(bytes.clone()));
+
         Some(Self {
             plan,
             kind,
@@ -137,6 +172,10 @@ impl ImportSession {
             sight_vehicle_targets,
             auto_add_match_exp_class,
             initial_sight_vehicles,
+            sight_canvas_state: SightCanvasState::default(),
+            preview_mode: ImportPreviewMode::Reticle,
+            replace_existing_id: None,
+            preview_image_bytes,
             committing: false,
         })
     }
@@ -148,6 +187,9 @@ impl ImportSession {
             self.selected_ids.insert(id.to_owned());
         } else if !self.selected_ids.remove(id) {
             self.selected_ids.insert(id.to_owned());
+        }
+        if self.selected_ids.len() != 1 {
+            self.replace_existing_id = None;
         }
     }
 
@@ -161,6 +203,45 @@ impl ImportSession {
         } else {
             self.selected_ids = self.variants.iter().map(|v| v.id.clone()).collect();
         }
+        if self.selected_ids.len() != 1 {
+            self.replace_existing_id = None;
+        }
+    }
+
+    /// Sets the target existing mod ID for in-place replacement (`None` = import as new).
+    ///
+    /// Automatically clears to `None` when the selected variant count is not `1`.
+    pub fn set_replace_existing_id(&mut self, id: Option<String>) {
+        self.replace_existing_id = if self.selected_ids.len() == 1 {
+            id
+        } else {
+            None
+        };
+    }
+
+    /// Returns the effective `replace_existing_id` to pass to `CommitImportOptions` (only active
+    /// when exactly one variant is selected).
+    pub fn effective_replace_existing_id(&self) -> Option<String> {
+        if self.selected_ids.len() == 1 {
+            self.replace_existing_id.clone()
+        } else {
+            None
+        }
+    }
+
+    /// Returns an in-memory [`PreviewSource`] for bundled pre-import image bytes, if present.
+    pub fn preview_source(&self) -> Option<PreviewSource> {
+        self.preview_image_bytes
+            .as_ref()
+            .map(|bytes| PreviewSource::Bytes(Arc::clone(bytes)))
+    }
+
+    /// Returns `true` when this sight import provides both live reticle geometry and a bundled
+    /// screenshot image.
+    pub const fn has_dual_preview(&self) -> bool {
+        matches!(self.kind, ModKind::Sight)
+            && self.plan.preview_sight_geometry.is_some()
+            && self.preview_image_bytes.is_some()
     }
 
     /// Returns selected variant IDs in original package order.
@@ -214,8 +295,8 @@ impl ImportSession {
 }
 
 /// Returns `true` when a `SniffOutcome::Ready` package should open the confirmation SideSheet
-/// instead of committing silently (multiple variants, security/missing-asset warnings, or bare
-/// sights lacking `matchExpClass`).
+/// instead of committing silently (multiple variants, security/missing-asset warnings, existing
+/// library matches for update/replace confirmation, or bare sights lacking `matchExpClass`).
 pub fn needs_confirmation_sheet(plan: &SniffResult) -> bool {
     let SniffOutcome::Ready { variants, .. } = &plan.outcome else {
         return false;
@@ -224,6 +305,9 @@ pub fn needs_confirmation_sheet(plan: &SniffResult) -> bool {
         return true;
     }
     if !plan.warnings.is_empty() {
+        return true;
+    }
+    if !plan.existing_matches.is_empty() {
         return true;
     }
     variants.iter().any(|v| {
@@ -241,8 +325,12 @@ pub fn needs_confirmation_sheet(plan: &SniffResult) -> bool {
 pub type SheetActionFn = Rc<dyn Fn(&mut Window, &mut App)>;
 /// Callback taking a string identifier.
 pub type SheetIdFn = Rc<dyn Fn(String, &mut Window, &mut App)>;
+/// Callback taking an optional string identifier (`None` = import as new, `Some(id)` = replace).
+pub type SheetOptionIdFn = Rc<dyn Fn(Option<String>, &mut Window, &mut App)>;
 /// Callback taking a boolean state change.
 pub type SheetBoolFn = Rc<dyn Fn(bool, &mut Window, &mut App)>;
+/// Callback switching between Reticle and Screenshot pre-import preview modes.
+pub type SheetPreviewModeFn = Rc<dyn Fn(ImportPreviewMode, &mut Window, &mut App)>;
 /// Callback invoked when the sheet closes.
 pub type SheetClosedFn = Rc<dyn Fn(DialogCloseReason, &mut Window, &mut App)>;
 
@@ -261,6 +349,14 @@ pub struct ImportSheetCallbacks {
     pub on_set_sight_scope_all: SheetBoolFn,
     /// Toggle automatic `matchExpClass` injection for bare sights targeting `all_tanks`.
     pub on_toggle_auto_match_exp_class: SheetBoolFn,
+    /// Update pre-import live sight canvas view state (day/night, illumination).
+    pub on_sight_canvas_state_change: SightCanvasStateChangeFn,
+    /// Switch pre-import preview mode when both sight reticle and screenshot exist.
+    pub on_set_preview_mode: SheetPreviewModeFn,
+    /// Optional callback to open the bundled pre-import image in a full-window Lightbox.
+    pub on_open_preview_lightbox: Option<PreviewActionFn>,
+    /// Select whether to import as new (`None`) or update & replace an existing mod (`Some(id)`).
+    pub on_set_replace_existing: SheetOptionIdFn,
     /// Confirm and start committing import.
     pub on_confirm: SheetActionFn,
     /// Cancel and close the sheet.
@@ -300,7 +396,12 @@ pub fn render_import_sheet(
 
     let selected_count = session.map_or(0, |s| s.selected_ids.len());
     let committing = session.is_some_and(|s| s.committing);
-    let confirm_label = if selected_count > 1 {
+    let is_replacing = session
+        .and_then(ImportSession::effective_replace_existing_id)
+        .is_some();
+    let confirm_label = if is_replacing {
+        rust_i18n::t!("import_playset.confirm_replace_btn").into_owned()
+    } else if selected_count > 1 {
         rust_i18n::t!("import.confirm_btn_count", count = selected_count).into_owned()
     } else {
         rust_i18n::t!("import.confirm_btn").into_owned()
@@ -341,8 +442,8 @@ pub fn render_import_sheet(
     .edge(SheetEdge::End)
     .mode(SheetMode::Modal)
     .placement(SheetPlacement::Docked)
-    .extent(px(450.))
-    .max_width(px(480.))
+    .extent(px(432.))
+    .max_width(px(448.))
     .show_close(true)
     .footer(footer)
     .on_closed(move |reason, window, cx| on_closed(reason, window, cx))
@@ -362,60 +463,117 @@ fn render_sheet_body(
     let kind_label = mod_kind_label(sess.kind);
     let all_selected = !sess.variants.is_empty() && sess.selected_ids.len() == sess.variants.len();
 
-    let mut content = div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .gap(px(14.))
-        .px(px(20.))
-        .py(px(12.))
-        // Package header summary
-        .child(
-            div()
-                .w_full()
-                .p(px(14.))
-                .rounded(px(14.))
-                .bg(role_color(ColorRole::SurfaceContainerLow, window, cx))
-                .flex()
-                .flex_col()
-                .gap(px(8.))
-                .child(
-                    Text::title_medium(sess.plan.display_name.clone())
-                        .color(ColorRole::OnSurface)
-                        .wrap(),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .flex_wrap()
-                        .gap(px(8.))
-                        .child(tonal_pill(
-                            &kind_label,
-                            ColorRole::PrimaryContainer,
-                            ColorRole::OnPrimaryContainer,
-                            false,
-                            window,
-                            cx,
-                        ))
-                        .child(tonal_pill(
-                            &rust_i18n::t!("import.files_count", count = sess.plan.total_files),
-                            ColorRole::SurfaceContainerHigh,
-                            ColorRole::OnSurfaceVariant,
-                            true,
-                            window,
-                            cx,
-                        ))
-                        .child(tonal_pill(
-                            &format_bytes(sess.plan.total_bytes),
-                            ColorRole::SurfaceContainerHigh,
-                            ColorRole::OnSurfaceVariant,
-                            true,
-                            window,
-                            cx,
-                        )),
-                ),
-        );
+    let mut content = div().w_full().flex().flex_col().gap(px(14.)).py(px(8.));
+
+    // Pre-import visual preview (live Sight Canvas reticle and/or bundled preview image)
+    let sight_geom = (sess.kind == ModKind::Sight)
+        .then_some(sess.plan.preview_sight_geometry.as_ref())
+        .flatten();
+    let preview_source = sess.preview_source();
+    if sight_geom.is_some() || preview_source.is_some() {
+        let mut preview_block = div()
+            .id("import-preview-section")
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(8.));
+
+        if sight_geom.is_some() && preview_source.is_some() {
+            let on_screenshot = Rc::clone(&callbacks.on_set_preview_mode);
+            let on_reticle = Rc::clone(&callbacks.on_set_preview_mode);
+            preview_block = preview_block.child(render_compact_mode_switcher(
+                "import-preview-mode-toggle",
+                "import-preview-mode-screenshot",
+                rust_i18n::t!("import_playset.preview_mode_screenshot").into_owned(),
+                "import-preview-mode-reticle",
+                rust_i18n::t!("import_playset.preview_mode_reticle").into_owned(),
+                sess.preview_mode == ImportPreviewMode::Reticle,
+                Rc::new(move |window, cx| {
+                    on_screenshot(ImportPreviewMode::Screenshot, window, cx);
+                }),
+                Rc::new(move |window, cx| {
+                    on_reticle(ImportPreviewMode::Reticle, window, cx);
+                }),
+                window,
+                cx,
+            ));
+        }
+
+        let show_reticle = sight_geom.is_some()
+            && (preview_source.is_none() || sess.preview_mode == ImportPreviewMode::Reticle);
+        if show_reticle && let Some(geom) = sight_geom {
+            let mut props =
+                SightCanvasProps::new("import-sight-preview", geom, sess.sight_canvas_state, &[]);
+            props.height_px = SIGHT_CANVAS_HEIGHT_PX;
+            props.labels = localized_sight_canvas_labels();
+            preview_block = preview_block.child(render_sight_canvas(
+                props,
+                Some(Rc::clone(&callbacks.on_sight_canvas_state_change)),
+                window,
+                cx,
+            ));
+        } else if let Some(source) = preview_source {
+            let mut props = PreviewPaneProps::new("import-cover-preview", Some(source));
+            props.allow_edit = false;
+            props.labels = localized_import_preview_labels();
+            let pane_callbacks = PreviewPaneCallbacks {
+                on_open_lightbox: callbacks.on_open_preview_lightbox.clone(),
+                ..PreviewPaneCallbacks::default()
+            };
+            preview_block =
+                preview_block.child(render_preview_pane(&props, pane_callbacks, window, cx));
+        }
+
+        content = content.child(preview_block.test_support());
+    }
+
+    // Package header summary
+    content = content.child(
+        div()
+            .w_full()
+            .p(px(14.))
+            .rounded(px(14.))
+            .bg(role_color(ColorRole::SurfaceContainerLow, window, cx))
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(
+                Text::title_medium(sess.plan.display_name.clone())
+                    .color(ColorRole::OnSurface)
+                    .wrap(),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap(px(8.))
+                    .child(tonal_pill(
+                        &kind_label,
+                        ColorRole::PrimaryContainer,
+                        ColorRole::OnPrimaryContainer,
+                        false,
+                        window,
+                        cx,
+                    ))
+                    .child(tonal_pill(
+                        &rust_i18n::t!("import.files_count", count = sess.plan.total_files),
+                        ColorRole::SurfaceContainerHigh,
+                        ColorRole::OnSurfaceVariant,
+                        true,
+                        window,
+                        cx,
+                    ))
+                    .child(tonal_pill(
+                        &format_bytes(sess.plan.total_bytes),
+                        ColorRole::SurfaceContainerHigh,
+                        ColorRole::OnSurfaceVariant,
+                        true,
+                        window,
+                        cx,
+                    )),
+            ),
+    );
 
     // Warnings (only real warnings from SniffResult)
     for (idx, warning) in sess.plan.warnings.iter().enumerate() {
@@ -538,6 +696,174 @@ fn render_sheet_body(
         );
     }
     content = content.child(variants_col);
+
+    // Duplicate / existing library match update & replacement choices (single-variant imports)
+    if !sess.plan.existing_matches.is_empty() && sess.selected_ids.len() == 1 {
+        let import_new_selected = sess.replace_existing_id.is_none();
+        let on_new_row = Rc::clone(&callbacks.on_set_replace_existing);
+        let on_new_radio = Rc::clone(&callbacks.on_set_replace_existing);
+        let new_label = rust_i18n::t!("import_playset.import_as_new").into_owned();
+        let new_bg = if import_new_selected {
+            role_color(ColorRole::SecondaryContainer, window, cx).opacity(0.55)
+        } else {
+            role_color(ColorRole::SurfaceContainerLow, window, cx)
+        };
+        let new_border = if import_new_selected {
+            role_color(ColorRole::Primary, window, cx)
+        } else {
+            role_color(ColorRole::OutlineVariant, window, cx).opacity(0.6)
+        };
+
+        let mut matches_col = div()
+            .id("import-existing-matches-section")
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        symbol_icon(Symbol::REFRESH)
+                            .size(px(16.))
+                            .color_override(role_color(ColorRole::Primary, window, cx)),
+                    )
+                    .child(
+                        Text::title_small(
+                            rust_i18n::t!("import_playset.existing_match_title").into_owned(),
+                        )
+                        .color(ColorRole::OnSurface),
+                    ),
+            )
+            .child(
+                div()
+                    .id("import-replace-none")
+                    .w_full()
+                    .p(px(11.))
+                    .rounded(px(12.))
+                    .bg(new_bg)
+                    .border_1()
+                    .border_color(new_border)
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .on_click(move |_, window, cx| on_new_row(None, window, cx))
+                    .child(
+                        Radio::new("import-replace-radio-none", new_label.clone())
+                            .show_label(false)
+                            .selected(import_new_selected)
+                            .on_select(move |window, cx| on_new_radio(None, window, cx)),
+                    )
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Text::title_small(new_label)
+                                .color(ColorRole::OnSurface)
+                                .truncate_to_container(),
+                        ),
+                    )
+                    .test_support(),
+            );
+
+        for existing in &sess.plan.existing_matches {
+            let selected = sess.replace_existing_id.as_deref() == Some(existing.mod_id.as_str());
+            let row_bg = if selected {
+                role_color(ColorRole::SecondaryContainer, window, cx).opacity(0.55)
+            } else {
+                role_color(ColorRole::SurfaceContainerLow, window, cx)
+            };
+            let border_col = if selected {
+                role_color(ColorRole::Primary, window, cx)
+            } else {
+                role_color(ColorRole::OutlineVariant, window, cx).opacity(0.6)
+            };
+            let option_label = rust_i18n::t!(
+                "import_playset.replace_existing_option",
+                name = existing.display_name
+            )
+            .into_owned();
+            let reason_label = format_match_reason(&existing.reason);
+            let id_for_row = existing.mod_id.clone();
+            let id_for_radio = existing.mod_id.clone();
+            let on_row = Rc::clone(&callbacks.on_set_replace_existing);
+            let on_radio = Rc::clone(&callbacks.on_set_replace_existing);
+
+            matches_col = matches_col.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "import-replace-row-{}",
+                        existing.mod_id
+                    )))
+                    .w_full()
+                    .p(px(11.))
+                    .rounded(px(12.))
+                    .bg(row_bg)
+                    .border_1()
+                    .border_color(border_col)
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .on_click(move |_, window, cx| {
+                        on_row(Some(id_for_row.clone()), window, cx);
+                    })
+                    .child(
+                        Radio::new(
+                            SharedString::from(format!("import-replace-radio-{}", existing.mod_id)),
+                            option_label.clone(),
+                        )
+                        .show_label(false)
+                        .selected(selected)
+                        .on_select(move |window, cx| {
+                            on_radio(Some(id_for_radio.clone()), window, cx);
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    Text::title_small(option_label)
+                                        .color(ColorRole::OnSurface)
+                                        .truncate_to_container(),
+                                ),
+                            )
+                            .child(tonal_pill(
+                                &reason_label,
+                                if selected {
+                                    ColorRole::PrimaryContainer
+                                } else {
+                                    ColorRole::SurfaceContainerHigh
+                                },
+                                if selected {
+                                    ColorRole::OnPrimaryContainer
+                                } else {
+                                    ColorRole::OnSurfaceVariant
+                                },
+                                matches!(
+                                    existing.reason,
+                                    DuplicateMatchReason::HighBankOverlap { .. }
+                                ),
+                                window,
+                                cx,
+                            )),
+                    )
+                    .test_support(),
+            );
+        }
+
+        content = content
+            .child(Divider::horizontal())
+            .child(matches_col.test_support());
+    }
 
     // Sight target scope controls (only for ModKind::Sight)
     if sess.kind == ModKind::Sight {
@@ -762,6 +1088,73 @@ fn format_variant_metadata(
         VariantMetadata::Mission { mission_blks, .. } => {
             (mission_blks.len() == 1).then(|| mission_blks[0].clone())
         }
+    }
+}
+
+/// Formats a [`DuplicateMatchReason`] into a concise localized pill label.
+pub fn format_match_reason(reason: &DuplicateMatchReason) -> String {
+    match reason {
+        DuplicateMatchReason::SameDisplayName => {
+            rust_i18n::t!("import_playset.match_reason.same_name").into_owned()
+        }
+        DuplicateMatchReason::SameDeployFolder => {
+            rust_i18n::t!("import_playset.match_reason.same_folder").into_owned()
+        }
+        DuplicateMatchReason::SameVehicleAndSimilarName => {
+            rust_i18n::t!("import_playset.match_reason.same_vehicle").into_owned()
+        }
+        DuplicateMatchReason::SameHangarEntryBlk => {
+            rust_i18n::t!("import_playset.match_reason.same_hangar").into_owned()
+        }
+        DuplicateMatchReason::HighBankOverlap {
+            shared_banks,
+            total_incoming_banks,
+        } => rust_i18n::t!(
+            "import_playset.match_reason.bank_overlap",
+            shared = shared_banks,
+            total = total_incoming_banks
+        )
+        .into_owned(),
+        DuplicateMatchReason::SameMissionBlk => {
+            rust_i18n::t!("import_playset.match_reason.same_mission").into_owned()
+        }
+        DuplicateMatchReason::SameSightBlk => {
+            rust_i18n::t!("import_playset.match_reason.same_sight").into_owned()
+        }
+    }
+}
+
+/// Builds localized labels for the read-only pre-import preview pane and Lightbox.
+pub fn localized_import_preview_labels() -> PreviewPaneLabels {
+    PreviewPaneLabels {
+        open_lightbox: rust_i18n::t!("import_playset.preview_open_lightbox")
+            .into_owned()
+            .into(),
+        close_lightbox: rust_i18n::t!("import_playset.preview_close_lightbox")
+            .into_owned()
+            .into(),
+        ..PreviewPaneLabels::default()
+    }
+}
+
+fn localized_sight_canvas_labels() -> SightCanvasLabels {
+    SightCanvasLabels {
+        switch_to_night: rust_i18n::t!("import_playset.sight_switch_to_night")
+            .into_owned()
+            .into(),
+        switch_to_day: rust_i18n::t!("import_playset.sight_switch_to_day")
+            .into_owned()
+            .into(),
+        toggle_illumination: rust_i18n::t!("import_playset.sight_toggle_illum")
+            .into_owned()
+            .into(),
+        prev_blk: rust_i18n::t!("import_playset.sight_prev_blk")
+            .into_owned()
+            .into(),
+        next_blk: rust_i18n::t!("import_playset.sight_next_blk")
+            .into_owned()
+            .into(),
+        ..SightCanvasLabels::default()
     }
 }
 

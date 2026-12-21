@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -16,12 +17,16 @@ use wingman_loc::{
 
 use crate::archive::{ExtractBudget, ExtractedSource, extract_source};
 use crate::error::ModsError;
+use crate::preview::{MAX_PREVIEW_INPUT_BYTES, save_preview_from_bytes};
 use crate::sight::{normalize_sight_scope, patch_sight_dir_match_exp_class};
 use crate::skin::unique_skin_deploy_folder_name;
 use crate::sniff::{
     ImportVariant, ModKind, SniffOutcome, SniffWarning, VariantMetadata,
-    collect_hangar_payload_files, collect_mission_payload_files, sniff_extracted,
+    collect_hangar_payload_files, collect_mission_payload_files, find_preview_image_file,
+    sniff_extracted,
 };
+
+static REPLACE_STAGE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Options controlling how a sniffed archive, directory, or file is imported into the managed
 /// library.
@@ -56,6 +61,12 @@ pub struct ImportOptions {
     /// future FMOD major-version compatibility reminders.
     #[serde(default)]
     pub current_game_version: Option<String>,
+    /// Optional existing library mod ID to replace in-place (valid when importing a single variant
+    /// of matching [`ModKind`]). Preserves ID, display name (unless overridden), preview image
+    /// (unless incoming archive provides a fresh preview), favorite, tags, source URL, and all
+    /// playset enablements / sound priority / sight target overrides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replace_existing_id: Option<String>,
 }
 
 /// Reference to a newly imported mod record registered in [`ModLibrary`].
@@ -193,36 +204,103 @@ pub fn import_from_path_with_budget(
 
     let imported_at = unix_timestamp_secs();
     let single_selection = selected.len() == 1;
+    let replace_target_id = options
+        .replace_existing_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if let Some(target_id) = replace_target_id {
+        if !single_selection {
+            return Err(ModsError::InvalidImport(
+                "replace_existing_id requires selecting exactly one import variant".to_owned(),
+            ));
+        }
+        let target_kind = selected[0].kind;
+        let exists = match target_kind {
+            ModKind::Skin => library.get_skin(target_id).is_some(),
+            ModKind::Sound => library.get_sound(target_id).is_some(),
+            ModKind::Sight => library.get_sight(target_id).is_some(),
+            ModKind::Localization => library.get_loc(target_id).is_some(),
+            ModKind::Hangar => library.get_hangar(target_id).is_some(),
+            ModKind::Mission => library.get_mission(target_id).is_some(),
+        };
+        if !exists {
+            return Err(ModsError::NotFound(format!(
+                "cannot replace missing {target_kind:?} mod '{target_id}'"
+            )));
+        }
+    }
+
+    let previews_dir = data_paths.previews_dir();
     let mut imported = Vec::with_capacity(selected.len());
 
     for variant in selected {
-        let display_name = if single_selection {
+        let explicit_name_override = if single_selection {
             options
                 .display_name_override
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .unwrap_or(&variant.label)
-                .to_string()
         } else {
-            variant.label.clone()
+            None
         };
+        let default_display_name = explicit_name_override.unwrap_or(&variant.label).to_string();
 
         let record = match &variant.metadata {
             VariantMetadata::Skin {
                 vehicle_ids,
                 blk_files,
                 missing_textures,
+                preview_image: variant_preview,
                 ..
             } => {
-                let id = generate_unique_mod_id("skin", &display_name, existing_skin_ids(library));
-                let deploy_folder = unique_skin_deploy_folder_name(
-                    &display_name,
-                    &existing_skin_deploy_folders(library),
+                let existing = replace_target_id.and_then(|id| library.get_skin(id).cloned());
+                let (id, display_name, deploy_folder, dest_dir) = if let Some(prev) = &existing {
+                    let name = explicit_name_override
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| prev.display_name.clone());
+                    let deploy = prev
+                        .deploy_folder_name
+                        .clone()
+                        .unwrap_or_else(|| prev.effective_deploy_folder().to_owned());
+                    (prev.id.clone(), name, deploy, prev.stored_path.clone())
+                } else {
+                    let id = generate_unique_mod_id(
+                        "skin",
+                        &default_display_name,
+                        existing_skin_ids(library),
+                    );
+                    let deploy_folder = unique_skin_deploy_folder_name(
+                        &default_display_name,
+                        &existing_skin_deploy_folders(library),
+                        &id,
+                    );
+                    let dest_dir = data_paths.skins_dir().join(&id);
+                    (id, default_display_name, deploy_folder, dest_dir)
+                };
+
+                let byte_size = if existing.is_some() {
+                    stage_and_replace_dir(&dest_dir, |stage| {
+                        copy_variant_tree(&extracted, &variant.relative_root, stage)
+                    })?
+                } else {
+                    copy_variant_tree(&extracted, &variant.relative_root, &dest_dir)?
+                };
+
+                let (preview_image, preview_dimensions) = maybe_save_bundled_preview(
+                    &extracted,
+                    &previews_dir,
+                    ModKind::Skin,
                     &id,
+                    variant_preview.as_deref(),
+                    single_selection,
+                    existing
+                        .as_ref()
+                        .map(|p| (p.preview_image.clone(), p.preview_dimensions))
+                        .unwrap_or((None, None)),
                 );
-                let dest_dir = data_paths.skins_dir().join(&id);
-                let byte_size = copy_variant_tree(&extracted, &variant.relative_root, &dest_dir)?;
+
                 let rec = SkinRecord {
                     id,
                     display_name,
@@ -233,6 +311,14 @@ pub fn import_from_path_with_budget(
                     vehicle_ids: vehicle_ids.clone(),
                     blk_files: blk_files.clone(),
                     missing_textures: missing_textures.clone(),
+                    preview_image,
+                    preview_dimensions,
+                    favorite: existing.as_ref().is_some_and(|p| p.favorite),
+                    tags: existing
+                        .as_ref()
+                        .map(|p| p.tags.clone())
+                        .unwrap_or_default(),
+                    source_url: existing.as_ref().and_then(|p| p.source_url.clone()),
                 };
                 library.upsert_skin(rec.clone());
                 ImportedMod::Skin(rec)
@@ -240,17 +326,45 @@ pub fn import_from_path_with_budget(
             VariantMetadata::Sound {
                 bank_files,
                 domain_tags,
-                preview_image,
+                preview_image: variant_preview,
             } => {
-                let id =
-                    generate_unique_mod_id("sound", &display_name, existing_sound_ids(library));
-                let dest_dir = data_paths.sounds_dir().join(&id);
-                let byte_size = copy_sound_variant(
+                let existing = replace_target_id.and_then(|id| library.get_sound(id).cloned());
+                let (id, display_name, dest_dir) = if let Some(prev) = &existing {
+                    let name = explicit_name_override
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| prev.display_name.clone());
+                    (prev.id.clone(), name, prev.stored_path.clone())
+                } else {
+                    let id = generate_unique_mod_id(
+                        "sound",
+                        &default_display_name,
+                        existing_sound_ids(library),
+                    );
+                    let dest_dir = data_paths.sounds_dir().join(&id);
+                    (id, default_display_name, dest_dir)
+                };
+
+                let byte_size = if existing.is_some() {
+                    stage_and_replace_dir(&dest_dir, |stage| {
+                        copy_sound_variant(&extracted, &variant.relative_root, stage)
+                    })?
+                } else {
+                    copy_sound_variant(&extracted, &variant.relative_root, &dest_dir)?
+                };
+
+                let (preview_image, preview_dimensions) = maybe_save_bundled_preview(
                     &extracted,
-                    &variant.relative_root,
-                    preview_image.as_deref(),
-                    &dest_dir,
-                )?;
+                    &previews_dir,
+                    ModKind::Sound,
+                    &id,
+                    variant_preview.as_deref(),
+                    true,
+                    existing
+                        .as_ref()
+                        .map(|p| (p.preview_image.clone(), p.preview_dimensions))
+                        .unwrap_or((None, None)),
+                );
+
                 let rec = SoundModRecord {
                     id,
                     display_name,
@@ -260,6 +374,14 @@ pub fn import_from_path_with_budget(
                     bank_files: bank_files.clone(),
                     domain_tags: domain_tags.clone(),
                     verified_game_version: options.current_game_version.clone(),
+                    preview_image,
+                    preview_dimensions,
+                    favorite: existing.as_ref().is_some_and(|p| p.favorite),
+                    tags: existing
+                        .as_ref()
+                        .map(|p| p.tags.clone())
+                        .unwrap_or_default(),
+                    source_url: existing.as_ref().and_then(|p| p.source_url.clone()),
                 };
                 library.upsert_sound(rec.clone());
                 ImportedMod::Sound(rec)
@@ -270,24 +392,50 @@ pub fn import_from_path_with_budget(
                 has_usersights_structure,
                 ..
             } => {
-                let id =
-                    generate_unique_mod_id("sight", &display_name, existing_sight_ids(library));
-                let dest_dir = data_paths.sights_dir().join(&id);
-                let mut byte_size = copy_sight_variant(
-                    &extracted,
-                    &variant.relative_root,
-                    *has_usersights_structure,
-                    &dest_dir,
-                )?;
+                let existing = replace_target_id.and_then(|id| library.get_sight(id).cloned());
+                let (id, display_name, dest_dir) = if let Some(prev) = &existing {
+                    let name = explicit_name_override
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| prev.display_name.clone());
+                    (prev.id.clone(), name, prev.stored_path.clone())
+                } else {
+                    let id = generate_unique_mod_id(
+                        "sight",
+                        &default_display_name,
+                        existing_sight_ids(library),
+                    );
+                    let dest_dir = data_paths.sights_dir().join(&id);
+                    (id, default_display_name, dest_dir)
+                };
+
                 let scope = if *has_usersights_structure {
                     suggested_scope.clone()
+                } else if let Some(override_scope) = options.sight_scope_override.clone() {
+                    normalize_sight_scope(override_scope)
+                } else if let Some(prev) = &existing
+                    && !prev.has_usersights_structure
+                {
+                    prev.scope.clone()
                 } else {
-                    normalize_sight_scope(
-                        options
-                            .sight_scope_override
-                            .clone()
-                            .unwrap_or_else(|| suggested_scope.clone()),
-                    )
+                    normalize_sight_scope(suggested_scope.clone())
+                };
+
+                let mut byte_size = if existing.is_some() {
+                    stage_and_replace_dir(&dest_dir, |stage| {
+                        copy_sight_variant(
+                            &extracted,
+                            &variant.relative_root,
+                            *has_usersights_structure,
+                            stage,
+                        )
+                    })?
+                } else {
+                    copy_sight_variant(
+                        &extracted,
+                        &variant.relative_root,
+                        *has_usersights_structure,
+                        &dest_dir,
+                    )?
                 };
                 if !*has_usersights_structure
                     && scope == SightScope::AllTanks
@@ -307,6 +455,25 @@ pub fn import_from_path_with_budget(
                     names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
                     names
                 };
+
+                let (preview_image, preview_dimensions) = maybe_save_bundled_preview(
+                    &extracted,
+                    &previews_dir,
+                    ModKind::Sight,
+                    &id,
+                    None,
+                    true,
+                    existing
+                        .as_ref()
+                        .map(|p| (p.preview_image.clone(), p.preview_dimensions))
+                        .unwrap_or((None, None)),
+                );
+                let preserved_targets = if *has_usersights_structure {
+                    existing.as_ref().and_then(|p| p.selected_targets.clone())
+                } else {
+                    None
+                };
+
                 let rec = SightRecord {
                     id,
                     display_name,
@@ -316,7 +483,15 @@ pub fn import_from_path_with_budget(
                     blk_files: stored_blk_files,
                     scope,
                     has_usersights_structure: *has_usersights_structure,
-                    selected_targets: None,
+                    selected_targets: preserved_targets,
+                    preview_image,
+                    preview_dimensions,
+                    favorite: existing.as_ref().is_some_and(|p| p.favorite),
+                    tags: existing
+                        .as_ref()
+                        .map(|p| p.tags.clone())
+                        .unwrap_or_default(),
+                    source_url: existing.as_ref().and_then(|p| p.source_url.clone()),
                 };
                 library.upsert_sight(rec.clone());
                 ImportedMod::Sight(rec)
@@ -326,8 +501,21 @@ pub fn import_from_path_with_budget(
                 selected_csv_rel_path,
                 ..
             } => {
-                let id = generate_unique_mod_id("loc", &display_name, existing_loc_ids(library));
-                let dest_dir = data_paths.loc_overlays_dir().join(&id);
+                let existing = replace_target_id.and_then(|id| library.get_loc(id).cloned());
+                let (id, display_name, dest_dir) = if let Some(prev) = &existing {
+                    let name = explicit_name_override
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| prev.display_name.clone());
+                    (prev.id.clone(), name, prev.stored_path.clone())
+                } else {
+                    let id = generate_unique_mod_id(
+                        "loc",
+                        &default_display_name,
+                        existing_loc_ids(library),
+                    );
+                    let dest_dir = data_paths.loc_overlays_dir().join(&id);
+                    (id, default_display_name, dest_dir)
+                };
                 fs::create_dir_all(&dest_dir).map_err(|e| ModsError::io(&dest_dir, e))?;
                 let overlay_path = dest_dir.join("overlay.json");
 
@@ -351,9 +539,22 @@ pub fn import_from_path_with_budget(
                 has_custom_content,
                 file_count,
             } => {
-                let id =
-                    generate_unique_mod_id("hangar", &display_name, existing_hangar_ids(library));
-                let dest_dir = data_paths.hangars_dir().join(&id);
+                let existing = replace_target_id.and_then(|id| library.get_hangar(id).cloned());
+                let (id, display_name, dest_dir) = if let Some(prev) = &existing {
+                    let name = explicit_name_override
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| prev.display_name.clone());
+                    (prev.id.clone(), name, prev.stored_path.clone())
+                } else {
+                    let id = generate_unique_mod_id(
+                        "hangar",
+                        &default_display_name,
+                        existing_hangar_ids(library),
+                    );
+                    let dest_dir = data_paths.hangars_dir().join(&id);
+                    (id, default_display_name, dest_dir)
+                };
+
                 let hangar_root = path_to_forward(&variant.relative_root);
                 let payload = collect_hangar_payload_files(
                     &extracted.files,
@@ -361,7 +562,25 @@ pub fn import_from_path_with_budget(
                     entry_blk,
                     mission_blk.as_deref(),
                 );
-                let byte_size = copy_mapped_payload(&payload, &dest_dir)?;
+                let byte_size = if existing.is_some() {
+                    stage_and_replace_dir(&dest_dir, |stage| copy_mapped_payload(&payload, stage))?
+                } else {
+                    copy_mapped_payload(&payload, &dest_dir)?
+                };
+
+                let (preview_image, preview_dimensions) = maybe_save_bundled_preview(
+                    &extracted,
+                    &previews_dir,
+                    ModKind::Hangar,
+                    &id,
+                    None,
+                    true,
+                    existing
+                        .as_ref()
+                        .map(|p| (p.preview_image.clone(), p.preview_dimensions))
+                        .unwrap_or((None, None)),
+                );
+
                 let rec = HangarRecord {
                     id,
                     display_name,
@@ -372,6 +591,14 @@ pub fn import_from_path_with_budget(
                     mission_blk: mission_blk.clone(),
                     has_custom_content: *has_custom_content,
                     file_count: *file_count,
+                    preview_image,
+                    preview_dimensions,
+                    favorite: existing.as_ref().is_some_and(|p| p.favorite),
+                    tags: existing
+                        .as_ref()
+                        .map(|p| p.tags.clone())
+                        .unwrap_or_default(),
+                    source_url: existing.as_ref().and_then(|p| p.source_url.clone()),
                 };
                 library.upsert_hangar(rec.clone());
                 ImportedMod::Hangar(rec)
@@ -382,11 +609,42 @@ pub fn import_from_path_with_budget(
                 has_custom_content,
                 file_count,
             } => {
-                let id =
-                    generate_unique_mod_id("mission", &display_name, existing_mission_ids(library));
-                let dest_dir = data_paths.missions_dir().join(&id);
+                let existing = replace_target_id.and_then(|id| library.get_mission(id).cloned());
+                let (id, display_name, dest_dir) = if let Some(prev) = &existing {
+                    let name = explicit_name_override
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| prev.display_name.clone());
+                    (prev.id.clone(), name, prev.stored_path.clone())
+                } else {
+                    let id = generate_unique_mod_id(
+                        "mission",
+                        &default_display_name,
+                        existing_mission_ids(library),
+                    );
+                    let dest_dir = data_paths.missions_dir().join(&id);
+                    (id, default_display_name, dest_dir)
+                };
+
                 let (_, payload) = collect_mission_payload_files(&extracted.files);
-                let byte_size = copy_mapped_payload(&payload, &dest_dir)?;
+                let byte_size = if existing.is_some() {
+                    stage_and_replace_dir(&dest_dir, |stage| copy_mapped_payload(&payload, stage))?
+                } else {
+                    copy_mapped_payload(&payload, &dest_dir)?
+                };
+
+                let (preview_image, preview_dimensions) = maybe_save_bundled_preview(
+                    &extracted,
+                    &previews_dir,
+                    ModKind::Mission,
+                    &id,
+                    None,
+                    true,
+                    existing
+                        .as_ref()
+                        .map(|p| (p.preview_image.clone(), p.preview_dimensions))
+                        .unwrap_or((None, None)),
+                );
+
                 let rec = MissionRecord {
                     id,
                     display_name,
@@ -397,6 +655,14 @@ pub fn import_from_path_with_budget(
                     has_loc_csv: *has_loc_csv,
                     has_custom_content: *has_custom_content,
                     file_count: *file_count,
+                    preview_image,
+                    preview_dimensions,
+                    favorite: existing.as_ref().is_some_and(|p| p.favorite),
+                    tags: existing
+                        .as_ref()
+                        .map(|p| p.tags.clone())
+                        .unwrap_or_default(),
+                    source_url: existing.as_ref().and_then(|p| p.source_url.clone()),
                 };
                 library.upsert_mission(rec.clone());
                 ImportedMod::Mission(rec)
@@ -743,6 +1009,11 @@ pub fn scan_and_adopt_sound_mods(
         bank_files,
         domain_tags,
         verified_game_version: current_game_version,
+        preview_image: None,
+        preview_dimensions: None,
+        favorite: false,
+        tags: Vec::new(),
+        source_url: None,
     };
     library.upsert_sound(rec.clone());
     Ok(vec![rec])
@@ -960,7 +1231,6 @@ fn copy_variant_tree(
 fn copy_sound_variant(
     extracted: &ExtractedSource,
     rel_root: &Path,
-    preview_rel: Option<&str>,
     dest_dir: &Path,
 ) -> Result<u64, ModsError> {
     fs::create_dir_all(dest_dir).map_err(|e| ModsError::io(dest_dir, e))?;
@@ -992,20 +1262,87 @@ fn copy_sound_variant(
         total_bytes = total_bytes.saturating_add(copied);
     }
 
-    // Copy optional preview image for UI card display without affecting `.bank` deployment.
-    if let Some(prev_rel) = preview_rel
-        && let Some(prev_file) = extracted.files.iter().find(|f| f.relative_path == prev_rel)
-    {
-        let ext = prev_file
-            .disk_path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("png");
-        let target = dest_dir.join(format!("preview.{ext}"));
-        let _ = fs::copy(&prev_file.disk_path, &target);
+    Ok(total_bytes)
+}
+
+/// Stages a replacement mod directory into a sibling temporary directory and swaps it atomically
+/// into `dest_dir`, rolling back if the final rename fails.
+fn stage_and_replace_dir(
+    dest_dir: &Path,
+    stage_fn: impl FnOnce(&Path) -> Result<u64, ModsError>,
+) -> Result<u64, ModsError> {
+    let parent = dest_dir.parent().ok_or_else(|| {
+        ModsError::InvalidImport(format!("invalid destination dir: {}", dest_dir.display()))
+    })?;
+    fs::create_dir_all(parent).map_err(|e| ModsError::io(parent, e))?;
+
+    let base_name = dest_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("mod");
+    let pid = std::process::id();
+    let seq = REPLACE_STAGE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let stage_dir = parent.join(format!(".stage-{base_name}-{pid}-{seq}"));
+    let backup_dir = parent.join(format!(".old-{base_name}-{pid}-{seq}"));
+
+    let byte_size = match stage_fn(&stage_dir) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            let _ = fs::remove_dir_all(&stage_dir);
+            return Err(err);
+        }
+    };
+
+    let had_existing = dest_dir.exists();
+    if had_existing && let Err(err) = fs::rename(dest_dir, &backup_dir) {
+        let _ = fs::remove_dir_all(&stage_dir);
+        return Err(ModsError::io(dest_dir, err));
     }
 
-    Ok(total_bytes)
+    if let Err(err) = fs::rename(&stage_dir, dest_dir) {
+        if had_existing {
+            let _ = fs::rename(&backup_dir, dest_dir);
+        }
+        let _ = fs::remove_dir_all(&stage_dir);
+        return Err(ModsError::io(dest_dir, err));
+    }
+
+    if had_existing {
+        let _ = fs::remove_dir_all(&backup_dir);
+    }
+    Ok(byte_size)
+}
+
+fn maybe_save_bundled_preview(
+    extracted: &ExtractedSource,
+    previews_dir: &Path,
+    kind: ModKind,
+    mod_id: &str,
+    variant_preview_rel: Option<&str>,
+    allow_root_fallback: bool,
+    fallback_existing: (Option<String>, Option<[u32; 2]>),
+) -> (Option<String>, Option<[u32; 2]>) {
+    let empty_excluded = BTreeSet::new();
+    let file = variant_preview_rel
+        .and_then(|rel| extracted.files.iter().find(|f| f.relative_path == rel))
+        .or_else(|| {
+            if allow_root_fallback {
+                find_preview_image_file(&extracted.files, "", &empty_excluded)
+            } else {
+                None
+            }
+        });
+
+    if let Some(prev_file) = file
+        && prev_file.byte_size > 0
+        && prev_file.byte_size <= MAX_PREVIEW_INPUT_BYTES as u64
+        && let Ok(bytes) = fs::read(&prev_file.disk_path)
+        && let Ok(saved) = save_preview_from_bytes(previews_dir, kind, mod_id, &bytes)
+    {
+        return (Some(saved.rel_path), Some(saved.dimensions));
+    }
+
+    fallback_existing
 }
 
 fn copy_sight_variant(

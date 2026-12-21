@@ -2,15 +2,20 @@
 //! `SheetPlacement::Docked`) scoped to [`crate::features::manage::ManageView`].
 //!
 //! Displays concise on-disk skin controls without file list clutter:
+//! - Shared prev/next item cycling, favorite star, inline enable toggle, and adaptive preview pane
+//!   (with one-click DDS texture fallback generation)
 //! - Universal display name editor (automatically updates the human-readable `UserSkins/` folder)
-//! - Localized vehicle names resolved dynamically from local `lang/units.csv`
+//! - Byte size and `.tga` count summary pills
+//! - Clickable localized vehicle pills resolved from local `lang/units.csv` (clicking filters the
+//!   Skins list to that vehicle)
 //! - Missing texture notice & lossless one-click `.tga` ↔ `.dds` extension mismatch repair
+//! - Custom tags & optional source URL metadata
 
 use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, Entity, InteractiveElement, IntoElement, ParentElement, ScrollHandle,
+    App, Entity, InteractiveElement, IntoElement, ParentElement, Role, ScrollHandle, SharedString,
     StatefulInteractiveElement, Styled, Window, div, px,
 };
 use gpui_material::theme::ColorRole;
@@ -21,6 +26,10 @@ use gpui_material::{
 use gpui_material_symbols::Symbol;
 use wingman_core::{SkinDetails, SkinViewItem};
 
+use crate::components::detail_meta::{
+    DetailMetaCallbacks, DetailMetaState, render_detail_footer, render_detail_header_bar,
+    render_detail_preview_pane, render_detail_tags_and_source,
+};
 use crate::components::{DETAIL_RENAME_ROW_HEIGHT_PX, tonal_pill};
 use crate::icons::symbol_icon;
 use crate::store::format_bytes;
@@ -62,16 +71,22 @@ impl SkinDetailSession {
 
 /// Action callback taking no payload.
 pub type SkinDetailActionFn = Rc<dyn Fn(&mut Window, &mut App)>;
+/// Callback invoked when the user clicks a localized vehicle pill to filter the Skins list.
+pub type SkinFilterVehicleFn = Rc<dyn Fn(String, &mut Window, &mut App)>;
 /// Callback invoked when the skin detail sheet closes.
 pub type SkinDetailClosedFn = Rc<dyn Fn(DialogCloseReason, &mut Window, &mut App)>;
 
 /// Callbacks wired from `ManageView` into the Skin Detail `SideSheet`.
 #[derive(Clone)]
 pub struct SkinDetailCallbacks {
+    /// Shared metadata, navigation, preview, tags, and source URL callbacks.
+    pub meta: DetailMetaCallbacks,
     /// Commits the edited display name (and updates the `UserSkins/` deploy folder name).
     pub on_rename: SkinDetailActionFn,
     /// Runs lossless one-click `.tga` ↔ `.dds` extension repair on the skin's `.blk` manifest(s).
     pub on_fix_extensions: SkinDetailActionFn,
+    /// Closes the sheet and filters the Skins list to the clicked vehicle label.
+    pub on_filter_vehicle: SkinFilterVehicleFn,
     /// Reveals the managed skin directory in the OS file explorer.
     pub on_reveal: SkinDetailActionFn,
     /// Closes the detail sheet explicitly.
@@ -85,18 +100,24 @@ pub struct SkinDetailCallbacks {
 pub fn render_skin_detail_sheet(
     sheet_state: &Entity<DialogState>,
     session: Option<&SkinDetailSession>,
+    meta: Option<&DetailMetaState>,
     is_locked: bool,
     rename_input: &Entity<TextFieldState>,
+    tag_input: &Entity<TextFieldState>,
+    url_input: &Entity<TextFieldState>,
     scroll: &ScrollHandle,
     callbacks: SkinDetailCallbacks,
     window: &Window,
     cx: &App,
 ) -> Sheet {
-    let body = if let Some(sess) = session {
+    let body = if let (Some(sess), Some(meta_state)) = (session, meta) {
         render_body(
             sess,
+            meta_state,
             is_locked,
             rename_input,
+            tag_input,
+            url_input,
             scroll,
             &callbacks,
             window,
@@ -107,35 +128,21 @@ pub fn render_skin_detail_sheet(
         div().into_any_element()
     };
 
-    let saving = session.is_some_and(|s| s.saving || s.renaming);
+    let saving = session.is_some_and(|s| s.saving || s.renaming)
+        || meta.is_some_and(|m| m.preview_busy || m.meta_busy);
     let on_reveal = Rc::clone(&callbacks.on_reveal);
+    let on_open_url = Rc::clone(&callbacks.meta.on_open_url);
     let on_close = Rc::clone(&callbacks.on_close);
     let on_closed = Rc::clone(&callbacks.on_closed);
 
-    let footer = div()
-        .w_full()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(10.))
-        .child(
-            Button::text(
-                "skin-detail-reveal",
-                rust_i18n::t!("manage.reveal_action").into_owned(),
-            )
-            .size(ControlSize::Small)
-            .leading_icon(symbol_icon(Symbol::FOLDER_OPEN))
-            .on_activate(move |window, cx| on_reveal(window, cx)),
-        )
-        .child(
-            Button::text(
-                "skin-detail-close",
-                rust_i18n::t!("material.close").into_owned(),
-            )
-            .size(ControlSize::Small)
-            .disabled(saving)
-            .on_activate(move |window, cx| on_close(window, cx)),
-        );
+    let footer = render_detail_footer(
+        "skin-detail",
+        meta.and_then(|m| m.source_url.as_deref()),
+        saving,
+        on_reveal,
+        on_open_url,
+        on_close,
+    );
 
     Sheet::new(
         "wingman-skin-detail-sheet",
@@ -146,8 +153,8 @@ pub fn render_skin_detail_sheet(
     .edge(SheetEdge::End)
     .mode(SheetMode::Modal)
     .placement(SheetPlacement::Docked)
-    .extent(px(450.))
-    .max_width(px(480.))
+    .extent(px(432.))
+    .max_width(px(448.))
     .show_close(true)
     .footer(footer)
     .on_closed(move |reason, window, cx| on_closed(reason, window, cx))
@@ -156,8 +163,11 @@ pub fn render_skin_detail_sheet(
 #[allow(clippy::too_many_arguments)]
 fn render_body(
     sess: &SkinDetailSession,
+    meta: &DetailMetaState,
     is_locked: bool,
     rename_input: &Entity<TextFieldState>,
+    tag_input: &Entity<TextFieldState>,
+    url_input: &Entity<TextFieldState>,
     scroll: &ScrollHandle,
     callbacks: &SkinDetailCallbacks,
     window: &Window,
@@ -177,10 +187,24 @@ fn render_body(
         .flex()
         .flex_col()
         .gap(px(14.))
-        .px(px(20.))
-        .py(px(12.));
+        .py(px(8.))
+        .child(render_detail_header_bar(
+            "skin-detail",
+            meta,
+            &callbacks.meta,
+            window,
+            cx,
+        ))
+        .child(render_detail_preview_pane(
+            "skin-detail-preview",
+            meta,
+            true,
+            &callbacks.meta,
+            window,
+            cx,
+        ));
 
-    // Inline display-name rename row, size/format pills & read-only deployed UserSkins folder name
+    // Inline display-name rename row, size/TGA pills & read-only deployed UserSkins folder name
     content = content.child(
         div()
             .w_full()
@@ -318,23 +342,36 @@ fn render_body(
         );
     }
 
-    // Vehicles section: localized display names ONLY (from local `units.csv`, fallback to ID only when unmapped)
+    // Clickable vehicle pills: clicking closes the sheet and filters the Skins list to that vehicle
     let vehicle_labels: Vec<String> = if !sess.vehicle_display_names.is_empty() {
         sess.vehicle_display_names.clone()
     } else {
         sess.details.vehicle_ids.clone()
     };
     if !vehicle_labels.is_empty() {
+        let pill_bg = role_color(ColorRole::PrimaryContainer, window, cx);
+        let pill_fg = role_color(ColorRole::OnPrimaryContainer, window, cx);
+        let pill_hover_bg = role_color(ColorRole::Primary, window, cx).opacity(0.22);
+
         let mut pills = div().w_full().flex().items_center().flex_wrap().gap(px(6.));
-        for display in &vehicle_labels {
-            pills = pills.child(tonal_pill(
-                display,
-                ColorRole::PrimaryContainer,
-                ColorRole::OnPrimaryContainer,
-                false,
-                window,
-                cx,
-            ));
+        for (idx, display) in vehicle_labels.iter().enumerate() {
+            let on_filter = Rc::clone(&callbacks.on_filter_vehicle);
+            let label = display.clone();
+            pills = pills.child(
+                gpui_base::Button::new(SharedString::from(format!("skin-detail-vehicle-{idx}")))
+                    .role(Role::Button)
+                    .accessibility_label(label.clone())
+                    .px(px(10.))
+                    .py(px(4.))
+                    .rounded_full()
+                    .bg(pill_bg)
+                    .text_color(pill_fg)
+                    .flex_shrink_0()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(pill_hover_bg))
+                    .on_click(move |_, window, cx| on_filter(label.clone(), window, cx))
+                    .child(Text::label_medium(display.clone()).color_override(pill_fg)),
+            );
         }
         content = content.child(
             div()
@@ -351,6 +388,17 @@ fn render_body(
                 .child(pills),
         );
     }
+
+    // Shared custom tags & optional source URL section
+    content = content.child(render_detail_tags_and_source(
+        "skin-detail",
+        meta,
+        tag_input,
+        url_input,
+        &callbacks.meta,
+        window,
+        cx,
+    ));
 
     div()
         .relative()

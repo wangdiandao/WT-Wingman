@@ -11,6 +11,7 @@ pub mod deployer;
 pub mod error;
 pub mod importer;
 pub mod inspect;
+pub mod preview;
 pub mod sight;
 pub mod skin;
 pub mod sniff;
@@ -33,9 +34,14 @@ pub use inspect::{
     ContentOverlap, HangarDetails, MissionDetails, inspect_hangar_record, inspect_mission_record,
     is_sound_version_stale, major_minor_version,
 };
+pub use preview::{
+    MAX_PREVIEW_INPUT_BYTES, MAX_PREVIEW_INPUT_DIM, MAX_PREVIEW_LONG_EDGE, MAX_SNIFF_PREVIEW_BYTES,
+    MAX_THUMB_LONG_EDGE, SavedPreview, generate_skin_dds_preview, preview_kind_dir, remove_preview,
+    save_preview_from_bytes, save_preview_from_path, thumb_rel_path,
+};
 pub use sight::{
-    SightDetails, SightPatchReport, inspect_sight_record, normalize_sight_scope,
-    patch_sight_dir_match_exp_class,
+    SightDetails, SightPatchReport, inspect_sight_record, load_sight_geometry,
+    normalize_sight_scope, patch_sight_dir_match_exp_class,
 };
 pub use skin::{
     DdsTextureInfo, SkinDetails, SkinExtensionMismatch, SkinFixReport,
@@ -43,9 +49,9 @@ pub use skin::{
     sanitize_deploy_folder_name, unique_skin_deploy_folder_name,
 };
 pub use sniff::{
-    ImportPlan, ImportVariant, IncompleteReason, ModKind, RejectedReason, SniffOutcome,
-    SniffResult, SniffWarning, UnsupportedKind, VariantMetadata, sniff_extracted, sniff_path,
-    sniff_path_with_budget,
+    DuplicateMatchReason, ExistingModMatch, ImportPlan, ImportVariant, IncompleteReason, ModKind,
+    RejectedReason, SniffOutcome, SniffResult, SniffWarning, UnsupportedKind, VariantMetadata,
+    detect_existing_matches, sniff_extracted, sniff_path, sniff_path_with_budget,
 };
 pub use sound::{
     BankConflict, EffectiveBankEntry, SoundConflictGraph, classify_bank_domain,

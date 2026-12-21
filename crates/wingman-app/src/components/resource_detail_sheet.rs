@@ -1,9 +1,10 @@
 //! Floating Material 3 Hangar & Mission Detail `SideSheet` (`SheetEdge::End`, `SheetMode::Modal`,
 //! `SheetPlacement::Docked`) scoped to [`crate::features::manage::ManageView`].
 //!
-//! Displays concise metadata (`entry_blk`, `mission_blk`, `usr_*.csv`, `content/` assets),
-//! universal rename, and `content/` / `UserMissions/` path overlap warnings across enabled
-//! hangars and missions in the viewed playset (without file list clutter).
+//! Displays shared navigation/favorite/enable bar, adaptive cover preview, concise metadata
+//! (`entry_blk`, `mission_blk`, `usr_*.csv`, `content/` assets), universal rename, `content/` /
+//! `UserMissions/` path overlap warnings across enabled hangars and missions in the viewed playset,
+//! and custom tags & optional source URL metadata.
 
 use std::rc::Rc;
 
@@ -20,6 +21,10 @@ use gpui_material::{
 use gpui_material_symbols::Symbol;
 use wingman_core::{ContentOverlap, HangarDetails, MissionDetails, ModKind};
 
+use crate::components::detail_meta::{
+    DetailMetaCallbacks, DetailMetaState, render_detail_footer, render_detail_header_bar,
+    render_detail_preview_pane, render_detail_tags_and_source,
+};
 use crate::components::{DETAIL_RENAME_ROW_HEIGHT_PX, tonal_pill};
 use crate::icons::symbol_icon;
 use crate::store::format_bytes;
@@ -76,6 +81,8 @@ pub type ResourceDetailClosedFn = Rc<dyn Fn(DialogCloseReason, &mut Window, &mut
 /// Callbacks wired from `ManageView` into the Hangar / Mission Detail `SideSheet`.
 #[derive(Clone)]
 pub struct ResourceDetailCallbacks {
+    /// Shared metadata, navigation, preview, tags, and source URL callbacks.
+    pub meta: DetailMetaCallbacks,
     /// Commits the edited display name.
     pub on_rename: ResourceDetailActionFn,
     /// Reveals the managed resource directory in the OS file explorer.
@@ -91,8 +98,11 @@ pub struct ResourceDetailCallbacks {
 pub fn render_resource_detail_sheet(
     sheet_state: &Entity<DialogState>,
     session: Option<&ResourceDetailSession>,
+    meta: Option<&DetailMetaState>,
     is_locked: bool,
     rename_input: &Entity<TextFieldState>,
+    tag_input: &Entity<TextFieldState>,
+    url_input: &Entity<TextFieldState>,
     scroll: &ScrollHandle,
     callbacks: ResourceDetailCallbacks,
     window: &Window,
@@ -105,11 +115,14 @@ pub fn render_resource_detail_sheet(
         _ => rust_i18n::t!("manage.resource_detail.hangar_title").into_owned(),
     };
 
-    let body = if let Some(sess) = session {
+    let body = if let (Some(sess), Some(meta_state)) = (session, meta) {
         render_body(
             sess,
+            meta_state,
             is_locked,
             rename_input,
+            tag_input,
+            url_input,
             scroll,
             &callbacks,
             window,
@@ -120,42 +133,28 @@ pub fn render_resource_detail_sheet(
         div().into_any_element()
     };
 
-    let saving = session.is_some_and(|s| s.saving);
+    let saving =
+        session.is_some_and(|s| s.saving) || meta.is_some_and(|m| m.preview_busy || m.meta_busy);
     let on_reveal = Rc::clone(&callbacks.on_reveal);
+    let on_open_url = Rc::clone(&callbacks.meta.on_open_url);
     let on_close = Rc::clone(&callbacks.on_close);
     let on_closed = Rc::clone(&callbacks.on_closed);
 
-    let footer = div()
-        .w_full()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(10.))
-        .child(
-            Button::text(
-                "resource-detail-reveal",
-                rust_i18n::t!("manage.reveal_action").into_owned(),
-            )
-            .size(ControlSize::Small)
-            .leading_icon(symbol_icon(Symbol::FOLDER_OPEN))
-            .on_activate(move |window, cx| on_reveal(window, cx)),
-        )
-        .child(
-            Button::text(
-                "resource-detail-close",
-                rust_i18n::t!("material.close").into_owned(),
-            )
-            .size(ControlSize::Small)
-            .disabled(saving)
-            .on_activate(move |window, cx| on_close(window, cx)),
-        );
+    let footer = render_detail_footer(
+        "resource-detail",
+        meta.and_then(|m| m.source_url.as_deref()),
+        saving,
+        on_reveal,
+        on_open_url,
+        on_close,
+    );
 
     Sheet::new("wingman-resource-detail-sheet", sheet_state, title, body)
         .edge(SheetEdge::End)
         .mode(SheetMode::Modal)
         .placement(SheetPlacement::Docked)
-        .extent(px(450.))
-        .max_width(px(480.))
+        .extent(px(432.))
+        .max_width(px(448.))
         .show_close(true)
         .footer(footer)
         .on_closed(move |reason, window, cx| on_closed(reason, window, cx))
@@ -164,8 +163,11 @@ pub fn render_resource_detail_sheet(
 #[allow(clippy::too_many_arguments)]
 fn render_body(
     sess: &ResourceDetailSession,
+    meta: &DetailMetaState,
     is_locked: bool,
     rename_input: &Entity<TextFieldState>,
+    tag_input: &Entity<TextFieldState>,
+    url_input: &Entity<TextFieldState>,
     scroll: &ScrollHandle,
     callbacks: &ResourceDetailCallbacks,
     window: &Window,
@@ -186,8 +188,22 @@ fn render_body(
         .flex()
         .flex_col()
         .gap(px(14.))
-        .px(px(20.))
-        .py(px(12.))
+        .py(px(8.))
+        .child(render_detail_header_bar(
+            "resource-detail",
+            meta,
+            &callbacks.meta,
+            window,
+            cx,
+        ))
+        .child(render_detail_preview_pane(
+            "resource-detail-preview",
+            meta,
+            false,
+            &callbacks.meta,
+            window,
+            cx,
+        ))
         .child(
             div()
                 .w_full()
@@ -315,7 +331,7 @@ fn render_body(
     // Category-specific metadata
     match &sess.kind {
         ResourceDetailKind::Hangar(h) => {
-            let mut meta = div()
+            let mut meta_box = div()
                 .w_full()
                 .p(px(12.))
                 .rounded(px(12.))
@@ -343,7 +359,7 @@ fn render_body(
                         ),
                 );
             if let Some(mblk) = &h.mission_blk {
-                meta = meta.child(
+                meta_box = meta_box.child(
                     div()
                         .flex()
                         .items_center()
@@ -363,10 +379,21 @@ fn render_body(
                         ),
                 );
             }
-            content = content.child(meta);
+            content = content.child(meta_box);
         }
         ResourceDetailKind::Mission(_) => {}
     }
+
+    // Shared custom tags & optional source URL section
+    content = content.child(render_detail_tags_and_source(
+        "resource-detail",
+        meta,
+        tag_input,
+        url_input,
+        &callbacks.meta,
+        window,
+        cx,
+    ));
 
     div()
         .relative()

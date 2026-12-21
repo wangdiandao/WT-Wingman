@@ -6,40 +6,55 @@
 //!   and a compact single-column draggable priority list for Sounds.
 
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     Anchor, Animation, AnimationExt as _, AnyElement, App, AppContext as _, Bounds, Context,
-    CursorStyle, ElementId, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    Pixels, Render, Role, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
-    Subscription, Window, div, px,
+    CursorStyle, ElementId, Entity, FocusHandle, Focusable as _, InteractiveElement, IntoElement,
+    KeyDownEvent, MouseButton, ParentElement, PathPromptOptions, Pixels, Render, Role,
+    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, StyledImage as _, Subscription,
+    Window, div, img, px,
 };
 use gpui_base::TestSupportExt as _;
 use gpui_material::theme::{ColorRole, CornerRole, LogicalEdges};
 use gpui_material::{
     Banner, Button, ButtonColors, ButtonGroup, ButtonGroupItem, ButtonGroupSelection,
-    ButtonGroupWidth, ButtonShape, ButtonVariant, Card, CardColors, ControlSize, DialogState,
-    Divider, EmptyView, IconButton, MenuItem, Scrollbar, SemanticTone, SplitButton, Switch, Text,
-    TextFieldEvent, TextFieldState, ToggleButton, Tooltip,
+    ButtonGroupWidth, ButtonShape, ButtonVariant, Card, CardColors, Checkbox, CheckboxState, Chip,
+    ControlSize, Dialog, DialogState, Divider, EmptyView, IconButton, MenuItem, Scrollbar,
+    SemanticTone, SplitButton, Switch, Text, TextField, TextFieldEvent, TextFieldState,
+    ToggleButton, Tooltip,
 };
 use gpui_material_symbols::Symbol;
 use wingman_core::{
-    HangarRecord, HangarViewItem, LocPackDiffPreview, MissionRecord, MissionViewItem, ModKind,
-    SightRecord, SightScope, SightViewItem, SkinViewItem, SoundViewItem,
+    AppSnapshot, HangarRecord, HangarViewItem, LocPackDiffPreview, MissionRecord, MissionViewItem,
+    ModKind, SightGeometry, SightRecord, SightScope, SightViewItem, SkinViewItem, SoundDomainTag,
+    SoundViewItem, classify_bank_domain,
 };
 
+use crate::components::detail_meta::{
+    DetailMetaCallbacks, DetailMetaState, localized_preview_labels, localized_sight_canvas_labels,
+    localized_sound_domain_name,
+};
 use crate::components::playset_menu::{
     PlaysetMenuActions, PlaysetMenuOptions, render_playset_menu,
+};
+use crate::components::preview_pane::{
+    PreviewLightboxProps, PreviewPaneCallbacks, PreviewSource, read_clipboard_image_bytes,
+    render_preview_lightbox, resolve_preview_layout,
 };
 use crate::components::resource_detail_sheet::{
     ResourceDetailCallbacks, ResourceDetailKind, ResourceDetailSession,
     render_resource_detail_sheet,
 };
+use crate::components::sight_canvas::{
+    SightCanvasState, SightLightboxProps, render_sight_lightbox,
+};
 use crate::components::sight_detail_sheet::{
-    SightDetailCallbacks, SightDetailSession, render_sight_detail_sheet,
+    SightDetailCallbacks, SightDetailSession, SightPreviewMode, render_sight_detail_sheet,
 };
 use crate::components::skin_detail_sheet::{
     SkinDetailCallbacks, SkinDetailSession, render_skin_detail_sheet,
@@ -52,17 +67,33 @@ use crate::components::{
     TOOLBAR_CONTROL_HEIGHT_PX, render_toolbar_search_field, tonal_pill_with_id,
 };
 use crate::features::localization::{LocToastFn, LocalizationCallbacks, LocalizationView};
-use crate::icons::symbol_icon;
+use crate::icons::{symbol_icon, symbol_icon_filled};
 use crate::store::{
-    AppStore, ManageCategory, StatusFilter, fix_skin_extensions_on_core, format_bytes,
-    format_core_error, inspect_hangar_on_core, inspect_mission_on_core, inspect_sight_on_core,
-    inspect_skin_on_core, mark_sound_verified_on_core, patch_sight_match_exp_class_on_core,
-    rename_mod_on_core, set_sound_bank_disabled_on_core, update_sight_targets_on_core,
+    AppStore, ManageCategory, StatusFilter, batch_add_tag_on_core, batch_delete_mods_on_core,
+    batch_set_mods_enabled_on_core, clear_mod_preview_on_core, fix_skin_extensions_on_core,
+    format_bytes, format_core_error, generate_skin_dds_preview_on_core, inspect_hangar_on_core,
+    inspect_mission_on_core, inspect_sight_on_core, inspect_skin_on_core,
+    load_sight_geometry_on_core, localized_vehicle_name, mark_sound_verified_on_core,
+    patch_sight_match_exp_class_on_core, rename_mod_on_core, set_mod_favorite_on_core,
+    set_mod_preview_bytes_on_core, set_mod_preview_from_path_on_core, set_mod_source_url_on_core,
+    set_mod_tags_on_core, set_sound_bank_disabled_on_core, set_sound_domain_disabled_on_core,
+    update_sight_targets_on_core,
 };
 use crate::theme::{role_color, warning_dot_color};
 
-/// Inner height of every 2-column grid card (`102px` inner + `32px` padding + `2px` border = `136px` total).
-const GRID_CARD_INNER_HEIGHT_PX: f32 = 102.0;
+/// Header row height inside every WT Live-style `4:5` vertical poster card (`40px`).
+const GRID_CARD_HEADER_HEIGHT_PX: f32 = 40.0;
+/// Single-line vehicle / `.blk` info row height directly below the preview frame (`28px`).
+const GRID_CARD_INFO_HEIGHT_PX: f32 = 28.0;
+/// Bottom footer action bar height with subtle top divider (`44px`).
+const GRID_CARD_FOOTER_HEIGHT_PX: f32 = 44.0;
+/// Gap between adjacent poster cards in the Manage grid (`14px`).
+const GRID_CARD_GAP_PX: f32 = 14.0;
+/// Minimum measured grid container width in pixels to render 3-column poster card grids (falls
+/// back to 2 columns below `780px`).
+const GRID_THREE_COL_MIN_CONTAINER_WIDTH_PX: f32 = 780.0;
+/// Minimum clamped card width used when deriving the dynamic `4:5` preview height (`200px`).
+const GRID_CARD_MIN_WIDTH_PX: f32 = 200.0;
 /// Total height of every compact 1-per-row sound list item and lifted drag placeholder (`64px`).
 const SOUND_ROW_HEIGHT_PX: f32 = 64.0;
 /// Inner height of every sound `Card::elevated` (`62px` inner + `2px` card border = `64px` total).
@@ -75,6 +106,10 @@ pub const SOUND_ROW_PITCH_PX: f32 = SOUND_ROW_HEIGHT_PX + SOUND_ROW_GAP_PX;
 const SOUND_SLIDE_DURATION: Duration = Duration::from_millis(200);
 /// Fallback floating drag card width when row bounds have not yet been measured.
 const SOUND_DRAG_PREVIEW_FALLBACK_WIDTH_PX: f32 = 640.0;
+/// Maximum parsed [`SightGeometry`] entries retained in memory for 0ms repeat opens & `.blk` hops.
+const MAX_SIGHT_GEOMETRY_CACHE_ENTRIES: usize = 32;
+/// Debounce delay before displaying a loading indicator on slow `.blk` parses (`180ms`).
+const SIGHT_LOADING_DEBOUNCE: Duration = Duration::from_millis(180);
 /// Small forgiving vertical margin below the last enabled sound row before the disabled section
 /// begins rejecting drags (`4px`, well above the divider and first disabled row).
 const SOUND_ENABLED_DROP_MARGIN_PX: f32 = 4.0;
@@ -327,6 +362,58 @@ pub struct ManageCallbacks {
     pub on_toast: LocToastFn,
 }
 
+/// Sort order for Manage resource grids (Skins, Sights, Hangars, Missions).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SortOrder {
+    /// Most recently imported first (default).
+    #[default]
+    ImportedDesc,
+    /// Alphabetical display name ascending (ASCII case-insensitive).
+    NameAsc,
+    /// Largest on-disk footprint first.
+    SizeDesc,
+}
+
+impl SortOrder {
+    /// Cycles through available sort orders.
+    pub const fn next(self) -> Self {
+        match self {
+            Self::ImportedDesc => Self::NameAsc,
+            Self::NameAsc => Self::SizeDesc,
+            Self::SizeDesc => Self::ImportedDesc,
+        }
+    }
+
+    /// Returns the localized concise toolbar label for this sort order.
+    pub fn label(self) -> String {
+        match self {
+            Self::ImportedDesc => rust_i18n::t!("detail_ux.sort_imported_desc").into_owned(),
+            Self::NameAsc => rust_i18n::t!("detail_ux.sort_name_asc").into_owned(),
+            Self::SizeDesc => rust_i18n::t!("detail_ux.sort_size_desc").into_owned(),
+        }
+    }
+}
+
+/// Image file extensions accepted by the cover image picker (`png/jpg/jpeg/webp/bmp/gif/tga`).
+const PICKER_IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp", "gif", "tga"];
+
+fn is_picker_image_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            PICKER_IMAGE_EXTENSIONS
+                .iter()
+                .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+        })
+}
+
+fn supports_multi_select(category: ManageCategory) -> bool {
+    matches!(
+        category,
+        ManageCategory::Skins | ManageCategory::Sights | ManageCategory::Missions
+    )
+}
+
 #[derive(Debug, Clone, Copy)]
 struct CardInteractionState {
     is_read_only: bool,
@@ -336,13 +423,30 @@ struct CardInteractionState {
 /// Mod management workspace backed by [`AppStore`].
 pub struct ManageView {
     store: Entity<AppStore>,
+    focus_handle: FocusHandle,
     category: ManageCategory,
     filter: StatusFilter,
+    sort_order: SortOrder,
+    favorites_only: bool,
+    tag_filter: Option<String>,
+    vehicle_filter: Option<String>,
     playset_menu_open: bool,
     scroll: ScrollHandle,
+    /// Last prepainted width of the Manage grid container in logical pixels (`0.0` before frame 1),
+    /// used to compute exact `4:5` (`preview_h = round(card_w * 5 / 4)`) poster heights at every
+    /// window width and sidebar state.
+    measured_grid_width: f32,
     playset_actions: PlaysetMenuActions,
     callbacks: ManageCallbacks,
     localization: Entity<LocalizationView>,
+
+    // Multi-select batch action state (Skins, Sights, Missions)
+    multi_select_mode: bool,
+    selected_ids: BTreeSet<String>,
+    batch_busy: bool,
+    batch_tag_open: bool,
+    batch_tag_input: Entity<TextFieldState>,
+    batch_delete_dialog: Entity<DialogState>,
 
     // Transient in-memory state for live whole-card sound drag-reordering
     drag_sound_id: Option<String>,
@@ -361,9 +465,31 @@ pub struct ManageView {
     /// Monotonic counter bumped on each live slot shift so GPUI mounts a fresh slide animation.
     sound_slide_gen: u64,
 
-    // Live search + shared inline rename field for whichever modal detail sheet is open
+    // Live search + shared inline fields for whichever modal detail sheet is open
     search_input: Entity<TextFieldState>,
     detail_rename_input: Entity<TextFieldState>,
+    detail_tag_input: Entity<TextFieldState>,
+    detail_url_input: Entity<TextFieldState>,
+    detail_url_editing: bool,
+    detail_preview_busy: bool,
+    detail_meta_busy: bool,
+    /// Ordered IDs of currently visible items in the active category for Prev/Next cycling.
+    last_visible_ids: Vec<String>,
+
+    // Global full-window Lightbox state above SideSheets
+    lightbox_preview: Option<(PreviewSource, Option<[u32; 2]>)>,
+    sight_reticle_lightbox_open: bool,
+    lightbox_focus: FocusHandle,
+    lightbox_scroll: ScrollHandle,
+    /// Monotonic request generation ID discarding stale async Sight inspect/geometry responses.
+    sight_geometry_req_gen: u64,
+    /// Lightweight FIFO-capped in-memory cache of parsed `(sight_id, blk_rel_path) -> SightGeometry`
+    /// so re-opening sights and stepping `.blk` files renders instantaneously at 0ms.
+    sight_geometry_cache: HashMap<(String, String), SightGeometry>,
+    sight_geometry_cache_order: VecDeque<(String, String)>,
+    /// Deferred flag set by `set_category` (which has no `&mut Window`) so any open detail
+    /// `SideSheet` and Lightbox are closed cleanly on the next render frame.
+    close_sheets_pending: bool,
 
     // Scoped docked Sight Detail SideSheet state (strictly owned by ManageView)
     sight_detail_sheet: Entity<DialogState>,
@@ -402,6 +528,10 @@ impl ManageView {
     ) -> Self {
         let search_input = cx.new(|cx| TextFieldState::new(window, cx));
         let detail_rename_input = cx.new(|cx| TextFieldState::new(window, cx));
+        let detail_tag_input = cx.new(|cx| TextFieldState::new(window, cx));
+        let detail_url_input = cx.new(|cx| TextFieldState::new(window, cx));
+        let batch_tag_input = cx.new(|cx| TextFieldState::new(window, cx));
+        let batch_delete_dialog = cx.new(DialogState::new);
         let sight_detail_sheet = cx.new(DialogState::new);
         let sight_detail_search_input = cx.new(|cx| TextFieldState::new(window, cx));
         let skin_detail_sheet = cx.new(DialogState::new);
@@ -429,6 +559,39 @@ impl ManageView {
                 },
             ),
             cx.subscribe_in(
+                &detail_tag_input,
+                window,
+                |this, _, event: &TextFieldEvent, window, cx| match event {
+                    TextFieldEvent::Change => cx.notify(),
+                    TextFieldEvent::PressEnter { .. } => {
+                        this.add_active_detail_tag(window, cx);
+                    }
+                    _ => {}
+                },
+            ),
+            cx.subscribe_in(
+                &detail_url_input,
+                window,
+                |this, _, event: &TextFieldEvent, window, cx| match event {
+                    TextFieldEvent::Change => cx.notify(),
+                    TextFieldEvent::PressEnter { .. } => {
+                        this.save_active_detail_url(window, cx);
+                    }
+                    _ => {}
+                },
+            ),
+            cx.subscribe_in(
+                &batch_tag_input,
+                window,
+                |this, _, event: &TextFieldEvent, window, cx| match event {
+                    TextFieldEvent::Change => cx.notify(),
+                    TextFieldEvent::PressEnter { .. } => {
+                        this.run_batch_add_tag(window, cx);
+                    }
+                    _ => {}
+                },
+            ),
+            cx.subscribe_in(
                 &sight_detail_search_input,
                 window,
                 |_this, _, event: &TextFieldEvent, _, cx| {
@@ -450,13 +613,25 @@ impl ManageView {
         });
         Self {
             store,
+            focus_handle: cx.focus_handle(),
             category: initial_category,
             filter: StatusFilter::All,
+            sort_order: SortOrder::default(),
+            favorites_only: false,
+            tag_filter: None,
+            vehicle_filter: None,
             playset_menu_open: false,
             scroll: ScrollHandle::new(),
+            measured_grid_width: 0.0,
             playset_actions,
             callbacks,
             localization,
+            multi_select_mode: false,
+            selected_ids: BTreeSet::new(),
+            batch_busy: false,
+            batch_tag_open: false,
+            batch_tag_input,
+            batch_delete_dialog,
             drag_sound_id: None,
             drag_sound_name: None,
             drag_original_order: None,
@@ -468,6 +643,20 @@ impl ManageView {
             sound_slide_gen: 0,
             search_input,
             detail_rename_input,
+            detail_tag_input,
+            detail_url_input,
+            detail_url_editing: false,
+            detail_preview_busy: false,
+            detail_meta_busy: false,
+            last_visible_ids: Vec::new(),
+            lightbox_preview: None,
+            sight_reticle_lightbox_open: false,
+            lightbox_focus: cx.focus_handle(),
+            lightbox_scroll: ScrollHandle::new(),
+            sight_geometry_req_gen: 0,
+            sight_geometry_cache: HashMap::new(),
+            sight_geometry_cache_order: VecDeque::new(),
+            close_sheets_pending: false,
             sight_detail_sheet,
             sight_detail_scroll: ScrollHandle::new(),
             sight_detail_search_input,
@@ -492,6 +681,16 @@ impl ManageView {
         self.skin_detail_session = None;
         self.sound_detail_session = None;
         self.resource_detail_session = None;
+        self.detail_url_editing = false;
+        self.lightbox_preview = None;
+        self.sight_reticle_lightbox_open = false;
+        self.sight_geometry_req_gen = self.sight_geometry_req_gen.wrapping_add(1);
+        self.detail_tag_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+        });
+        self.detail_url_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+        });
         self.sight_detail_sheet.update(cx, |d, cx| {
             if d.is_open() {
                 d.close(window, cx);
@@ -519,40 +718,1353 @@ impl ManageView {
         });
     }
 
+    fn reset_detail_meta_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.detail_url_editing = false;
+        self.detail_tag_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+        });
+        self.detail_url_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+        });
+    }
+
+    fn is_any_text_input_focused(&self, window: &Window, cx: &App) -> bool {
+        [
+            &self.search_input,
+            &self.detail_rename_input,
+            &self.sight_detail_search_input,
+            &self.detail_tag_input,
+            &self.detail_url_input,
+            &self.batch_tag_input,
+        ]
+        .iter()
+        .any(|input| input.read(cx).focus_handle(cx).is_focused(window))
+    }
+
+    fn active_detail_target(&self) -> Option<(ModKind, String)> {
+        if let Some(s) = &self.skin_detail_session {
+            Some((ModKind::Skin, s.skin_id.clone()))
+        } else if let Some(s) = &self.sound_detail_session {
+            Some((ModKind::Sound, s.sound_id.clone()))
+        } else if let Some(s) = &self.sight_detail_session {
+            Some((ModKind::Sight, s.sight_id.clone()))
+        } else {
+            self.resource_detail_session
+                .as_ref()
+                .map(|s| (s.mod_kind(), s.mod_id.clone()))
+        }
+    }
+
+    fn active_detail_is_locked(&self, cx: &App) -> bool {
+        let Some((kind, id)) = self.active_detail_target() else {
+            return false;
+        };
+        let active_snap = self.store.read(cx).snapshot();
+        if !active_snap.overview.game_running {
+            return false;
+        }
+        match kind {
+            ModKind::Skin => active_snap
+                .skins
+                .items
+                .iter()
+                .any(|i| i.enabled && i.record.id == id),
+            ModKind::Sight => active_snap
+                .sights
+                .items
+                .iter()
+                .any(|i| i.enabled && i.record.id == id),
+            ModKind::Sound => active_snap
+                .sounds
+                .items
+                .iter()
+                .any(|i| i.enabled && i.record.id == id),
+            ModKind::Hangar => active_snap
+                .hangars
+                .items
+                .iter()
+                .any(|i| i.enabled && i.record.id == id),
+            ModKind::Mission => active_snap
+                .missions
+                .items
+                .iter()
+                .any(|i| i.enabled && i.record.id == id),
+            ModKind::Localization => false,
+        }
+    }
+
+    fn step_active_detail(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((kind, current_id)) = self.active_detail_target() else {
+            return;
+        };
+        let Some(pos) = self
+            .last_visible_ids
+            .iter()
+            .position(|id| id == &current_id)
+        else {
+            return;
+        };
+        let target_idx = pos as isize + delta;
+        if target_idx < 0 || target_idx as usize >= self.last_visible_ids.len() {
+            return;
+        }
+        let next_id = self.last_visible_ids[target_idx as usize].clone();
+        let snap = self.store.read(cx).manage_snapshot().clone();
+        match kind {
+            ModKind::Skin => {
+                if let Some(item) = snap.skins.items.iter().find(|i| i.record.id == next_id) {
+                    self.open_skin_detail(item.clone(), window, cx);
+                }
+            }
+            ModKind::Sound => {
+                if let Some(item) = snap.sounds.items.iter().find(|i| i.record.id == next_id) {
+                    self.open_sound_detail(item, window, cx);
+                }
+            }
+            ModKind::Sight => {
+                if let Some(item) = snap.sights.items.iter().find(|i| i.record.id == next_id) {
+                    self.open_sight_detail(item.record.clone(), window, cx);
+                }
+            }
+            ModKind::Hangar => {
+                if let Some(item) = snap.hangars.items.iter().find(|i| i.record.id == next_id) {
+                    self.open_hangar_detail(item.record.clone(), window, cx);
+                }
+            }
+            ModKind::Mission => {
+                if let Some(item) = snap.missions.items.iter().find(|i| i.record.id == next_id) {
+                    self.open_mission_detail(item.record.clone(), window, cx);
+                }
+            }
+            ModKind::Localization => {}
+        }
+    }
+
+    fn get_cached_sight_geometry(
+        &self,
+        sight_id: &str,
+        blk_rel_path: Option<&str>,
+    ) -> Option<SightGeometry> {
+        let blk = blk_rel_path?;
+        self.sight_geometry_cache
+            .get(&(sight_id.to_owned(), blk.to_owned()))
+            .cloned()
+    }
+
+    fn cache_sight_geometry(
+        &mut self,
+        sight_id: String,
+        blk_rel_path: String,
+        geom: SightGeometry,
+    ) {
+        let key = (sight_id, blk_rel_path);
+        if self.sight_geometry_cache.contains_key(&key) {
+            self.sight_geometry_cache_order.retain(|k| k != &key);
+        } else if self.sight_geometry_cache.len() >= MAX_SIGHT_GEOMETRY_CACHE_ENTRIES
+            && let Some(oldest) = self.sight_geometry_cache_order.pop_front()
+        {
+            self.sight_geometry_cache.remove(&oldest);
+        }
+        self.sight_geometry_cache.insert(key.clone(), geom);
+        self.sight_geometry_cache_order.push_back(key);
+    }
+
+    fn prune_sight_geometry_cache(&mut self, valid_sight_ids: &BTreeSet<&str>) {
+        if self.sight_geometry_cache.is_empty() {
+            return;
+        }
+        self.sight_geometry_cache
+            .retain(|(sid, _), _| valid_sight_ids.contains(sid.as_str()));
+        self.sight_geometry_cache_order
+            .retain(|(sid, _)| valid_sight_ids.contains(sid.as_str()));
+    }
+
+    fn arm_sight_loading_debounce(
+        &self,
+        sight_id: String,
+        req_gen: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn_in(window, async move |weak, cx| {
+            cx.background_executor().timer(SIGHT_LOADING_DEBOUNCE).await;
+            let _ = weak.update(cx, |view, cx| {
+                if view.sight_geometry_req_gen != req_gen {
+                    return;
+                }
+                if let Some(sess) = view.sight_detail_session.as_mut()
+                    && sess.sight_id == sight_id
+                    && sess.geometry_loading
+                    && sess.geometry.is_none()
+                    && !sess.show_loading_indicator
+                {
+                    sess.show_loading_indicator = true;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn load_sight_geometry_async(
+        &mut self,
+        sight_id: String,
+        blk_rel_path: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sight_geometry_req_gen = self.sight_geometry_req_gen.wrapping_add(1);
+        let req_gen = self.sight_geometry_req_gen;
+        let has_prev_geom = self
+            .sight_detail_session
+            .as_ref()
+            .is_some_and(|s| s.geometry.is_some());
+        if !has_prev_geom {
+            self.arm_sight_loading_debounce(sight_id.clone(), req_gen, window, cx);
+        }
+
+        let core = self.store.read(cx).core_handle();
+        let sight_id_for_match = sight_id.clone();
+        cx.spawn_in(window, async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    load_sight_geometry_on_core(&core, &sight_id, blk_rel_path.as_deref())
+                })
+                .await;
+
+            let _ = weak.update_in(cx, |view, _, cx| {
+                if view.sight_geometry_req_gen != req_gen {
+                    return;
+                }
+                let mut cached_entry = None;
+                if let Some(sess) = view.sight_detail_session.as_mut()
+                    && sess.sight_id == sight_id_for_match
+                {
+                    sess.geometry_loading = false;
+                    sess.show_loading_indicator = false;
+                    match res {
+                        Ok((resolved_blk, geom)) => {
+                            cached_entry =
+                                Some((sight_id_for_match.clone(), resolved_blk, geom.clone()));
+                            sess.geometry = Some(geom);
+                            sess.geometry_error = None;
+                        }
+                        Err(_) => {
+                            sess.geometry = None;
+                            sess.geometry_error = Some(
+                                rust_i18n::t!("detail_ux.sight_canvas_empty")
+                                    .into_owned()
+                                    .into(),
+                            );
+                        }
+                    }
+                    cx.notify();
+                }
+                if let Some((sid, blk, geom)) = cached_entry {
+                    view.cache_sight_geometry(sid, blk, geom);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn update_sight_canvas_state(
+        &mut self,
+        next_state: SightCanvasState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut cache_hit = None;
+        let mut reload = None;
+        if let Some(sess) = self.sight_detail_session.as_ref()
+            && sess.canvas_state.selected_blk_idx != next_state.selected_blk_idx
+        {
+            let blk_path = sess.blk_files.get(next_state.selected_blk_idx).cloned();
+            if let Some(geom) = self.get_cached_sight_geometry(&sess.sight_id, blk_path.as_deref())
+            {
+                cache_hit = Some(geom);
+            } else {
+                reload = Some((sess.sight_id.clone(), blk_path));
+            }
+        }
+
+        if let Some(sess) = self.sight_detail_session.as_mut() {
+            let blk_changed = sess.canvas_state.selected_blk_idx != next_state.selected_blk_idx;
+            sess.canvas_state = next_state;
+            if blk_changed {
+                if let Some(geom) = cache_hit {
+                    self.sight_geometry_req_gen = self.sight_geometry_req_gen.wrapping_add(1);
+                    sess.geometry = Some(geom);
+                    sess.geometry_loading = false;
+                    sess.show_loading_indicator = false;
+                    sess.geometry_error = None;
+                } else {
+                    // Stale-while-revalidate: keep previous `sess.geometry` visible until the new
+                    // `.blk` finishes parsing so rapid switching has zero loading/blank flash.
+                    sess.geometry_loading = true;
+                    sess.show_loading_indicator = false;
+                    sess.geometry_error = None;
+                }
+            }
+        }
+        cx.notify();
+
+        if let Some((sight_id, blk_path)) = reload {
+            self.load_sight_geometry_async(sight_id, blk_path, window, cx);
+        }
+    }
+
+    fn open_lightbox(
+        &mut self,
+        path: PathBuf,
+        dimensions: Option<[u32; 2]>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sight_reticle_lightbox_open = false;
+        self.lightbox_preview = Some((PreviewSource::Path(path), dimensions));
+        self.lightbox_scroll.set_offset(gpui::Point::default());
+        self.lightbox_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn open_sight_reticle_lightbox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sight_detail_session.is_some() {
+            self.lightbox_preview = None;
+            self.sight_reticle_lightbox_open = true;
+            self.lightbox_focus.focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn close_lightbox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let had_img = self.lightbox_preview.take().is_some();
+        let had_reticle = std::mem::take(&mut self.sight_reticle_lightbox_open);
+        if had_img || had_reticle {
+            self.focus_handle.focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn toggle_mod_favorite(
+        &mut self,
+        kind: ModKind,
+        mod_id: String,
+        next_favorite: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let core = self.store.read(cx).core_handle();
+        let store = self.store.clone();
+        let on_toast = Rc::clone(&self.callbacks.on_toast);
+        cx.spawn_in(window, async move |weak, cx| {
+            let (res, snap) = cx
+                .background_executor()
+                .spawn(async move { set_mod_favorite_on_core(&core, kind, &mod_id, next_favorite) })
+                .await;
+            let _ = weak.update_in(cx, |_view, window, cx| {
+                store.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+                if let Err(err) = res {
+                    on_toast(format_core_error(&err).into(), window, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn pick_active_detail_preview_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.detail_preview_busy || self.active_detail_is_locked(cx) {
+            return;
+        }
+        let Some((kind, id)) = self.active_detail_target() else {
+            return;
+        };
+        let prompt_msg = rust_i18n::t!("detail_ux.preview_pick_prompt").into_owned();
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(prompt_msg.into()),
+        });
+        cx.spawn_in(window, async move |weak, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(path) = paths.into_iter().find(|p| is_picker_image_path(p))
+            {
+                let _ = weak.update_in(cx, |view, window, cx| {
+                    view.save_preview_from_path(kind, id, path, window, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn paste_active_detail_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.detail_preview_busy || self.active_detail_is_locked(cx) {
+            return;
+        }
+        let Some((kind, id)) = self.active_detail_target() else {
+            return;
+        };
+        let Some(bytes) = read_clipboard_image_bytes(cx) else {
+            (self.callbacks.on_toast)(
+                rust_i18n::t!("detail_ux.preview_clipboard_empty_toast")
+                    .into_owned()
+                    .into(),
+                window,
+                cx,
+            );
+            return;
+        };
+        self.detail_preview_busy = true;
+        cx.notify();
+
+        let core = self.store.read(cx).core_handle();
+        let store = self.store.clone();
+        let on_toast = Rc::clone(&self.callbacks.on_toast);
+        cx.spawn_in(window, async move |weak, cx| {
+            let (res, snap) = cx
+                .background_executor()
+                .spawn(async move { set_mod_preview_bytes_on_core(&core, kind, &id, &bytes) })
+                .await;
+            let _ = weak.update_in(cx, |view, window, cx| {
+                view.detail_preview_busy = false;
+                store.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+                match res {
+                    Ok(_) => {
+                        if kind == ModKind::Sight
+                            && let Some(sess) = view.sight_detail_session.as_mut()
+                        {
+                            sess.preview_mode = SightPreviewMode::Preview;
+                        }
+                        on_toast(
+                            rust_i18n::t!("detail_ux.preview_updated_toast")
+                                .into_owned()
+                                .into(),
+                            window,
+                            cx,
+                        );
+                    }
+                    Err(err) => on_toast(format_core_error(&err).into(), window, cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn save_preview_from_path(
+        &mut self,
+        kind: ModKind,
+        id: String,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.detail_preview_busy || self.active_detail_is_locked(cx) {
+            return;
+        }
+        self.detail_preview_busy = true;
+        cx.notify();
+
+        let core = self.store.read(cx).core_handle();
+        let store = self.store.clone();
+        let on_toast = Rc::clone(&self.callbacks.on_toast);
+        cx.spawn_in(window, async move |weak, cx| {
+            let (res, snap) = cx
+                .background_executor()
+                .spawn(async move { set_mod_preview_from_path_on_core(&core, kind, &id, &path) })
+                .await;
+            let _ = weak.update_in(cx, |view, window, cx| {
+                view.detail_preview_busy = false;
+                store.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+                match res {
+                    Ok(_) => {
+                        if kind == ModKind::Sight
+                            && let Some(sess) = view.sight_detail_session.as_mut()
+                        {
+                            sess.preview_mode = SightPreviewMode::Preview;
+                        }
+                        on_toast(
+                            rust_i18n::t!("detail_ux.preview_updated_toast")
+                                .into_owned()
+                                .into(),
+                            window,
+                            cx,
+                        );
+                    }
+                    Err(err) => on_toast(format_core_error(&err).into(), window, cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn generate_active_skin_dds_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.detail_preview_busy || self.active_detail_is_locked(cx) {
+            return;
+        }
+        let Some(skin_id) = self.skin_detail_session.as_ref().map(|s| s.skin_id.clone()) else {
+            return;
+        };
+        self.detail_preview_busy = true;
+        cx.notify();
+
+        let core = self.store.read(cx).core_handle();
+        let store = self.store.clone();
+        let on_toast = Rc::clone(&self.callbacks.on_toast);
+        cx.spawn_in(window, async move |weak, cx| {
+            let (res, snap) = cx
+                .background_executor()
+                .spawn(async move { generate_skin_dds_preview_on_core(&core, &skin_id) })
+                .await;
+            let _ = weak.update_in(cx, |view, window, cx| {
+                view.detail_preview_busy = false;
+                store.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+                match res {
+                    Ok(_) => on_toast(
+                        rust_i18n::t!("detail_ux.preview_updated_toast")
+                            .into_owned()
+                            .into(),
+                        window,
+                        cx,
+                    ),
+                    Err(err) => on_toast(format_core_error(&err).into(), window, cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn clear_active_detail_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.detail_preview_busy || self.active_detail_is_locked(cx) {
+            return;
+        }
+        let Some((kind, id)) = self.active_detail_target() else {
+            return;
+        };
+        self.detail_preview_busy = true;
+        cx.notify();
+
+        let core = self.store.read(cx).core_handle();
+        let store = self.store.clone();
+        let on_toast = Rc::clone(&self.callbacks.on_toast);
+        cx.spawn_in(window, async move |weak, cx| {
+            let (res, snap) = cx
+                .background_executor()
+                .spawn(async move { clear_mod_preview_on_core(&core, kind, &id) })
+                .await;
+            let _ = weak.update_in(cx, |view, window, cx| {
+                view.detail_preview_busy = false;
+                store.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+                match res {
+                    Ok(()) => on_toast(
+                        rust_i18n::t!("detail_ux.preview_cleared_toast")
+                            .into_owned()
+                            .into(),
+                        window,
+                        cx,
+                    ),
+                    Err(err) => on_toast(format_core_error(&err).into(), window, cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn toggle_active_detail_favorite(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.detail_meta_busy {
+            return;
+        }
+        let Some((kind, id)) = self.active_detail_target() else {
+            return;
+        };
+        let current = {
+            let snap = self.store.read(cx).manage_snapshot();
+            find_mod_meta(snap, kind, &id)
+                .map(|m| m.favorite)
+                .unwrap_or(false)
+        };
+        self.detail_meta_busy = true;
+        cx.notify();
+
+        let core = self.store.read(cx).core_handle();
+        let store = self.store.clone();
+        let on_toast = Rc::clone(&self.callbacks.on_toast);
+        cx.spawn_in(window, async move |weak, cx| {
+            let (res, snap) = cx
+                .background_executor()
+                .spawn(async move { set_mod_favorite_on_core(&core, kind, &id, !current) })
+                .await;
+            let _ = weak.update_in(cx, |view, window, cx| {
+                view.detail_meta_busy = false;
+                store.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+                if let Err(err) = res {
+                    on_toast(format_core_error(&err).into(), window, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn toggle_active_detail_enabled(
+        &mut self,
+        next_enabled: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((kind, id)) = self.active_detail_target() else {
+            return;
+        };
+        let display_name = {
+            let snap = self.store.read(cx).manage_snapshot();
+            find_mod_meta(snap, kind, &id)
+                .map(|m| m.display_name)
+                .unwrap_or_default()
+        };
+        (self.callbacks.on_toggle_mod)(kind, id, display_name, next_enabled, window, cx);
+    }
+
+    fn add_active_detail_tag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.detail_meta_busy || self.active_detail_is_locked(cx) {
+            return;
+        }
+        let raw_tag = self.detail_tag_input.read(cx).value().trim().to_owned();
+        if raw_tag.is_empty() {
+            return;
+        }
+        let Some((kind, id)) = self.active_detail_target() else {
+            return;
+        };
+        let mut next_tags = {
+            let snap = self.store.read(cx).manage_snapshot();
+            find_mod_meta(snap, kind, &id)
+                .map(|m| m.tags)
+                .unwrap_or_default()
+        };
+        if !next_tags.iter().any(|t| t.eq_ignore_ascii_case(&raw_tag)) {
+            next_tags.push(raw_tag);
+        }
+        self.detail_tag_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+        });
+        self.detail_meta_busy = true;
+        cx.notify();
+
+        let core = self.store.read(cx).core_handle();
+        let store = self.store.clone();
+        let on_toast = Rc::clone(&self.callbacks.on_toast);
+        cx.spawn_in(window, async move |weak, cx| {
+            let (res, snap) = cx
+                .background_executor()
+                .spawn(async move { set_mod_tags_on_core(&core, kind, &id, next_tags) })
+                .await;
+            let _ = weak.update_in(cx, |view, window, cx| {
+                view.detail_meta_busy = false;
+                store.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+                if let Err(err) = res {
+                    on_toast(format_core_error(&err).into(), window, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn remove_active_detail_tag(
+        &mut self,
+        tag: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.detail_meta_busy || self.active_detail_is_locked(cx) {
+            return;
+        }
+        let Some((kind, id)) = self.active_detail_target() else {
+            return;
+        };
+        let next_tags: Vec<String> = {
+            let snap = self.store.read(cx).manage_snapshot();
+            find_mod_meta(snap, kind, &id)
+                .map(|m| {
+                    m.tags
+                        .into_iter()
+                        .filter(|t| !t.eq_ignore_ascii_case(&tag))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        self.detail_meta_busy = true;
+        cx.notify();
+
+        let core = self.store.read(cx).core_handle();
+        let store = self.store.clone();
+        let on_toast = Rc::clone(&self.callbacks.on_toast);
+        cx.spawn_in(window, async move |weak, cx| {
+            let (res, snap) = cx
+                .background_executor()
+                .spawn(async move { set_mod_tags_on_core(&core, kind, &id, next_tags) })
+                .await;
+            let _ = weak.update_in(cx, |view, window, cx| {
+                view.detail_meta_busy = false;
+                store.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+                if let Err(err) = res {
+                    on_toast(format_core_error(&err).into(), window, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn start_edit_active_detail_url(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_detail_is_locked(cx) {
+            return;
+        }
+        let current_url = self
+            .active_detail_target()
+            .and_then(|(kind, id)| {
+                let snap = self.store.read(cx).manage_snapshot();
+                find_mod_meta(snap, kind, &id).and_then(|m| m.source_url)
+            })
+            .unwrap_or_default();
+        self.detail_url_input.update(cx, |input, cx| {
+            input.set_value(current_url, window, cx);
+        });
+        self.detail_url_editing = true;
+        cx.notify();
+    }
+
+    fn save_active_detail_url(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.detail_meta_busy || self.active_detail_is_locked(cx) {
+            return;
+        }
+        let Some((kind, id)) = self.active_detail_target() else {
+            return;
+        };
+        let trimmed = self.detail_url_input.read(cx).value().trim().to_owned();
+        let next_url = (!trimmed.is_empty()).then_some(trimmed);
+        let cleared = next_url.is_none();
+        self.detail_meta_busy = true;
+        cx.notify();
+
+        let core = self.store.read(cx).core_handle();
+        let store = self.store.clone();
+        let on_toast = Rc::clone(&self.callbacks.on_toast);
+        cx.spawn_in(window, async move |weak, cx| {
+            let (res, snap) = cx
+                .background_executor()
+                .spawn(async move { set_mod_source_url_on_core(&core, kind, &id, next_url) })
+                .await;
+            let _ = weak.update_in(cx, |view, window, cx| {
+                view.detail_meta_busy = false;
+                store.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+                match res {
+                    Ok(()) => {
+                        view.detail_url_editing = false;
+                        let key = if cleared {
+                            "detail_ux.source_url_cleared_toast"
+                        } else {
+                            "detail_ux.source_url_saved_toast"
+                        };
+                        on_toast(rust_i18n::t!(key).into_owned().into(), window, cx);
+                    }
+                    Err(err) => on_toast(format_core_error(&err).into(), window, cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn clear_active_detail_url(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.detail_meta_busy || self.active_detail_is_locked(cx) {
+            return;
+        }
+        let Some((kind, id)) = self.active_detail_target() else {
+            return;
+        };
+        self.detail_meta_busy = true;
+        cx.notify();
+
+        let core = self.store.read(cx).core_handle();
+        let store = self.store.clone();
+        let on_toast = Rc::clone(&self.callbacks.on_toast);
+        cx.spawn_in(window, async move |weak, cx| {
+            let (res, snap) = cx
+                .background_executor()
+                .spawn(async move { set_mod_source_url_on_core(&core, kind, &id, None) })
+                .await;
+            let _ = weak.update_in(cx, |view, window, cx| {
+                view.detail_meta_busy = false;
+                view.detail_url_editing = false;
+                store.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+                match res {
+                    Ok(()) => on_toast(
+                        rust_i18n::t!("detail_ux.source_url_cleared_toast")
+                            .into_owned()
+                            .into(),
+                        window,
+                        cx,
+                    ),
+                    Err(err) => on_toast(format_core_error(&err).into(), window, cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn toggle_sound_detail_domain(
+        &mut self,
+        domain: SoundDomainTag,
+        disabled: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (core, target_playset_id) = {
+            let s = self.store.read(cx);
+            (s.core_handle(), s.manage_playset_id().map(str::to_owned))
+        };
+        let Some(playset_id) = target_playset_id else {
+            return;
+        };
+        let Some(sound_id) = self
+            .sound_detail_session
+            .as_ref()
+            .map(|s| s.sound_id.clone())
+        else {
+            return;
+        };
+        let matching_keys: Vec<String> = self
+            .store
+            .read(cx)
+            .manage_snapshot()
+            .sounds
+            .items
+            .iter()
+            .find(|i| i.record.id == sound_id)
+            .map(|i| {
+                i.record
+                    .bank_files
+                    .iter()
+                    .filter(|b| classify_bank_domain(b) == domain)
+                    .map(|b| b.to_ascii_lowercase())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let op_gen = if let Some(sess) = self.sound_detail_session.as_mut() {
+            sess.bank_op_gen = sess.bank_op_gen.wrapping_add(1);
+            let op_gen = sess.bank_op_gen;
+            for key in &matching_keys {
+                sess.pending_bank_disabled
+                    .insert(key.clone(), (disabled, op_gen));
+            }
+            op_gen
+        } else {
+            return;
+        };
+        cx.notify();
+
+        let store = self.store.clone();
+        let on_toast = Rc::clone(&self.callbacks.on_toast);
+        let domain_label = localized_sound_domain_name(&domain);
+        let sound_id_for_match = sound_id.clone();
+
+        cx.spawn_in(window, async move |weak, cx| {
+            let (res, snap) = cx
+                .background_executor()
+                .spawn(async move {
+                    set_sound_domain_disabled_on_core(
+                        &core,
+                        Some(&playset_id),
+                        &sound_id,
+                        domain,
+                        disabled,
+                    )
+                })
+                .await;
+
+            let _ = weak.update_in(cx, |view, window, cx| {
+                store.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+                if let Some(s) = view.sound_detail_session.as_mut()
+                    && s.sound_id == sound_id_for_match
+                {
+                    for key in &matching_keys {
+                        if s.pending_bank_disabled
+                            .get(key)
+                            .is_some_and(|&(_, g)| g == op_gen)
+                        {
+                            s.pending_bank_disabled.remove(key);
+                        }
+                    }
+                }
+                match res {
+                    Ok(()) => {
+                        let msg = if disabled {
+                            rust_i18n::t!(
+                                "detail_ux.sound_domain_toggled_off",
+                                domain = domain_label
+                            )
+                            .into_owned()
+                        } else {
+                            rust_i18n::t!(
+                                "detail_ux.sound_domain_toggled_on",
+                                domain = domain_label
+                            )
+                            .into_owned()
+                        };
+                        on_toast(msg.into(), window, cx);
+                    }
+                    Err(err) => on_toast(format_core_error(&err).into(), window, cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn toggle_card_selection(
+        &mut self,
+        mod_id: String,
+        enter_multi_select: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !supports_multi_select(self.category) {
+            return;
+        }
+        if enter_multi_select {
+            self.multi_select_mode = true;
+        }
+        if !self.selected_ids.remove(&mod_id) {
+            self.selected_ids.insert(mod_id);
+        }
+        cx.notify();
+    }
+
+    fn run_batch_set_enabled(
+        &mut self,
+        enabled: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.batch_busy || self.selected_ids.is_empty() || !supports_multi_select(self.category)
+        {
+            return;
+        }
+        let (core, playset_id) = {
+            let s = self.store.read(cx);
+            (s.core_handle(), s.manage_playset_id().map(str::to_owned))
+        };
+        if playset_id.is_none() {
+            return;
+        }
+        let kind = self.category.to_mod_kind();
+        let ids: Vec<String> = self.selected_ids.iter().cloned().collect();
+        self.batch_busy = true;
+        cx.notify();
+
+        let store = self.store.clone();
+        let on_toast = Rc::clone(&self.callbacks.on_toast);
+        cx.spawn_in(window, async move |weak, cx| {
+            let (res, snap) = cx
+                .background_executor()
+                .spawn(async move {
+                    batch_set_mods_enabled_on_core(
+                        &core,
+                        playset_id.as_deref(),
+                        kind,
+                        &ids,
+                        enabled,
+                    )
+                })
+                .await;
+            let _ = weak.update_in(cx, |view, window, cx| {
+                view.batch_busy = false;
+                store.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+                match res {
+                    Ok(changed) => {
+                        let msg = if enabled {
+                            rust_i18n::t!("detail_ux.batch_enabled_toast", count = changed)
+                                .into_owned()
+                        } else {
+                            rust_i18n::t!("detail_ux.batch_disabled_toast", count = changed)
+                                .into_owned()
+                        };
+                        on_toast(msg.into(), window, cx);
+                    }
+                    Err(err) => on_toast(format_core_error(&err).into(), window, cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn run_batch_add_tag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.batch_busy || self.selected_ids.is_empty() || !supports_multi_select(self.category)
+        {
+            return;
+        }
+        let tag = self.batch_tag_input.read(cx).value().trim().to_owned();
+        if tag.is_empty() {
+            return;
+        }
+        let kind = self.category.to_mod_kind();
+        let ids: Vec<String> = self.selected_ids.iter().cloned().collect();
+        self.batch_busy = true;
+        cx.notify();
+
+        let core = self.store.read(cx).core_handle();
+        let store = self.store.clone();
+        let on_toast = Rc::clone(&self.callbacks.on_toast);
+        let tag_for_bg = tag.clone();
+        cx.spawn_in(window, async move |weak, cx| {
+            let (res, snap) = cx
+                .background_executor()
+                .spawn(async move { batch_add_tag_on_core(&core, kind, &ids, &tag_for_bg) })
+                .await;
+            let _ = weak.update_in(cx, |view, window, cx| {
+                view.batch_busy = false;
+                store.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+                match res {
+                    Ok(updated) => {
+                        view.batch_tag_open = false;
+                        view.batch_tag_input
+                            .update(cx, |i, cx| i.set_value("", window, cx));
+                        on_toast(
+                            rust_i18n::t!(
+                                "detail_ux.batch_tagged_toast",
+                                count = updated,
+                                tag = tag
+                            )
+                            .into_owned()
+                            .into(),
+                            window,
+                            cx,
+                        );
+                    }
+                    Err(err) => on_toast(format_core_error(&err).into(), window, cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn confirm_batch_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.batch_busy || self.selected_ids.is_empty() || !supports_multi_select(self.category)
+        {
+            return;
+        }
+        let kind = self.category.to_mod_kind();
+        let ids: Vec<String> = self.selected_ids.iter().cloned().collect();
+        self.batch_busy = true;
+        cx.notify();
+
+        let core = self.store.read(cx).core_handle();
+        let store = self.store.clone();
+        let on_toast = Rc::clone(&self.callbacks.on_toast);
+        cx.spawn_in(window, async move |weak, cx| {
+            let (res, snap) = cx
+                .background_executor()
+                .spawn(async move { batch_delete_mods_on_core(&core, kind, &ids) })
+                .await;
+            let _ = weak.update_in(cx, |view, window, cx| {
+                view.batch_busy = false;
+                store.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+                match res {
+                    Ok(deleted) => {
+                        view.selected_ids.clear();
+                        view.multi_select_mode = false;
+                        view.batch_tag_open = false;
+                        on_toast(
+                            rust_i18n::t!("detail_ux.batch_deleted_toast", count = deleted)
+                                .into_owned()
+                                .into(),
+                            window,
+                            cx,
+                        );
+                    }
+                    Err(err) => on_toast(format_core_error(&err).into(), window, cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn make_detail_meta_callbacks(&self, cx: &mut Context<Self>) -> DetailMetaCallbacks {
+        let weak = cx.entity().downgrade();
+        let active_target = self.active_detail_target();
+        let active_preview = active_target.as_ref().and_then(|(kind, id)| {
+            let snap = self.store.read(cx).manage_snapshot();
+            find_mod_meta(snap, *kind, id)
+                .and_then(|m| m.preview_path.map(|p| (p, m.preview_dimensions)))
+        });
+
+        DetailMetaCallbacks {
+            on_prev: {
+                let weak = weak.clone();
+                Rc::new(move |window, cx| {
+                    let _ = weak.update(cx, |view, cx| view.step_active_detail(-1, window, cx));
+                })
+            },
+            on_next: {
+                let weak = weak.clone();
+                Rc::new(move |window, cx| {
+                    let _ = weak.update(cx, |view, cx| view.step_active_detail(1, window, cx));
+                })
+            },
+            on_toggle_favorite: {
+                let weak = weak.clone();
+                Rc::new(move |window, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        view.toggle_active_detail_favorite(window, cx);
+                    });
+                })
+            },
+            on_toggle_enabled: {
+                let weak = weak.clone();
+                Rc::new(move |checked, window, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        view.toggle_active_detail_enabled(checked, window, cx);
+                    });
+                })
+            },
+            on_add_tag: {
+                let weak = weak.clone();
+                Rc::new(move |window, cx| {
+                    let _ = weak.update(cx, |view, cx| view.add_active_detail_tag(window, cx));
+                })
+            },
+            on_remove_tag: {
+                let weak = weak.clone();
+                Rc::new(move |tag, window, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        view.remove_active_detail_tag(tag, window, cx);
+                    });
+                })
+            },
+            on_start_edit_url: {
+                let weak = weak.clone();
+                Rc::new(move |window, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        view.start_edit_active_detail_url(window, cx);
+                    });
+                })
+            },
+            on_cancel_edit_url: {
+                let weak = weak.clone();
+                Rc::new(move |_, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        view.detail_url_editing = false;
+                        cx.notify();
+                    });
+                })
+            },
+            on_save_url: {
+                let weak = weak.clone();
+                Rc::new(move |window, cx| {
+                    let _ = weak.update(cx, |view, cx| view.save_active_detail_url(window, cx));
+                })
+            },
+            on_clear_url: {
+                let weak = weak.clone();
+                Rc::new(move |window, cx| {
+                    let _ = weak.update(cx, |view, cx| view.clear_active_detail_url(window, cx));
+                })
+            },
+            on_open_url: Rc::new(move |url, _, cx| {
+                cx.open_url(&url);
+            }),
+            preview: PreviewPaneCallbacks {
+                on_pick_file: Some({
+                    let weak = weak.clone();
+                    Rc::new(move |window, cx| {
+                        let _ = weak.update(cx, |view, cx| {
+                            view.pick_active_detail_preview_file(window, cx);
+                        });
+                    })
+                }),
+                on_paste_clipboard: Some({
+                    let weak = weak.clone();
+                    Rc::new(move |window, cx| {
+                        let _ = weak.update(cx, |view, cx| {
+                            view.paste_active_detail_preview(window, cx);
+                        });
+                    })
+                }),
+                on_drop_file: Some({
+                    let weak = weak.clone();
+                    let target = active_target.clone();
+                    Rc::new(move |path, window, cx| {
+                        if let Some((kind, id)) = target.clone() {
+                            let _ = weak.update(cx, |view, cx| {
+                                view.save_preview_from_path(kind, id, path, window, cx);
+                            });
+                        }
+                    })
+                }),
+                on_generate_dds: Some({
+                    let weak = weak.clone();
+                    Rc::new(move |window, cx| {
+                        let _ = weak.update(cx, |view, cx| {
+                            view.generate_active_skin_dds_preview(window, cx);
+                        });
+                    })
+                }),
+                on_clear: Some({
+                    let weak = weak.clone();
+                    Rc::new(move |window, cx| {
+                        let _ = weak.update(cx, |view, cx| {
+                            view.clear_active_detail_preview(window, cx);
+                        });
+                    })
+                }),
+                on_open_lightbox: active_preview.map(|(path, dims)| {
+                    let weak = weak.clone();
+                    Rc::new(move |window: &mut Window, cx: &mut App| {
+                        let _ = weak.update(cx, |view, cx| {
+                            view.open_lightbox(path.clone(), dims, window, cx);
+                        });
+                    }) as crate::components::preview_pane::PreviewActionFn
+                }),
+            },
+        }
+    }
+
+    fn build_detail_meta_state(
+        &self,
+        snap: &AppSnapshot,
+        kind: ModKind,
+        mod_id: &str,
+        is_read_only: bool,
+        is_locked: bool,
+    ) -> Option<DetailMetaState> {
+        let info = find_mod_meta(snap, kind, mod_id)?;
+        let position = self
+            .last_visible_ids
+            .iter()
+            .position(|id| id == mod_id)
+            .map(|idx| (idx, self.last_visible_ids.len()));
+        Some(DetailMetaState {
+            position,
+            enabled: info.enabled,
+            is_hangar: kind == ModKind::Hangar,
+            favorite: info.favorite,
+            tags: info.tags,
+            source_url: info.source_url,
+            source_url_editing: self.detail_url_editing,
+            preview_path: info.preview_path,
+            preview_dimensions: info.preview_dimensions,
+            preview_busy: self.detail_preview_busy,
+            meta_busy: self.detail_meta_busy,
+            is_read_only,
+            is_locked,
+        })
+    }
+
     fn open_sight_detail(
         &mut self,
         record: SightRecord,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Open immediately using in-memory SightRecord metadata so clicking a Sight card has
+        // zero synchronous I/O latency; run inspect + .blk geometry parsing off the UI thread.
+        self.close_all_detail_sheets(window, cx);
+        self.reset_detail_meta_inputs(window, cx);
+        let mut session = SightDetailSession::from_record_optimistic(&record);
+        let init_name = session.display_name.clone();
+        let fallback_blk = session.blk_files.first().cloned();
+        let sight_id = session.sight_id.clone();
+        let cached_initial = self.get_cached_sight_geometry(&sight_id, fallback_blk.as_deref());
+        let has_cached = cached_initial.is_some();
+        if let Some(geom) = cached_initial {
+            session.geometry = Some(geom);
+            session.geometry_loading = false;
+            session.show_loading_indicator = false;
+        }
+        self.detail_rename_input.update(cx, |input, cx| {
+            input.set_value(init_name, window, cx);
+        });
+        self.sight_detail_search_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+        });
+        self.sight_detail_session = Some(session);
+        self.sight_detail_sheet
+            .update(cx, |d, cx| d.open(window, cx));
+
+        self.sight_geometry_req_gen = self.sight_geometry_req_gen.wrapping_add(1);
+        let req_gen = self.sight_geometry_req_gen;
+        if !has_cached {
+            self.arm_sight_loading_debounce(sight_id.clone(), req_gen, window, cx);
+        }
         let core = self.store.read(cx).core_handle();
-        let on_toast = Rc::clone(&self.callbacks.on_toast);
-        let sight_id = record.id.clone();
+        let sight_id_for_match = sight_id.clone();
+        cx.notify();
 
         cx.spawn_in(window, async move |weak, cx| {
-            let res = cx
+            let (details_res, geom_res) = cx
                 .background_executor()
-                .spawn(async move { inspect_sight_on_core(&core, &sight_id) })
+                .spawn(async move {
+                    let details_res = inspect_sight_on_core(&core, &sight_id);
+                    if has_cached {
+                        return (details_res, None);
+                    }
+                    let first_blk = details_res
+                        .as_ref()
+                        .ok()
+                        .and_then(|d| d.blk_files.first().cloned())
+                        .or(fallback_blk);
+                    let geom_res =
+                        load_sight_geometry_on_core(&core, &sight_id, first_blk.as_deref());
+                    (details_res, Some(geom_res))
+                })
                 .await;
 
-            let _ = weak.update_in(cx, |view, window, cx| match res {
-                Ok(details) => {
-                    view.close_all_detail_sheets(window, cx);
-                    let session = SightDetailSession::from_record(&record, details);
-                    let init_name = session.display_name.clone();
-                    view.detail_rename_input.update(cx, |input, cx| {
-                        input.set_value(init_name, window, cx);
-                    });
-                    view.sight_detail_search_input.update(cx, |input, cx| {
-                        input.set_value("", window, cx);
-                    });
-                    view.sight_detail_session = Some(session);
-                    view.sight_detail_sheet
-                        .update(cx, |d, cx| d.open(window, cx));
+            let _ = weak.update_in(cx, |view, _, cx| {
+                if view.sight_geometry_req_gen != req_gen {
+                    return;
+                }
+                let mut cached_entry = None;
+                if let Some(sess) = view.sight_detail_session.as_mut()
+                    && sess.sight_id == sight_id_for_match
+                {
+                    if let Ok(details) = details_res {
+                        sess.apply_inspected_details(details);
+                    }
+                    if let Some(geom_res) = geom_res {
+                        sess.geometry_loading = false;
+                        sess.show_loading_indicator = false;
+                        match geom_res {
+                            Ok((resolved_blk, geom)) => {
+                                cached_entry =
+                                    Some((sight_id_for_match.clone(), resolved_blk, geom.clone()));
+                                sess.geometry = Some(geom);
+                                sess.geometry_error = None;
+                            }
+                            Err(_) => {
+                                sess.geometry = None;
+                                sess.geometry_error = Some(
+                                    rust_i18n::t!("detail_ux.sight_canvas_empty")
+                                        .into_owned()
+                                        .into(),
+                                );
+                            }
+                        }
+                    }
                     cx.notify();
                 }
-                Err(err) => {
-                    on_toast(format_core_error(&err).into(), window, cx);
+                if let Some((sid, blk, geom)) = cached_entry {
+                    view.cache_sight_geometry(sid, blk, geom);
                 }
             });
         })
@@ -967,6 +2479,8 @@ impl ManageView {
             sound_id: item.record.id.clone(),
             renaming: false,
             saving: false,
+            pending_bank_disabled: HashMap::new(),
+            bank_op_gen: 0,
         });
         self.sound_detail_sheet
             .update(cx, |d, cx| d.open(window, cx));
@@ -1036,19 +2550,22 @@ impl ManageView {
         let Some(playset_id) = target_playset_id else {
             return;
         };
-        let Some(sess) = self.sound_detail_session.as_mut() else {
+        let bank_key = bank_name.to_ascii_lowercase();
+        let (sound_id, op_gen) = if let Some(sess) = self.sound_detail_session.as_mut() {
+            sess.bank_op_gen = sess.bank_op_gen.wrapping_add(1);
+            let op_gen = sess.bank_op_gen;
+            sess.pending_bank_disabled
+                .insert(bank_key.clone(), (disabled, op_gen));
+            (sess.sound_id.clone(), op_gen)
+        } else {
             return;
         };
-        if sess.saving {
-            return;
-        }
-        let sound_id = sess.sound_id.clone();
-        sess.saving = true;
         cx.notify();
 
         let store = self.store.clone();
         let on_toast = Rc::clone(&self.callbacks.on_toast);
         let bank_for_bg = bank_name.clone();
+        let sound_id_for_match = sound_id.clone();
 
         cx.spawn_in(window, async move |weak, cx| {
             let (res, snap) = cx
@@ -1066,8 +2583,13 @@ impl ManageView {
 
             let _ = weak.update_in(cx, |view, window, cx| {
                 store.update(cx, |s, cx| s.apply_snapshot(snap, cx));
-                if let Some(s) = view.sound_detail_session.as_mut() {
-                    s.saving = false;
+                if let Some(s) = view.sound_detail_session.as_mut()
+                    && s.sound_id == sound_id_for_match
+                    && s.pending_bank_disabled
+                        .get(&bank_key)
+                        .is_some_and(|&(_, g)| g == op_gen)
+                {
+                    s.pending_bank_disabled.remove(&bank_key);
                 }
                 match res {
                     Ok(_) => {
@@ -1447,6 +2969,20 @@ impl ManageView {
         if self.category != category {
             self.category = category;
             self.filter = StatusFilter::All;
+            self.tag_filter = None;
+            self.vehicle_filter = None;
+            self.multi_select_mode = false;
+            self.selected_ids.clear();
+            self.batch_tag_open = false;
+            self.sight_detail_session = None;
+            self.skin_detail_session = None;
+            self.sound_detail_session = None;
+            self.resource_detail_session = None;
+            self.detail_url_editing = false;
+            self.lightbox_preview = None;
+            self.sight_reticle_lightbox_open = false;
+            self.sight_geometry_req_gen = self.sight_geometry_req_gen.wrapping_add(1);
+            self.close_sheets_pending = true;
             self.scroll.set_offset(gpui::Point::default());
             self.clear_sound_drag();
             self.pending_reorder = None;
@@ -1506,8 +3042,14 @@ impl ManageView {
             {
                 let _ = weak.update(cx, |view, cx| {
                     if view.category != next {
+                        view.close_all_detail_sheets(window, cx);
                         view.category = next;
                         view.filter = StatusFilter::All;
+                        view.tag_filter = None;
+                        view.vehicle_filter = None;
+                        view.multi_select_mode = false;
+                        view.selected_ids.clear();
+                        view.batch_tag_open = false;
                         view.scroll.set_offset(gpui::Point::default());
                         view.search_input.update(cx, |input, cx| {
                             input.set_value("", window, cx);
@@ -1650,6 +3192,86 @@ impl ManageView {
         }
 
         let is_sounds = self.category == ManageCategory::Sounds;
+        let can_select = supports_multi_select(self.category);
+        let weak_fav = cx.entity().downgrade();
+        let weak_sort = cx.entity().downgrade();
+        let weak_select = cx.entity().downgrade();
+        let fav_active = self.favorites_only;
+        let star_color = warning_dot_color(window, cx);
+        let fav_icon = if fav_active {
+            symbol_icon_filled(Symbol::STAR)
+                .size(px(16.))
+                .color_override(star_color)
+        } else {
+            symbol_icon(Symbol::STAR).size(px(16.))
+        };
+        let fav_btn = ToggleButton::tonal(
+            "filter-favorites",
+            rust_i18n::t!("detail_ux.filter_favorites").into_owned(),
+            fav_active,
+        )
+        .size(ControlSize::Small)
+        .height(px(TOOLBAR_CONTROL_HEIGHT_PX))
+        .shape(ButtonShape::Round)
+        .content_padding(LogicalEdges::new(0., 12., 0., 12.))
+        .colors(filter_colors)
+        .leading_icon(fav_icon)
+        .on_change(move |_, _, cx| {
+            let _ = weak_fav.update(cx, |view, cx| {
+                view.favorites_only = !view.favorites_only;
+                view.clear_sound_drag();
+                cx.notify();
+            });
+        });
+
+        let sort_tip = rust_i18n::t!("detail_ux.sort_tooltip").into_owned();
+        let sort_btn = Tooltip::plain(
+            "manage-sort-tip",
+            Button::tonal("manage-sort-cycle", self.sort_order.label())
+                .size(ControlSize::Small)
+                .height(px(TOOLBAR_CONTROL_HEIGHT_PX))
+                .shape(ButtonShape::Round)
+                .leading_icon(symbol_icon(Symbol::SORT).size(px(16.)))
+                .on_activate(move |_, cx| {
+                    let _ = weak_sort.update(cx, |view, cx| {
+                        view.sort_order = view.sort_order.next();
+                        cx.notify();
+                    });
+                }),
+            sort_tip,
+        );
+
+        let select_active = self.multi_select_mode;
+        let select_label = if select_active {
+            rust_i18n::t!("detail_ux.select_done").into_owned()
+        } else {
+            rust_i18n::t!("detail_ux.select_mode").into_owned()
+        };
+        let select_btn = ToggleButton::tonal("manage-select-toggle", select_label, select_active)
+            .size(ControlSize::Small)
+            .height(px(TOOLBAR_CONTROL_HEIGHT_PX))
+            .shape(ButtonShape::Round)
+            .content_padding(LogicalEdges::new(0., 12., 0., 12.))
+            .colors(filter_colors)
+            .leading_icon(
+                symbol_icon(if select_active {
+                    Symbol::CHECK
+                } else {
+                    Symbol::CHECK_BOX
+                })
+                .size(px(16.)),
+            )
+            .on_change(move |_, _, cx| {
+                let _ = weak_select.update(cx, |view, cx| {
+                    view.multi_select_mode = !view.multi_select_mode;
+                    if !view.multi_select_mode {
+                        view.selected_ids.clear();
+                        view.batch_tag_open = false;
+                    }
+                    cx.notify();
+                });
+            });
+
         let search_field = render_toolbar_search_field(
             "manage-search-input",
             "manage-search-clear",
@@ -1696,13 +3318,16 @@ impl ManageView {
                         StatusFilter::Disabled,
                         weak_off,
                     ))
-                    .child(div().w(px(220.)).child(search_field)),
+                    .child(fav_btn)
+                    .when(!is_sounds, |row| row.child(sort_btn))
+                    .child(div().w(px(210.)).child(search_field)),
             )
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(8.))
+                    .when(can_select, |row| row.child(select_btn))
                     .when(is_sounds, |row| {
                         row.child(
                             Button::tonal(
@@ -1739,28 +3364,145 @@ impl ManageView {
             )
     }
 
-    /// Shared fixed-height 2-column grid card container ensuring 100% identical height (`136px`)
-    /// and flush-aligned bottom action rows across Skins, Sights, Hangars, and Missions.
+    fn render_secondary_filter_strip(
+        &self,
+        available_tags: &[String],
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let active_vehicle = (self.category == ManageCategory::Skins)
+            .then_some(self.vehicle_filter.as_ref())
+            .flatten();
+        if available_tags.is_empty() && active_vehicle.is_none() {
+            return None;
+        }
+
+        let mut row = div().w_full().flex().items_center().flex_wrap().gap(px(6.));
+
+        if let Some(vehicle) = active_vehicle {
+            let weak_clear = cx.entity().downgrade();
+            let pill_bg = role_color(ColorRole::PrimaryContainer, window, cx);
+            let pill_fg = role_color(ColorRole::OnPrimaryContainer, window, cx);
+            let clear_a11y = rust_i18n::t!("detail_ux.filter_vehicle_clear").into_owned();
+            row = row.child(
+                gpui_base::Button::new("manage-active-vehicle-filter")
+                    .role(Role::Button)
+                    .accessibility_label(clear_a11y)
+                    .px(px(10.))
+                    .py(px(5.))
+                    .rounded_full()
+                    .bg(pill_bg)
+                    .text_color(pill_fg)
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .cursor_pointer()
+                    .on_click(move |_, _, cx| {
+                        let _ = weak_clear.update(cx, |view, cx| {
+                            view.vehicle_filter = None;
+                            cx.notify();
+                        });
+                    })
+                    .child(Text::label_medium(vehicle.clone()).color_override(pill_fg))
+                    .child(
+                        symbol_icon(Symbol::CLOSE)
+                            .size(px(14.))
+                            .color_override(pill_fg),
+                    ),
+            );
+        }
+
+        for (idx, tag) in available_tags.iter().enumerate() {
+            let selected = self
+                .tag_filter
+                .as_deref()
+                .is_some_and(|active| active.eq_ignore_ascii_case(tag));
+            let weak_tag = cx.entity().downgrade();
+            let tag_val = tag.clone();
+            row = row.child(
+                Chip::filter(
+                    SharedString::from(format!("manage-tag-chip-{idx}")),
+                    tag.clone(),
+                )
+                .tonal(true)
+                .selected(selected)
+                .on_change(move |_, _, cx| {
+                    let _ = weak_tag.update(cx, |view, cx| {
+                        if view
+                            .tag_filter
+                            .as_deref()
+                            .is_some_and(|cur| cur.eq_ignore_ascii_case(&tag_val))
+                        {
+                            view.tag_filter = None;
+                        } else {
+                            view.tag_filter = Some(tag_val.clone());
+                        }
+                        view.clear_sound_drag();
+                        cx.notify();
+                    });
+                }),
+            );
+        }
+
+        Some(row.into_any_element())
+    }
+
+    /// Shared WT Live-style `4:5` portrait poster grid card ensuring 100% identical fixed height
+    /// (`462px` inner, `280 × 350px` full-bleed `4:5` preview at default 3-column desktop widths)
+    /// across Skins, Sights, Hangars, and Missions:
+    /// 1. Top header (`40px`, `px(12.)`): optional compact multi-select checkbox + single-line title
+    ///    + quick Favorite Star toggle
+    /// 2. Full-bleed edge-to-edge `4:5` vertical preview frame (`350px`, always reserved):
+    ///    portrait/square (`w/h <= 1.15`) uses `ObjectFit::Cover`, landscape (`w/h > 1.15`) uses
+    ///    `ObjectFit::Contain` on subtle `SurfaceContainerHighest` backing, or calm category icon +
+    ///    `"No preview"`
+    /// 3. Single-line info row (`28px`, `px(12.)`): localized vehicles / scope / primary `.blk`
+    /// 4. Footer bar (`44px`, `px(12.)`, subtle top divider): size pill on left; Reveal, Delete, and
+    ///    Switch/Radio on right
+    ///
+    /// Clicking anywhere on the card body (and invoking the `Role::Button` preview trigger via
+    /// keyboard or UIA) opens the scoped Detail `SideSheet` (or toggles multi-selection when in
+    /// multi-select mode / `Ctrl+Click`).
     #[allow(clippy::too_many_arguments)]
     fn render_grid_card(
         &self,
         card_id: SharedString,
+        kind: ModKind,
+        mod_id: &str,
         title: String,
         subtitle: Option<String>,
         subtitle_monospace: bool,
+        thumb_path: Option<PathBuf>,
+        preview_dimensions: Option<[u32; 2]>,
+        placeholder_symbol: Symbol,
+        favorite: bool,
+        selectable: bool,
         badges: Vec<AnyElement>,
         controls: impl IntoElement,
-        on_header_click: Option<ManageActionFn>,
+        on_card_click: Option<ManageActionFn>,
         enabled: bool,
+        preview_height_px: f32,
         window: &Window,
-        cx: &App,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
-        let card_bg = card_container_color(enabled, window, cx);
-        let title_role = if enabled {
+        let is_selected = selectable && self.selected_ids.contains(mod_id);
+        let card_bg = if is_selected {
+            role_color(ColorRole::SecondaryContainer, window, cx)
+        } else {
+            card_container_color(enabled, window, cx)
+        };
+        let title_role = if is_selected {
+            ColorRole::OnSecondaryContainer
+        } else if enabled {
             ColorRole::OnSurface
         } else {
             ColorRole::OnSurfaceVariant
         };
+        let show_checkbox = selectable && self.multi_select_mode;
+        let star_color = warning_dot_color(window, cx);
+        let muted_icon = role_color(ColorRole::OnSurfaceVariant, window, cx).opacity(0.62);
+        let footer_divider = role_color(ColorRole::OutlineVariant, window, cx).opacity(0.45);
+
         let badge_row = div()
             .flex()
             .items_center()
@@ -1771,25 +3513,211 @@ impl ManageView {
             .overflow_hidden()
             .children(badges);
 
-        let header_id = SharedString::from(format!("{card_id}-header"));
+        let body_id = SharedString::from(format!("{card_id}-body"));
         let subtitle_id = SharedString::from(format!("{card_id}-subtitle"));
-        let header = div()
-            .id(header_id)
-            .flex()
-            .flex_col()
-            .gap(px(4.))
-            .min_w_0()
-            .when_some(on_header_click, |hdr, on_click| {
-                hdr.cursor_pointer()
-                    .on_click(move |_, window, cx| on_click(window, cx))
+        let group_name = SharedString::from(format!("{card_id}-grp"));
+        let weak_sel = cx.entity().downgrade();
+        let mod_id_click = mod_id.to_owned();
+        let in_multi_select = show_checkbox;
+
+        let weak_fav = cx.entity().downgrade();
+        let mod_id_fav = mod_id.to_owned();
+        let fav_tip = if favorite {
+            rust_i18n::t!("detail_ux.favorite_remove").into_owned()
+        } else {
+            rust_i18n::t!("detail_ux.favorite_add").into_owned()
+        };
+        let fav_icon = if favorite {
+            symbol_icon_filled(Symbol::STAR).color_override(star_color)
+        } else {
+            symbol_icon(Symbol::STAR)
+        };
+        let fav_button = div()
+            .relative()
+            .w(px(28.))
+            .h(px(28.))
+            .flex_shrink_0()
+            .when(!favorite, |d| {
+                d.opacity(0.48)
+                    .group_hover(group_name.clone(), |s| s.opacity(1.0))
             })
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
-                Text::title_small(title)
-                    .color(title_role)
-                    .truncate_to_container(),
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(Tooltip::plain(
+                        SharedString::from(format!("tip-{card_id}-fav")),
+                        IconButton::standard(
+                            SharedString::from(format!("{card_id}-fav")),
+                            fav_tip.clone(),
+                            fav_icon,
+                        )
+                        .size(ControlSize::ExtraSmall)
+                        .on_activate(move |window, cx| {
+                            let _ = weak_fav.update(cx, |view, cx| {
+                                view.toggle_mod_favorite(
+                                    kind,
+                                    mod_id_fav.clone(),
+                                    !favorite,
+                                    window,
+                                    cx,
+                                );
+                            });
+                        }),
+                        fav_tip,
+                    )),
+            );
+
+        let top_row = div()
+            .w_full()
+            .h(px(GRID_CARD_HEADER_HEIGHT_PX))
+            .px(px(12.))
+            .py(px(6.))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(6.))
+            .min_w_0()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .when(show_checkbox, |row| {
+                        let weak_cb = cx.entity().downgrade();
+                        let mod_id_cb = mod_id.to_owned();
+                        row.child(
+                            div()
+                                .relative()
+                                .w(px(24.))
+                                .h(px(20.))
+                                .flex_shrink_0()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .inset_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(
+                                            Checkbox::new(
+                                                SharedString::from(format!("{card_id}-select")),
+                                                title.clone(),
+                                                CheckboxState::from(is_selected),
+                                            )
+                                            .show_label(false)
+                                            .on_change(move |_, _, cx| {
+                                                let _ = weak_cb.update(cx, |view, cx| {
+                                                    view.toggle_card_selection(
+                                                        mod_id_cb.clone(),
+                                                        false,
+                                                        cx,
+                                                    );
+                                                });
+                                            }),
+                                        ),
+                                ),
+                        )
+                    })
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Text::title_small(title.clone())
+                                .color(title_role)
+                                .truncate_to_container(),
+                        ),
+                    ),
             )
-            .when_some(subtitle, |col, sub| {
-                col.child(
+            .child(fav_button);
+
+        let open_a11y = match kind {
+            ModKind::Skin => {
+                rust_i18n::t!("manage.skin_details_btn_label", name = title).into_owned()
+            }
+            ModKind::Sight => {
+                rust_i18n::t!("manage.sight_details_btn_label", name = title).into_owned()
+            }
+            ModKind::Hangar => {
+                rust_i18n::t!("manage.hangar_details_btn_label", name = title).into_owned()
+            }
+            ModKind::Mission => {
+                rust_i18n::t!("manage.mission_details_btn_label", name = title).into_owned()
+            }
+            ModKind::Sound => {
+                rust_i18n::t!("manage.sound_details_btn_label", name = title).into_owned()
+            }
+            ModKind::Localization => title.clone(),
+        };
+        let weak_sel_open = weak_sel.clone();
+        let mod_id_open = mod_id_click.clone();
+        let on_open_click = on_card_click.clone();
+        let preview_frame = gpui_base::Button::new(SharedString::from(format!("{card_id}-open")))
+            .role(Role::Button)
+            .accessibility_label(open_a11y)
+            .w_full()
+            .h(px(preview_height_px))
+            .flex_shrink_0()
+            .overflow_hidden()
+            .bg(role_color(ColorRole::SurfaceContainerHighest, window, cx))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(move |event, window, cx| {
+                if selectable && (in_multi_select || event.modifiers().control) {
+                    let _ = weak_sel_open.update(cx, |view, cx| {
+                        view.toggle_card_selection(mod_id_open.clone(), true, cx);
+                    });
+                } else if let Some(cb) = &on_open_click {
+                    cb(window, cx);
+                }
+            })
+            .child(match thumb_path {
+                Some(path) => img(path)
+                    .size_full()
+                    .object_fit(
+                        resolve_preview_layout(preview_dimensions)
+                            .object_fit
+                            .to_gpui(),
+                    )
+                    .into_any_element(),
+                None => div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(8.))
+                    .child(
+                        symbol_icon(placeholder_symbol)
+                            .size(px(32.))
+                            .color_override(muted_icon),
+                    )
+                    .child(
+                        Text::label_small(rust_i18n::t!("detail_ux.no_preview").into_owned())
+                            .color(ColorRole::OnSurfaceVariant),
+                    )
+                    .into_any_element(),
+            });
+
+        let info_row = div()
+            .w_full()
+            .h(px(GRID_CARD_INFO_HEIGHT_PX))
+            .px(px(12.))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .min_w_0()
+            .overflow_hidden()
+            .when_some(subtitle, |row, sub| {
+                row.child(
                     Text::label_medium(sub)
                         .id(subtitle_id)
                         .monospace(subtitle_monospace)
@@ -1798,48 +3726,76 @@ impl ManageView {
                 )
             });
 
-        let group_name = SharedString::from(format!("{card_id}-grp"));
+        let bottom_row = div()
+            .w_full()
+            .h(px(GRID_CARD_FOOTER_HEIGHT_PX))
+            .px(px(12.))
+            .flex_shrink_0()
+            .border_t_1()
+            .border_color(footer_divider)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .min_w_0()
+            .child(badge_row)
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(controls),
+            );
+
+        let card_inner_height_px = GRID_CARD_HEADER_HEIGHT_PX
+            + preview_height_px
+            + GRID_CARD_INFO_HEIGHT_PX
+            + GRID_CARD_FOOTER_HEIGHT_PX;
+        let body = div()
+            .id(body_id)
+            .group(group_name)
+            .w_full()
+            .h(px(card_inner_height_px))
+            .flex()
+            .flex_col()
+            .gap(px(0.))
+            .min_w_0()
+            .overflow_hidden()
+            .cursor_pointer()
+            .test_support()
+            .on_click(move |event, window, cx| {
+                if selectable && (in_multi_select || event.modifiers().control) {
+                    let _ = weak_sel.update(cx, |view, cx| {
+                        view.toggle_card_selection(mod_id_click.clone(), true, cx);
+                    });
+                } else if let Some(cb) = &on_card_click {
+                    cb(window, cx);
+                }
+            })
+            .child(top_row)
+            .child(preview_frame)
+            .child(info_row)
+            .child(bottom_row);
+
         Card::elevated(card_id)
             .shape(CornerRole::Large.shape())
-            .content_padding(LogicalEdges::all(16.))
+            .content_padding(LogicalEdges::all(0.))
             .gap(px(0.))
             .colors(CardColors {
                 container: Some(card_bg),
                 ..CardColors::default()
             })
-            .child(
-                div()
-                    .group(group_name)
-                    .w_full()
-                    .h(px(GRID_CARD_INNER_HEIGHT_PX))
-                    .flex()
-                    .flex_col()
-                    .justify_between()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .child(header)
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.))
-                            .min_w_0()
-                            .child(badge_row)
-                            .child(controls),
-                    ),
-            )
+            .child(body)
             .into_any_element()
     }
 
-    /// Skins Card: ONLY real fields (display name, localized vehicle names, byte size, details,
-    /// reveal, delete, switch — no `.blk` file count or extra status clutter). Clicking the
-    /// header or details button opens the docked Skin Detail `SideSheet`.
+    /// Skins Card: WT Live-style `4:5` portrait poster card with title + favorite star, full-bleed
+    /// `350px` vertical preview frame, localized vehicles info line, and size + reveal/delete/switch
+    /// footer. Clicking anywhere on the card opens the docked Skin Detail `SideSheet`.
     fn render_skin_card(
         &self,
         item: &SkinViewItem,
         state: CardInteractionState,
+        preview_height_px: f32,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1863,11 +3819,6 @@ impl ManageView {
             .into_any_element(),
         ];
 
-        let weak_btn = cx.entity().downgrade();
-        let item_for_btn = item.clone();
-        let details_tip = rust_i18n::t!("manage.skin_details_action").into_owned();
-        let details_a11y =
-            rust_i18n::t!("manage.skin_details_btn_label", name = rec.display_name).into_owned();
         let group_name = SharedString::from(format!("skin-card-{}-grp", rec.id));
         let controls = div()
             .flex()
@@ -1881,21 +3832,6 @@ impl ManageView {
                     .gap(px(4.))
                     .opacity(0.62)
                     .group_hover(group_name, |s| s.opacity(1.0))
-                    .child(Tooltip::plain(
-                        SharedString::from(format!("tip-skin-detail-{}", rec.id)),
-                        IconButton::standard(
-                            SharedString::from(format!("skin-detail-btn-{}", rec.id)),
-                            details_a11y,
-                            symbol_icon(Symbol::TUNE),
-                        )
-                        .size(ControlSize::ExtraSmall)
-                        .on_activate(move |window, cx| {
-                            let _ = weak_btn.update(cx, |view, cx| {
-                                view.open_skin_detail(item_for_btn.clone(), window, cx);
-                            });
-                        }),
-                        details_tip,
-                    ))
                     .child(self.render_secondary_card_actions(
                         ModKind::Skin,
                         &rec.id,
@@ -1911,23 +3847,31 @@ impl ManageView {
                 state,
             ));
 
-        let weak_hdr = cx.entity().downgrade();
-        let item_for_hdr = item.clone();
-        let on_hdr: ManageActionFn = Rc::new(move |window, cx| {
-            let _ = weak_hdr.update(cx, |view, cx| {
-                view.open_skin_detail(item_for_hdr.clone(), window, cx);
+        let weak_card = cx.entity().downgrade();
+        let item_for_card = item.clone();
+        let on_card: ManageActionFn = Rc::new(move |window, cx| {
+            let _ = weak_card.update(cx, |view, cx| {
+                view.open_skin_detail(item_for_card.clone(), window, cx);
             });
         });
 
         self.render_grid_card(
             SharedString::from(format!("skin-card-{}", rec.id)),
+            ModKind::Skin,
+            &rec.id,
             rec.display_name.clone(),
             subtitle,
             false,
+            item.thumb_path.clone(),
+            item.preview_dimensions,
+            Symbol::PALETTE,
+            rec.favorite,
+            true,
             badges,
             controls,
-            Some(on_hdr),
+            Some(on_card),
             item.enabled,
+            preview_height_px,
             window,
             cx,
         )
@@ -1993,13 +3937,21 @@ impl ManageView {
                 ),
             );
 
-        // Stop MouseDown propagation on the right-side controls so clicking Move / Details /
-        // Reveal / Delete / Switch never initiates a card drag.
-        let weak_btn = cx.entity().downgrade();
-        let item_for_btn = item.clone();
-        let details_tip = rust_i18n::t!("manage.sound_details_action").into_owned();
-        let details_a11y =
-            rust_i18n::t!("manage.sound_details_btn_label", name = rec.display_name).into_owned();
+        // Stop MouseDown propagation on the right-side controls so clicking Favorite / Move /
+        // Reveal / Delete / Switch never initiates a card drag or opens the Detail SideSheet.
+        let weak_fav = cx.entity().downgrade();
+        let sound_id_fav = rec.id.clone();
+        let sound_fav = rec.favorite;
+        let fav_tip = if sound_fav {
+            rust_i18n::t!("detail_ux.favorite_remove").into_owned()
+        } else {
+            rust_i18n::t!("detail_ux.favorite_add").into_owned()
+        };
+        let fav_icon = if sound_fav {
+            symbol_icon_filled(Symbol::STAR).color_override(warn_dot)
+        } else {
+            symbol_icon(Symbol::STAR)
+        };
 
         let move_controls = enabled_position
             .filter(|&(_, total)| total > 1 && !state.is_read_only)
@@ -2058,12 +4010,41 @@ impl ManageView {
             });
 
         let row_group = SharedString::from(format!("sound-row-{}-grp", rec.id));
+        let fav_btn = div()
+            .flex_shrink_0()
+            .when(!sound_fav, |d| {
+                d.opacity(0.55)
+                    .group_hover(row_group.clone(), |s| s.opacity(1.0))
+            })
+            .child(Tooltip::plain(
+                SharedString::from(format!("tip-sound-fav-{}", rec.id)),
+                IconButton::standard(
+                    SharedString::from(format!("sound-fav-{}", rec.id)),
+                    fav_tip.clone(),
+                    fav_icon,
+                )
+                .size(ControlSize::ExtraSmall)
+                .on_activate(move |window, cx| {
+                    let _ = weak_fav.update(cx, |view, cx| {
+                        view.toggle_mod_favorite(
+                            ModKind::Sound,
+                            sound_id_fav.clone(),
+                            !sound_fav,
+                            window,
+                            cx,
+                        );
+                    });
+                }),
+                fav_tip,
+            ));
+
         let controls = div()
             .flex_shrink_0()
             .flex()
             .items_center()
             .gap(px(4.))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(fav_btn)
             .child(
                 div()
                     .flex()
@@ -2072,21 +4053,6 @@ impl ManageView {
                     .opacity(0.65)
                     .group_hover(row_group.clone(), |s| s.opacity(1.0))
                     .when_some(move_controls, |row, mv| row.child(mv))
-                    .child(Tooltip::plain(
-                        SharedString::from(format!("tip-sound-detail-{}", rec.id)),
-                        IconButton::standard(
-                            SharedString::from(format!("sound-detail-btn-{}", rec.id)),
-                            details_a11y,
-                            symbol_icon(Symbol::TUNE),
-                        )
-                        .size(ControlSize::ExtraSmall)
-                        .on_activate(move |window, cx| {
-                            let _ = weak_btn.update(cx, |view, cx| {
-                                view.open_sound_detail(&item_for_btn, window, cx);
-                            });
-                        }),
-                        details_tip,
-                    ))
                     .child(self.render_secondary_card_actions(
                         ModKind::Sound,
                         &rec.id,
@@ -2102,7 +4068,88 @@ impl ManageView {
                 state,
             ));
 
+        let sound_thumb = item.thumb_path.as_ref().map(|path| {
+            let layout = resolve_preview_layout(item.preview_dimensions);
+            div()
+                .size(px(44.))
+                .rounded(px(8.))
+                .overflow_hidden()
+                .flex_shrink_0()
+                .bg(role_color(ColorRole::SurfaceContainerHighest, window, cx))
+                .child(
+                    img(path.clone())
+                        .size_full()
+                        .object_fit(layout.object_fit.to_gpui()),
+                )
+        });
+
+        let weak_row = cx.entity().downgrade();
+        let item_for_row = item.clone();
+        let sound_open_a11y =
+            rust_i18n::t!("manage.sound_details_btn_label", name = rec.display_name).into_owned();
+        let row_open_btn =
+            gpui_base::Button::new(SharedString::from(format!("sound-row-open-{}", rec.id)))
+                .role(Role::Button)
+                .accessibility_label(sound_open_a11y)
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .overflow_hidden()
+                .when(!can_drag, |btn| btn.cursor_pointer())
+                .on_click(move |_, window, cx| {
+                    let _ = weak_row.update(cx, |view, cx| {
+                        if view.drag_sound_id.is_none() {
+                            view.open_sound_detail(&item_for_row, window, cx);
+                        }
+                    });
+                })
+                .when_some(sound_thumb, |row, thumb| row.child(thumb))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .justify_center()
+                        .gap(px(3.))
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .min_w_0()
+                                .when(has_conflict, |r| {
+                                    r.child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "sound-conflict-dot-{}",
+                                                rec.id
+                                            )))
+                                            .size(px(7.))
+                                            .rounded_full()
+                                            .bg(warn_dot)
+                                            .flex_shrink_0()
+                                            .test_support(),
+                                    )
+                                })
+                                .child(
+                                    div().flex_1().min_w_0().child(
+                                        Text::title_small(rec.display_name.clone())
+                                            .color(title_role)
+                                            .truncate_to_container(),
+                                    ),
+                                ),
+                        )
+                        .child(meta_row),
+                );
+
         let row_content = div()
+            .id(SharedString::from(format!("sound-row-body-{}", rec.id)))
             .group(row_group)
             .w_full()
             .h(px(SOUND_ROW_INNER_HEIGHT_PX))
@@ -2111,46 +4158,8 @@ impl ManageView {
             .gap(px(12.))
             .min_w_0()
             .overflow_hidden()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .justify_center()
-                    .gap(px(3.))
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .min_w_0()
-                            .when(has_conflict, |r| {
-                                r.child(
-                                    div()
-                                        .id(SharedString::from(format!(
-                                            "sound-conflict-dot-{}",
-                                            rec.id
-                                        )))
-                                        .size(px(7.))
-                                        .rounded_full()
-                                        .bg(warn_dot)
-                                        .flex_shrink_0()
-                                        .test_support(),
-                                )
-                            })
-                            .child(
-                                div().flex_1().min_w_0().child(
-                                    Text::title_small(rec.display_name.clone())
-                                        .color(title_role)
-                                        .truncate_to_container(),
-                                ),
-                            ),
-                    )
-                    .child(meta_row),
-            )
+            .test_support()
+            .child(row_open_btn)
             .child(controls);
 
         let card = Card::elevated(SharedString::from(format!("sound-row-{}", rec.id)))
@@ -2232,20 +4241,20 @@ impl ManageView {
         wrapper.child(row_body).into_any_element()
     }
 
-    /// Sights Card: ONLY clean real fields (display name, single `.blk` filename when
-    /// applicable, byte size, details, reveal, delete, switch — no `.blk` file count or
-    /// scope/vehicle badges). Clicking the header or details button opens the scoped Sight Detail
-    /// `SideSheet`.
+    /// Sights Card: WT Live-style `4:5` portrait poster card with title + favorite star, full-bleed
+    /// `350px` vertical preview frame, localized vehicles/scope info line (fallback single `.blk`),
+    /// and size + reveal/delete/switch footer. Clicking anywhere on the card opens Sight Detail `SideSheet`.
     fn render_sight_card(
         &self,
         item: &SightViewItem,
+        vehicle_names: &BTreeMap<String, String>,
         state: CardInteractionState,
+        preview_height_px: f32,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let rec = &item.record;
-
-        let blk_subtitle = (rec.blk_files.len() == 1).then(|| rec.blk_files[0].clone());
+        let (subtitle, subtitle_monospace) = format_sight_card_info(rec, vehicle_names);
 
         let badges = vec![
             tonal_pill_with_id(
@@ -2260,11 +4269,6 @@ impl ManageView {
             .into_any_element(),
         ];
 
-        let weak_btn = cx.entity().downgrade();
-        let rec_for_btn = rec.clone();
-        let details_tip = rust_i18n::t!("manage.sight_details_action").into_owned();
-        let details_a11y =
-            rust_i18n::t!("manage.sight_details_btn_label", name = rec.display_name).into_owned();
         let group_name = SharedString::from(format!("sight-card-{}-grp", rec.id));
         let controls = div()
             .flex()
@@ -2278,21 +4282,6 @@ impl ManageView {
                     .gap(px(4.))
                     .opacity(0.62)
                     .group_hover(group_name, |s| s.opacity(1.0))
-                    .child(Tooltip::plain(
-                        SharedString::from(format!("tip-sight-detail-{}", rec.id)),
-                        IconButton::standard(
-                            SharedString::from(format!("sight-detail-btn-{}", rec.id)),
-                            details_a11y,
-                            symbol_icon(Symbol::TUNE),
-                        )
-                        .size(ControlSize::ExtraSmall)
-                        .on_activate(move |window, cx| {
-                            let _ = weak_btn.update(cx, |view, cx| {
-                                view.open_sight_detail(rec_for_btn.clone(), window, cx);
-                            });
-                        }),
-                        details_tip,
-                    ))
                     .child(self.render_secondary_card_actions(
                         ModKind::Sight,
                         &rec.id,
@@ -2308,35 +4297,44 @@ impl ManageView {
                 state,
             ));
 
-        let weak_hdr = cx.entity().downgrade();
-        let rec_for_hdr = rec.clone();
-        let on_hdr: ManageActionFn = Rc::new(move |window, cx| {
-            let _ = weak_hdr.update(cx, |view, cx| {
-                view.open_sight_detail(rec_for_hdr.clone(), window, cx);
+        let weak_card = cx.entity().downgrade();
+        let rec_for_card = rec.clone();
+        let on_card: ManageActionFn = Rc::new(move |window, cx| {
+            let _ = weak_card.update(cx, |view, cx| {
+                view.open_sight_detail(rec_for_card.clone(), window, cx);
             });
         });
 
         self.render_grid_card(
             SharedString::from(format!("sight-card-{}", rec.id)),
+            ModKind::Sight,
+            &rec.id,
             rec.display_name.clone(),
-            blk_subtitle,
+            subtitle,
+            subtitle_monospace,
+            item.thumb_path.clone(),
+            item.preview_dimensions,
+            Symbol::CENTER_FOCUS_STRONG,
+            rec.favorite,
             true,
             badges,
             controls,
-            Some(on_hdr),
+            Some(on_card),
             item.enabled,
+            preview_height_px,
             window,
             cx,
         )
     }
 
-    /// Hangars Card: ONLY clean real fields (display name, entry `.blk` filename, byte size,
-    /// details, reveal, delete, switch — no custom-assets tag; backend enforces single-active
-    /// hangar per playset).
+    /// Hangars Card: WT Live-style `4:5` portrait poster card with title + favorite star, full-bleed
+    /// `350px` vertical preview frame, entry `.blk` filename, and size + reveal/delete/radio footer.
+    /// Clicking anywhere on the card opens the Hangar Detail `SideSheet`.
     fn render_hangar_card(
         &self,
         item: &HangarViewItem,
         state: CardInteractionState,
+        preview_height_px: f32,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -2355,11 +4353,6 @@ impl ManageView {
             .into_any_element(),
         ];
 
-        let weak_btn = cx.entity().downgrade();
-        let rec_for_btn = rec.clone();
-        let details_tip = rust_i18n::t!("manage.hangar_details_action").into_owned();
-        let details_a11y =
-            rust_i18n::t!("manage.hangar_details_btn_label", name = rec.display_name).into_owned();
         let group_name = SharedString::from(format!("hangar-card-{}-grp", rec.id));
         let controls = div()
             .flex()
@@ -2373,21 +4366,6 @@ impl ManageView {
                     .gap(px(4.))
                     .opacity(0.62)
                     .group_hover(group_name, |s| s.opacity(1.0))
-                    .child(Tooltip::plain(
-                        SharedString::from(format!("tip-hangar-detail-{}", rec.id)),
-                        IconButton::standard(
-                            SharedString::from(format!("hangar-detail-btn-{}", rec.id)),
-                            details_a11y,
-                            symbol_icon(Symbol::TUNE),
-                        )
-                        .size(ControlSize::ExtraSmall)
-                        .on_activate(move |window, cx| {
-                            let _ = weak_btn.update(cx, |view, cx| {
-                                view.open_hangar_detail(rec_for_btn.clone(), window, cx);
-                            });
-                        }),
-                        details_tip,
-                    ))
                     .child(self.render_secondary_card_actions(
                         ModKind::Hangar,
                         &rec.id,
@@ -2404,41 +4382,49 @@ impl ManageView {
                 cx,
             ));
 
-        let weak_hdr = cx.entity().downgrade();
-        let rec_for_hdr = rec.clone();
-        let on_hdr: ManageActionFn = Rc::new(move |window, cx| {
-            let _ = weak_hdr.update(cx, |view, cx| {
-                view.open_hangar_detail(rec_for_hdr.clone(), window, cx);
+        let weak_card = cx.entity().downgrade();
+        let rec_for_card = rec.clone();
+        let on_card: ManageActionFn = Rc::new(move |window, cx| {
+            let _ = weak_card.update(cx, |view, cx| {
+                view.open_hangar_detail(rec_for_card.clone(), window, cx);
             });
         });
 
         self.render_grid_card(
             SharedString::from(format!("hangar-card-{}", rec.id)),
+            ModKind::Hangar,
+            &rec.id,
             rec.display_name.clone(),
             Some(rec.entry_blk.clone()),
             true,
+            item.thumb_path.clone(),
+            item.preview_dimensions,
+            Symbol::WAREHOUSE,
+            rec.favorite,
+            false,
             badges,
             controls,
-            Some(on_hdr),
+            Some(on_card),
             item.enabled,
+            preview_height_px,
             window,
             cx,
         )
     }
 
-    /// Missions Card: ONLY clean real fields (display name, single `.blk` filename when
-    /// applicable, byte size, details, reveal, delete, switch — no `.blk` file count or redundant
-    /// localization badge).
+    /// Missions Card: WT Live-style `4:5` portrait poster card with title + favorite star, full-bleed
+    /// `350px` vertical preview frame, primary `.blk` filename, and size + reveal/delete/switch
+    /// footer. Clicking anywhere on the card opens the Mission Detail `SideSheet`.
     fn render_mission_card(
         &self,
         item: &MissionViewItem,
         state: CardInteractionState,
+        preview_height_px: f32,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let rec = &item.record;
-
-        let blk_subtitle = (rec.mission_blks.len() == 1).then(|| rec.mission_blks[0].clone());
+        let blk_subtitle = rec.mission_blks.first().cloned();
 
         let badges = vec![
             tonal_pill_with_id(
@@ -2453,11 +4439,6 @@ impl ManageView {
             .into_any_element(),
         ];
 
-        let weak_btn = cx.entity().downgrade();
-        let rec_for_btn = rec.clone();
-        let details_tip = rust_i18n::t!("manage.mission_details_action").into_owned();
-        let details_a11y =
-            rust_i18n::t!("manage.mission_details_btn_label", name = rec.display_name).into_owned();
         let group_name = SharedString::from(format!("mission-card-{}-grp", rec.id));
         let controls = div()
             .flex()
@@ -2471,21 +4452,6 @@ impl ManageView {
                     .gap(px(4.))
                     .opacity(0.62)
                     .group_hover(group_name, |s| s.opacity(1.0))
-                    .child(Tooltip::plain(
-                        SharedString::from(format!("tip-mission-detail-{}", rec.id)),
-                        IconButton::standard(
-                            SharedString::from(format!("mission-detail-btn-{}", rec.id)),
-                            details_a11y,
-                            symbol_icon(Symbol::TUNE),
-                        )
-                        .size(ControlSize::ExtraSmall)
-                        .on_activate(move |window, cx| {
-                            let _ = weak_btn.update(cx, |view, cx| {
-                                view.open_mission_detail(rec_for_btn.clone(), window, cx);
-                            });
-                        }),
-                        details_tip,
-                    ))
                     .child(self.render_secondary_card_actions(
                         ModKind::Mission,
                         &rec.id,
@@ -2501,23 +4467,31 @@ impl ManageView {
                 state,
             ));
 
-        let weak_hdr = cx.entity().downgrade();
-        let rec_for_hdr = rec.clone();
-        let on_hdr: ManageActionFn = Rc::new(move |window, cx| {
-            let _ = weak_hdr.update(cx, |view, cx| {
-                view.open_mission_detail(rec_for_hdr.clone(), window, cx);
+        let weak_card = cx.entity().downgrade();
+        let rec_for_card = rec.clone();
+        let on_card: ManageActionFn = Rc::new(move |window, cx| {
+            let _ = weak_card.update(cx, |view, cx| {
+                view.open_mission_detail(rec_for_card.clone(), window, cx);
             });
         });
 
         self.render_grid_card(
             SharedString::from(format!("mission-card-{}", rec.id)),
+            ModKind::Mission,
+            &rec.id,
             rec.display_name.clone(),
             blk_subtitle,
             true,
+            item.thumb_path.clone(),
+            item.preview_dimensions,
+            Symbol::FLAG,
+            rec.favorite,
+            true,
             badges,
             controls,
-            Some(on_hdr),
+            Some(on_card),
             item.enabled,
+            preview_height_px,
             window,
             cx,
         )
@@ -2662,10 +4636,228 @@ impl ManageView {
                     }),
             )
     }
+
+    fn render_batch_action_bar(
+        &self,
+        visible_ids: &[String],
+        is_read_only: bool,
+        any_selected_delete_locked: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let selected_count = self.selected_ids.len();
+        let has_selected = selected_count > 0;
+        let all_visible_selected =
+            !visible_ids.is_empty() && visible_ids.iter().all(|id| self.selected_ids.contains(id));
+
+        let weak_all = cx.entity().downgrade();
+        let visible_for_all = visible_ids.to_vec();
+        let weak_enable = cx.entity().downgrade();
+        let weak_disable = cx.entity().downgrade();
+        let weak_tag_toggle = cx.entity().downgrade();
+        let weak_tag_apply = cx.entity().downgrade();
+        let weak_delete = cx.entity().downgrade();
+        let weak_done = cx.entity().downgrade();
+
+        let draft_tag = self.batch_tag_input.read(cx).value().trim().to_owned();
+
+        let bar = div()
+            .id("manage-batch-action-bar")
+            .px(px(16.))
+            .py(px(10.))
+            .rounded(px(16.))
+            .bg(role_color(ColorRole::SurfaceContainerHigh, window, cx))
+            .border_1()
+            .border_color(role_color(ColorRole::OutlineVariant, window, cx))
+            .shadow_lg()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap(px(8.))
+            .child(
+                Text::label_large(
+                    rust_i18n::t!("detail_ux.batch_selected_count", count = selected_count)
+                        .into_owned(),
+                )
+                .color(ColorRole::OnSurface),
+            )
+            .child(
+                Button::text(
+                    "batch-select-all-toggle",
+                    if all_visible_selected {
+                        rust_i18n::t!("detail_ux.batch_deselect_all").into_owned()
+                    } else {
+                        rust_i18n::t!("detail_ux.batch_select_all").into_owned()
+                    },
+                )
+                .size(ControlSize::ExtraSmall)
+                .disabled(visible_ids.is_empty() || self.batch_busy)
+                .on_activate(move |_, cx| {
+                    let _ = weak_all.update(cx, |view, cx| {
+                        if all_visible_selected {
+                            view.selected_ids.clear();
+                        } else {
+                            for id in &visible_for_all {
+                                view.selected_ids.insert(id.clone());
+                            }
+                        }
+                        cx.notify();
+                    });
+                }),
+            )
+            .child(
+                Button::tonal(
+                    "batch-enable-btn",
+                    rust_i18n::t!("detail_ux.batch_enable").into_owned(),
+                )
+                .size(ControlSize::ExtraSmall)
+                .disabled(is_read_only || !has_selected || self.batch_busy)
+                .on_activate(move |window, cx| {
+                    let _ = weak_enable.update(cx, |view, cx| {
+                        view.run_batch_set_enabled(true, window, cx);
+                    });
+                }),
+            )
+            .child(
+                Button::tonal(
+                    "batch-disable-btn",
+                    rust_i18n::t!("detail_ux.batch_disable").into_owned(),
+                )
+                .size(ControlSize::ExtraSmall)
+                .disabled(is_read_only || !has_selected || self.batch_busy)
+                .on_activate(move |window, cx| {
+                    let _ = weak_disable.update(cx, |view, cx| {
+                        view.run_batch_set_enabled(false, window, cx);
+                    });
+                }),
+            )
+            .when(!self.batch_tag_open, |row| {
+                row.child(
+                    Button::tonal(
+                        "batch-add-tag-open",
+                        rust_i18n::t!("detail_ux.batch_add_tag").into_owned(),
+                    )
+                    .size(ControlSize::ExtraSmall)
+                    .leading_icon(symbol_icon(Symbol::LABEL))
+                    .disabled(!has_selected || self.batch_busy)
+                    .on_activate(move |_, cx| {
+                        let _ = weak_tag_toggle.update(cx, |view, cx| {
+                            view.batch_tag_open = true;
+                            cx.notify();
+                        });
+                    }),
+                )
+            })
+            .when(self.batch_tag_open, |row| {
+                row.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            div().w(px(150.)).child(
+                                TextField::outlined(
+                                    "batch-tag-input",
+                                    rust_i18n::t!("detail_ux.tags_title").into_owned(),
+                                    &self.batch_tag_input,
+                                )
+                                .show_label(false)
+                                .placeholder(
+                                    rust_i18n::t!("detail_ux.tag_placeholder").into_owned(),
+                                )
+                                .min_height(px(32.))
+                                .clearable(false),
+                            ),
+                        )
+                        .child(
+                            Button::filled(
+                                "batch-tag-apply",
+                                rust_i18n::t!("detail_ux.tag_add_btn").into_owned(),
+                            )
+                            .size(ControlSize::ExtraSmall)
+                            .disabled(!has_selected || draft_tag.is_empty() || self.batch_busy)
+                            .on_activate(move |window, cx| {
+                                let _ = weak_tag_apply.update(cx, |view, cx| {
+                                    view.run_batch_add_tag(window, cx);
+                                });
+                            }),
+                        ),
+                )
+            })
+            .child(
+                Button::text(
+                    "batch-delete-btn",
+                    rust_i18n::t!("detail_ux.batch_delete").into_owned(),
+                )
+                .size(ControlSize::ExtraSmall)
+                .leading_icon(symbol_icon(Symbol::DELETE))
+                .disabled(!has_selected || self.batch_busy || any_selected_delete_locked)
+                .on_activate(move |window, cx| {
+                    let _ = weak_delete.update(cx, |view, cx| {
+                        view.batch_delete_dialog
+                            .update(cx, |d, cx| d.open(window, cx));
+                        cx.notify();
+                    });
+                }),
+            )
+            .child(
+                IconButton::standard(
+                    "batch-close-btn",
+                    rust_i18n::t!("detail_ux.select_done").into_owned(),
+                    symbol_icon(Symbol::CLOSE),
+                )
+                .size(ControlSize::ExtraSmall)
+                .on_activate(move |_, cx| {
+                    let _ = weak_done.update(cx, |view, cx| {
+                        view.multi_select_mode = false;
+                        view.selected_ids.clear();
+                        view.batch_tag_open = false;
+                        cx.notify();
+                    });
+                }),
+            );
+
+        div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .bottom(px(18.))
+            .flex()
+            .justify_center()
+            .px(px(24.))
+            .child(bar)
+            .into_any_element()
+    }
+
+    fn render_batch_delete_dialog(&self, cx: &mut Context<Self>) -> Dialog {
+        let count = self.selected_ids.len();
+        let weak = cx.entity().downgrade();
+
+        Dialog::new(
+            "manage-batch-delete-dialog",
+            &self.batch_delete_dialog,
+            rust_i18n::t!("detail_ux.batch_delete_title").into_owned(),
+        )
+        .width(px(440.))
+        .icon(symbol_icon(Symbol::DELETE).size(px(24.)))
+        .description(rust_i18n::t!("detail_ux.batch_delete_desc", count = count).into_owned())
+        .confirm_tone(SemanticTone::Danger)
+        .on_confirm(
+            rust_i18n::t!("detail_ux.batch_delete_confirm", count = count).into_owned(),
+            move |window, cx| {
+                let _ = weak.update(cx, |view, cx| view.confirm_batch_delete(window, cx));
+            },
+        )
+    }
 }
 
 impl Render for ManageView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.close_sheets_pending {
+            self.close_sheets_pending = false;
+            self.close_all_detail_sheets(window, cx);
+        }
+
         let (snap, manage_playset_id, is_locked, active_snap) = {
             let s = self.store.read(cx);
             (
@@ -2681,9 +4873,48 @@ impl Render for ManageView {
         let has_game_dir = ov.game_dir.is_some();
         let game_running = ov.game_running;
         let filter = self.filter;
+        let favorites_only = self.favorites_only;
+        let sort_order = self.sort_order;
+        let active_tag = self.tag_filter.clone();
+        let active_vehicle = self.vehicle_filter.clone();
         let search_query = self.search_input.read(cx).value().trim().to_lowercase();
         let has_search = !search_query.is_empty();
         let matches_str = |s: &str| s.to_lowercase().contains(&search_query);
+        let matches_tag = |tags: &[String]| -> bool {
+            match active_tag.as_deref() {
+                Some(want) => tags.iter().any(|t| t.eq_ignore_ascii_case(want)),
+                None => true,
+            }
+        };
+        let matches_search_tags = |tags: &[String]| -> bool { tags.iter().any(|t| matches_str(t)) };
+
+        // Collect unique tags across all items in the active category for conditional tag filter bar.
+        let available_tags: Vec<String> = match self.category {
+            ManageCategory::Skins => {
+                collect_unique_tags(snap.skins.items.iter().flat_map(|i| i.record.tags.iter()))
+            }
+            ManageCategory::Sounds => {
+                collect_unique_tags(snap.sounds.items.iter().flat_map(|i| i.record.tags.iter()))
+            }
+            ManageCategory::Sights => {
+                collect_unique_tags(snap.sights.items.iter().flat_map(|i| i.record.tags.iter()))
+            }
+            ManageCategory::Hangars => {
+                collect_unique_tags(snap.hangars.items.iter().flat_map(|i| i.record.tags.iter()))
+            }
+            ManageCategory::Missions => collect_unique_tags(
+                snap.missions
+                    .items
+                    .iter()
+                    .flat_map(|i| i.record.tags.iter()),
+            ),
+            ManageCategory::Localization => Vec::new(),
+        };
+        if let Some(ref want) = self.tag_filter
+            && !available_tags.iter().any(|t| t.eq_ignore_ascii_case(want))
+        {
+            self.tag_filter = None;
+        }
 
         // Clear optimistic post-drop order once a newer snapshot or different playset arrives.
         if let Some((rev, ref ps_id, _)) = self.pending_reorder
@@ -2746,6 +4977,7 @@ impl Render for ManageView {
 
         if self.category == ManageCategory::Localization {
             return div()
+                .id("manage-view-root")
                 .size_full()
                 .flex()
                 .flex_col()
@@ -2768,9 +5000,16 @@ impl Render for ManageView {
             },
         }
 
+        let mut visible_ids: Vec<String> = Vec::new();
+        let mut any_selected_delete_locked = false;
+
+        let (grid_cols, grid_preview_height_px) = compute_grid_metrics(
+            self.measured_grid_width,
+            f32::from(window.viewport_size().width),
+        );
         let (total_in_cat, items): (usize, ManageItems) = match self.category {
             ManageCategory::Skins => {
-                let active_ids: BTreeSet<&str> = if game_running && !is_locked {
+                let active_ids: BTreeSet<&str> = if game_running {
                     active_snap
                         .skins
                         .items
@@ -2781,24 +5020,60 @@ impl Render for ManageView {
                 } else {
                     BTreeSet::new()
                 };
+                let valid_ids: BTreeSet<&str> = snap
+                    .skins
+                    .items
+                    .iter()
+                    .map(|i| i.record.id.as_str())
+                    .collect();
+                self.selected_ids
+                    .retain(|id| valid_ids.contains(id.as_str()));
+                any_selected_delete_locked = game_running
+                    && self
+                        .selected_ids
+                        .iter()
+                        .any(|id| active_ids.contains(id.as_str()));
+
+                let mut filtered: Vec<&SkinViewItem> = snap
+                    .skins
+                    .items
+                    .iter()
+                    .filter(|item| {
+                        filter.matches(item.enabled)
+                            && (!favorites_only || item.record.favorite)
+                            && matches_tag(&item.record.tags)
+                            && active_vehicle.as_deref().is_none_or(|veh| {
+                                item.vehicle_display_names
+                                    .iter()
+                                    .any(|v| v.eq_ignore_ascii_case(veh))
+                                    || item
+                                        .record
+                                        .vehicle_ids
+                                        .iter()
+                                        .any(|v| v.eq_ignore_ascii_case(veh))
+                            })
+                            && (!has_search
+                                || matches_str(&item.record.display_name)
+                                || matches_str(item.record.effective_deploy_folder())
+                                || item.record.vehicle_ids.iter().any(|v| matches_str(v))
+                                || item.vehicle_display_names.iter().any(|v| matches_str(v))
+                                || item.record.blk_files.iter().any(|b| matches_str(b))
+                                || matches_search_tags(&item.record.tags))
+                    })
+                    .collect();
+                sort_records(&mut filtered, sort_order, |it| {
+                    (
+                        it.record.imported_at,
+                        it.record.display_name.as_str(),
+                        it.record.byte_size,
+                    )
+                });
+                visible_ids = filtered.iter().map(|i| i.record.id.clone()).collect();
                 (
                     snap.skins.total_count,
                     ManageItems::Grid(
-                        snap.skins
-                            .items
-                            .iter()
-                            .filter(|item| {
-                                filter.matches(item.enabled)
-                                    && (!has_search
-                                        || matches_str(&item.record.display_name)
-                                        || matches_str(item.record.effective_deploy_folder())
-                                        || item.record.vehicle_ids.iter().any(|v| matches_str(v))
-                                        || item
-                                            .vehicle_display_names
-                                            .iter()
-                                            .any(|v| matches_str(v))
-                                        || item.record.blk_files.iter().any(|b| matches_str(b)))
-                            })
+                        filtered
+                            .into_iter()
                             .map(|item| {
                                 let state = CardInteractionState {
                                     is_read_only,
@@ -2806,7 +5081,13 @@ impl Render for ManageView {
                                         || (game_running
                                             && active_ids.contains(item.record.id.as_str())),
                                 };
-                                self.render_skin_card(item, state, window, cx)
+                                self.render_skin_card(
+                                    item,
+                                    state,
+                                    grid_preview_height_px,
+                                    window,
+                                    cx,
+                                )
                             })
                             .collect(),
                     ),
@@ -2826,9 +5107,12 @@ impl Render for ManageView {
                 };
 
                 let sound_matches = |item: &&SoundViewItem| -> bool {
-                    !has_search
-                        || matches_str(&item.record.display_name)
-                        || item.record.bank_files.iter().any(|b| matches_str(b))
+                    (!favorites_only || item.record.favorite)
+                        && matches_tag(&item.record.tags)
+                        && (!has_search
+                            || matches_str(&item.record.display_name)
+                            || item.record.bank_files.iter().any(|b| matches_str(b))
+                            || matches_search_tags(&item.record.tags))
                 };
                 let enabled_items: Vec<&SoundViewItem> = snap
                     .sounds
@@ -2848,7 +5132,6 @@ impl Render for ManageView {
                     .map(|item| item.record.id.clone())
                     .collect();
 
-                // If enabled IDs diverged externally during an active drag, cancel drag cleanly.
                 if let Some(ref preview) = self.drag_preview_order
                     && !same_id_set(preview, &canonical_enabled_ids)
                 {
@@ -2865,6 +5148,9 @@ impl Render for ManageView {
                     } else {
                         canonical_enabled_ids.clone()
                     };
+
+                visible_ids.extend(display_enabled_ids.iter().cloned());
+                visible_ids.extend(disabled_items.iter().map(|i| i.record.id.clone()));
 
                 let enabled_by_id: HashMap<&str, &SoundViewItem> = enabled_items
                     .iter()
@@ -2921,7 +5207,7 @@ impl Render for ManageView {
                 )
             }
             ManageCategory::Sights => {
-                let active_ids: BTreeSet<&str> = if game_running && !is_locked {
+                let active_ids: BTreeSet<&str> = if game_running {
                     active_snap
                         .sights
                         .items
@@ -2932,24 +5218,52 @@ impl Render for ManageView {
                 } else {
                     BTreeSet::new()
                 };
+                let valid_ids: BTreeSet<&str> = snap
+                    .sights
+                    .items
+                    .iter()
+                    .map(|i| i.record.id.as_str())
+                    .collect();
+                self.prune_sight_geometry_cache(&valid_ids);
+                self.selected_ids
+                    .retain(|id| valid_ids.contains(id.as_str()));
+                any_selected_delete_locked = game_running
+                    && self
+                        .selected_ids
+                        .iter()
+                        .any(|id| active_ids.contains(id.as_str()));
+
+                let mut filtered: Vec<&SightViewItem> = snap
+                    .sights
+                    .items
+                    .iter()
+                    .filter(|item| {
+                        filter.matches(item.enabled)
+                            && (!favorites_only || item.record.favorite)
+                            && matches_tag(&item.record.tags)
+                            && (!has_search
+                                || matches_str(&item.record.display_name)
+                                || item.record.blk_files.iter().any(|b| matches_str(b))
+                                || matches_search_tags(&item.record.tags)
+                                || match &item.record.scope {
+                                    SightScope::AllTanks => false,
+                                    SightScope::Vehicles(vs) => vs.iter().any(|v| matches_str(v)),
+                                })
+                    })
+                    .collect();
+                sort_records(&mut filtered, sort_order, |it| {
+                    (
+                        it.record.imported_at,
+                        it.record.display_name.as_str(),
+                        it.record.byte_size,
+                    )
+                });
+                visible_ids = filtered.iter().map(|i| i.record.id.clone()).collect();
                 (
                     snap.sights.total_count,
                     ManageItems::Grid(
-                        snap.sights
-                            .items
-                            .iter()
-                            .filter(|item| {
-                                filter.matches(item.enabled)
-                                    && (!has_search
-                                        || matches_str(&item.record.display_name)
-                                        || item.record.blk_files.iter().any(|b| matches_str(b))
-                                        || match &item.record.scope {
-                                            SightScope::AllTanks => false,
-                                            SightScope::Vehicles(vs) => {
-                                                vs.iter().any(|v| matches_str(v))
-                                            }
-                                        })
-                            })
+                        filtered
+                            .into_iter()
                             .map(|item| {
                                 let state = CardInteractionState {
                                     is_read_only,
@@ -2957,7 +5271,14 @@ impl Render for ManageView {
                                         || (game_running
                                             && active_ids.contains(item.record.id.as_str())),
                                 };
-                                self.render_sight_card(item, state, window, cx)
+                                self.render_sight_card(
+                                    item,
+                                    &ov.vehicle_names,
+                                    state,
+                                    grid_preview_height_px,
+                                    window,
+                                    cx,
+                                )
                             })
                             .collect(),
                     ),
@@ -2970,23 +5291,34 @@ impl Render for ManageView {
                 } else {
                     None
                 };
+                let mut filtered: Vec<&HangarViewItem> = snap
+                    .hangars
+                    .items
+                    .iter()
+                    .filter(|item| {
+                        filter.matches(item.enabled)
+                            && (!favorites_only || item.record.favorite)
+                            && matches_tag(&item.record.tags)
+                            && (!has_search
+                                || matches_str(&item.record.display_name)
+                                || matches_str(&item.record.entry_blk)
+                                || item.record.mission_blk.as_deref().is_some_and(matches_str)
+                                || matches_search_tags(&item.record.tags))
+                    })
+                    .collect();
+                sort_records(&mut filtered, sort_order, |it| {
+                    (
+                        it.record.imported_at,
+                        it.record.display_name.as_str(),
+                        it.record.byte_size,
+                    )
+                });
+                visible_ids = filtered.iter().map(|i| i.record.id.clone()).collect();
                 (
                     snap.hangars.total_count,
                     ManageItems::Grid(
-                        snap.hangars
-                            .items
-                            .iter()
-                            .filter(|item| {
-                                filter.matches(item.enabled)
-                                    && (!has_search
-                                        || matches_str(&item.record.display_name)
-                                        || matches_str(&item.record.entry_blk)
-                                        || item
-                                            .record
-                                            .mission_blk
-                                            .as_deref()
-                                            .is_some_and(matches_str))
-                            })
+                        filtered
+                            .into_iter()
                             .map(|item| {
                                 let state = CardInteractionState {
                                     is_read_only,
@@ -2994,14 +5326,20 @@ impl Render for ManageView {
                                         || (game_running
                                             && active_hangar_id == Some(item.record.id.as_str())),
                                 };
-                                self.render_hangar_card(item, state, window, cx)
+                                self.render_hangar_card(
+                                    item,
+                                    state,
+                                    grid_preview_height_px,
+                                    window,
+                                    cx,
+                                )
                             })
                             .collect(),
                     ),
                 )
             }
             ManageCategory::Missions => {
-                let active_ids: BTreeSet<&str> = if game_running && !is_locked {
+                let active_ids: BTreeSet<&str> = if game_running {
                     active_snap
                         .missions
                         .items
@@ -3012,18 +5350,47 @@ impl Render for ManageView {
                 } else {
                     BTreeSet::new()
                 };
+                let valid_ids: BTreeSet<&str> = snap
+                    .missions
+                    .items
+                    .iter()
+                    .map(|i| i.record.id.as_str())
+                    .collect();
+                self.selected_ids
+                    .retain(|id| valid_ids.contains(id.as_str()));
+                any_selected_delete_locked = game_running
+                    && self
+                        .selected_ids
+                        .iter()
+                        .any(|id| active_ids.contains(id.as_str()));
+
+                let mut filtered: Vec<&MissionViewItem> = snap
+                    .missions
+                    .items
+                    .iter()
+                    .filter(|item| {
+                        filter.matches(item.enabled)
+                            && (!favorites_only || item.record.favorite)
+                            && matches_tag(&item.record.tags)
+                            && (!has_search
+                                || matches_str(&item.record.display_name)
+                                || item.record.mission_blks.iter().any(|b| matches_str(b))
+                                || matches_search_tags(&item.record.tags))
+                    })
+                    .collect();
+                sort_records(&mut filtered, sort_order, |it| {
+                    (
+                        it.record.imported_at,
+                        it.record.display_name.as_str(),
+                        it.record.byte_size,
+                    )
+                });
+                visible_ids = filtered.iter().map(|i| i.record.id.clone()).collect();
                 (
                     snap.missions.total_count,
                     ManageItems::Grid(
-                        snap.missions
-                            .items
-                            .iter()
-                            .filter(|item| {
-                                filter.matches(item.enabled)
-                                    && (!has_search
-                                        || matches_str(&item.record.display_name)
-                                        || item.record.mission_blks.iter().any(|b| matches_str(b)))
-                            })
+                        filtered
+                            .into_iter()
                             .map(|item| {
                                 let state = CardInteractionState {
                                     is_read_only,
@@ -3031,13 +5398,20 @@ impl Render for ManageView {
                                         || (game_running
                                             && active_ids.contains(item.record.id.as_str())),
                                 };
-                                self.render_mission_card(item, state, window, cx)
+                                self.render_mission_card(
+                                    item,
+                                    state,
+                                    grid_preview_height_px,
+                                    window,
+                                    cx,
+                                )
                             })
                             .collect(),
                     ),
                 )
             }
         };
+        self.last_visible_ids = visible_ids.clone();
 
         let is_empty = match &items {
             ManageItems::Grid(cards) => cards.is_empty(),
@@ -3102,20 +5476,55 @@ impl Render for ManageView {
         } else {
             match items {
                 ManageItems::Grid(cards) => {
-                    let mut col = div().w_full().flex().flex_col().gap(px(14.));
+                    let cols = grid_cols;
+                    let weak_measure = cx.entity().downgrade();
+                    let prev_measured = self.measured_grid_width;
+                    let mut col = div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(GRID_CARD_GAP_PX))
+                        .on_children_prepainted(move |bounds, window, cx| {
+                            if let Some(first_row) = bounds.first() {
+                                let measured = f32::from(first_row.size.width);
+                                if measured > 120.0 && (measured - prev_measured).abs() > 1.0 {
+                                    let weak = weak_measure.clone();
+                                    window.defer(cx, move |_, cx| {
+                                        let _ = weak.update(cx, |view, cx| {
+                                            if (view.measured_grid_width - measured).abs() > 1.0 {
+                                                view.measured_grid_width = measured;
+                                                cx.notify();
+                                            }
+                                        });
+                                    });
+                                }
+                            }
+                        });
                     let mut iter = cards.into_iter();
-                    while let Some(left) = iter.next() {
-                        let right = iter.next();
-                        let row = div()
+                    loop {
+                        let mut row_cards = Vec::with_capacity(cols);
+                        for _ in 0..cols {
+                            if let Some(card) = iter.next() {
+                                row_cards.push(card);
+                            } else {
+                                break;
+                            }
+                        }
+                        if row_cards.is_empty() {
+                            break;
+                        }
+                        let missing = cols - row_cards.len();
+                        let mut row = div()
                             .w_full()
                             .flex()
                             .items_stretch()
-                            .gap(px(14.))
-                            .child(div().flex_1().min_w_0().child(left))
-                            .child(match right {
-                                Some(card) => div().flex_1().min_w_0().child(card),
-                                None => div().flex_1().min_w_0(),
-                            });
+                            .gap(px(GRID_CARD_GAP_PX));
+                        for card in row_cards {
+                            row = row.child(div().flex_1().min_w_0().child(card));
+                        }
+                        for _ in 0..missing {
+                            row = row.child(div().flex_1().min_w_0());
+                        }
                         col = col.child(row);
                     }
                     col.into_any_element()
@@ -3209,6 +5618,13 @@ impl Render for ManageView {
         let show_sound_stale_banner =
             self.category == ManageCategory::Sounds && snap.sounds.stale_count > 0;
         let stale_sound_count = snap.sounds.stale_count;
+        let secondary_filter_strip =
+            self.render_secondary_filter_strip(&available_tags, window, cx);
+        let bottom_pad = if self.multi_select_mode && supports_multi_select(self.category) {
+            px(88.)
+        } else {
+            px(28.)
+        };
         let scroll_body = div()
             .id("manage-cards-scroll")
             .size_full()
@@ -3221,10 +5637,10 @@ impl Render for ManageView {
                     .mx_auto()
                     .px(px(28.))
                     .pt(px(14.))
-                    .pb(px(28.))
+                    .pb(bottom_pad)
                     .flex()
                     .flex_col()
-                    .gap(px(16.))
+                    .gap(px(14.))
                     .child(self.render_filter_bar(
                         has_game_dir,
                         total_in_cat,
@@ -3232,6 +5648,7 @@ impl Render for ManageView {
                         window,
                         cx,
                     ))
+                    .when_some(secondary_filter_strip, |col, strip| col.child(strip))
                     .when(show_sound_stale_banner, |col| {
                         col.child(
                             Banner::new(
@@ -3249,6 +5666,8 @@ impl Render for ManageView {
                     .child(content_area),
             );
 
+        let shared_meta_callbacks = self.make_detail_meta_callbacks(cx);
+
         let sight_detail_locked = game_running
             && self.sight_detail_session.as_ref().is_some_and(|sess| {
                 active_snap
@@ -3257,6 +5676,15 @@ impl Render for ManageView {
                     .iter()
                     .any(|item| item.enabled && item.record.id == sess.sight_id)
             });
+        let sight_meta_state = self.sight_detail_session.as_ref().and_then(|sess| {
+            self.build_detail_meta_state(
+                &snap,
+                ModKind::Sight,
+                &sess.sight_id,
+                is_read_only,
+                sight_detail_locked,
+            )
+        });
 
         let weak_detail = cx.entity().downgrade();
         let detail_reveal_cb = Rc::clone(&self.callbacks.on_reveal_mod);
@@ -3265,6 +5693,45 @@ impl Render for ManageView {
             .as_ref()
             .map(|s| s.sight_id.clone());
         let sight_detail_callbacks = SightDetailCallbacks {
+            meta: shared_meta_callbacks.clone(),
+            on_preview_mode_change: {
+                let weak = weak_detail.clone();
+                Rc::new(move |mode, _, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        if let Some(sess) = view.sight_detail_session.as_mut() {
+                            sess.preview_mode = mode;
+                            cx.notify();
+                        }
+                    });
+                })
+            },
+            on_canvas_state_change: {
+                let weak = weak_detail.clone();
+                Rc::new(move |next_state, window, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        view.update_sight_canvas_state(next_state, window, cx);
+                    });
+                })
+            },
+            on_open_reticle_lightbox: {
+                let weak = weak_detail.clone();
+                Rc::new(move |window, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        view.open_sight_reticle_lightbox(window, cx);
+                    });
+                })
+            },
+            on_toggle_show_all_targets: {
+                let weak = weak_detail.clone();
+                Rc::new(move |_, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        if let Some(sess) = view.sight_detail_session.as_mut() {
+                            sess.show_all_applied_targets = !sess.show_all_applied_targets;
+                            cx.notify();
+                        }
+                    });
+                })
+            },
             on_rename: {
                 let weak = weak_detail.clone();
                 Rc::new(move |window, cx| {
@@ -3323,6 +5790,10 @@ impl Render for ManageView {
                 Rc::new(move |window, cx| {
                     let _ = weak.update(cx, |view, cx| {
                         view.sight_detail_session = None;
+                        view.detail_url_editing = false;
+                        view.lightbox_preview = None;
+                        view.sight_reticle_lightbox_open = false;
+                        view.sight_geometry_req_gen = view.sight_geometry_req_gen.wrapping_add(1);
                         view.sight_detail_sheet
                             .update(cx, |d, cx| d.close(window, cx));
                         cx.notify();
@@ -3339,6 +5810,11 @@ impl Render for ManageView {
                             .is_some_and(|s| !s.saving && !s.renaming)
                         {
                             view.sight_detail_session = None;
+                            view.detail_url_editing = false;
+                            view.lightbox_preview = None;
+                            view.sight_reticle_lightbox_open = false;
+                            view.sight_geometry_req_gen =
+                                view.sight_geometry_req_gen.wrapping_add(1);
                             cx.notify();
                         }
                     });
@@ -3349,10 +5825,13 @@ impl Render for ManageView {
         let sight_detail_sheet = render_sight_detail_sheet(
             &self.sight_detail_sheet,
             self.sight_detail_session.as_ref(),
+            sight_meta_state.as_ref(),
             &ov.vehicle_names,
             sight_detail_locked,
             &self.detail_rename_input,
             &self.sight_detail_search_input,
+            &self.detail_tag_input,
+            &self.detail_url_input,
             &self.sight_detail_scroll,
             sight_detail_callbacks,
             window,
@@ -3367,9 +5846,19 @@ impl Render for ManageView {
                     .iter()
                     .any(|item| item.enabled && item.record.id == sess.skin_id)
             });
+        let skin_meta_state = self.skin_detail_session.as_ref().and_then(|sess| {
+            self.build_detail_meta_state(
+                &snap,
+                ModKind::Skin,
+                &sess.skin_id,
+                is_read_only,
+                skin_detail_locked,
+            )
+        });
         let skin_reveal_cb = Rc::clone(&self.callbacks.on_reveal_mod);
         let detail_skin_id = self.skin_detail_session.as_ref().map(|s| s.skin_id.clone());
         let skin_detail_callbacks = SkinDetailCallbacks {
+            meta: shared_meta_callbacks.clone(),
             on_rename: {
                 let weak = weak_detail.clone();
                 Rc::new(move |window, cx| {
@@ -3382,6 +5871,18 @@ impl Render for ManageView {
                     let _ = weak.update(cx, |view, cx| view.fix_skin_detail_extensions(window, cx));
                 })
             },
+            on_filter_vehicle: {
+                let weak = weak_detail.clone();
+                Rc::new(move |vehicle_label, window, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        view.close_all_detail_sheets(window, cx);
+                        view.category = ManageCategory::Skins;
+                        view.vehicle_filter = Some(vehicle_label);
+                        view.scroll.set_offset(gpui::Point::default());
+                        cx.notify();
+                    });
+                })
+            },
             on_reveal: Rc::new(move |window, cx| {
                 if let Some(id) = detail_skin_id.clone() {
                     skin_reveal_cb(ModKind::Skin, id, window, cx);
@@ -3392,6 +5893,8 @@ impl Render for ManageView {
                 Rc::new(move |window, cx| {
                     let _ = weak.update(cx, |view, cx| {
                         view.skin_detail_session = None;
+                        view.detail_url_editing = false;
+                        view.lightbox_preview = None;
                         view.skin_detail_sheet
                             .update(cx, |d, cx| d.close(window, cx));
                         cx.notify();
@@ -3408,6 +5911,8 @@ impl Render for ManageView {
                             .is_some_and(|s| !s.saving && !s.renaming)
                         {
                             view.skin_detail_session = None;
+                            view.detail_url_editing = false;
+                            view.lightbox_preview = None;
                             cx.notify();
                         }
                     });
@@ -3417,20 +5922,41 @@ impl Render for ManageView {
         let skin_detail_sheet = render_skin_detail_sheet(
             &self.skin_detail_sheet,
             self.skin_detail_session.as_ref(),
+            skin_meta_state.as_ref(),
             skin_detail_locked,
             &self.detail_rename_input,
+            &self.detail_tag_input,
+            &self.detail_url_input,
             &self.skin_detail_scroll,
             skin_detail_callbacks,
             window,
             cx,
         );
 
+        let sound_detail_locked = game_running
+            && self.sound_detail_session.as_ref().is_some_and(|sess| {
+                active_snap
+                    .sounds
+                    .items
+                    .iter()
+                    .any(|item| item.enabled && item.record.id == sess.sound_id)
+            });
+        let sound_meta_state = self.sound_detail_session.as_ref().and_then(|sess| {
+            self.build_detail_meta_state(
+                &snap,
+                ModKind::Sound,
+                &sess.sound_id,
+                is_read_only,
+                sound_detail_locked,
+            )
+        });
         let sound_reveal_cb = Rc::clone(&self.callbacks.on_reveal_mod);
         let detail_sound_id = self
             .sound_detail_session
             .as_ref()
             .map(|s| s.sound_id.clone());
         let sound_detail_callbacks = SoundDetailCallbacks {
+            meta: shared_meta_callbacks.clone(),
             on_rename: {
                 let weak = weak_detail.clone();
                 Rc::new(move |window, cx| {
@@ -3442,6 +5968,14 @@ impl Render for ManageView {
                 Rc::new(move |bank, disabled, window, cx| {
                     let _ = weak.update(cx, |view, cx| {
                         view.toggle_sound_detail_bank(bank, disabled, window, cx);
+                    });
+                })
+            },
+            on_toggle_domain: {
+                let weak = weak_detail.clone();
+                Rc::new(move |domain, disabled, window, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        view.toggle_sound_detail_domain(domain, disabled, window, cx);
                     });
                 })
             },
@@ -3461,6 +5995,8 @@ impl Render for ManageView {
                 Rc::new(move |window, cx| {
                     let _ = weak.update(cx, |view, cx| {
                         view.sound_detail_session = None;
+                        view.detail_url_editing = false;
+                        view.lightbox_preview = None;
                         view.sound_detail_sheet
                             .update(cx, |d, cx| d.close(window, cx));
                         cx.notify();
@@ -3477,6 +6013,8 @@ impl Render for ManageView {
                             .is_some_and(|s| !s.saving && !s.renaming)
                         {
                             view.sound_detail_session = None;
+                            view.detail_url_editing = false;
+                            view.lightbox_preview = None;
                             cx.notify();
                         }
                     });
@@ -3486,11 +6024,14 @@ impl Render for ManageView {
         let sound_detail_sheet = render_sound_detail_sheet(
             &self.sound_detail_sheet,
             self.sound_detail_session.as_ref(),
+            sound_meta_state.as_ref(),
             &snap.sounds,
             ov.game_version.as_deref(),
             is_read_only,
             false,
             &self.detail_rename_input,
+            &self.detail_tag_input,
+            &self.detail_url_input,
             &self.sound_detail_scroll,
             sound_detail_callbacks,
             window,
@@ -3515,12 +6056,39 @@ impl Render for ManageView {
             cx,
         );
 
+        let resource_detail_locked = game_running
+            && self
+                .resource_detail_session
+                .as_ref()
+                .is_some_and(|sess| match sess.mod_kind() {
+                    ModKind::Hangar => active_snap
+                        .hangars
+                        .items
+                        .iter()
+                        .any(|i| i.enabled && i.record.id == sess.mod_id),
+                    ModKind::Mission => active_snap
+                        .missions
+                        .items
+                        .iter()
+                        .any(|i| i.enabled && i.record.id == sess.mod_id),
+                    _ => false,
+                });
+        let resource_meta_state = self.resource_detail_session.as_ref().and_then(|sess| {
+            self.build_detail_meta_state(
+                &snap,
+                sess.mod_kind(),
+                &sess.mod_id,
+                is_read_only,
+                resource_detail_locked,
+            )
+        });
         let resource_reveal_cb = Rc::clone(&self.callbacks.on_reveal_mod);
         let detail_resource_ref = self
             .resource_detail_session
             .as_ref()
             .map(|s| (s.mod_kind(), s.mod_id.clone()));
         let resource_detail_callbacks = ResourceDetailCallbacks {
+            meta: shared_meta_callbacks,
             on_rename: {
                 let weak = weak_detail.clone();
                 Rc::new(move |window, cx| {
@@ -3537,6 +6105,8 @@ impl Render for ManageView {
                 Rc::new(move |window, cx| {
                     let _ = weak.update(cx, |view, cx| {
                         view.resource_detail_session = None;
+                        view.detail_url_editing = false;
+                        view.lightbox_preview = None;
                         view.resource_detail_sheet
                             .update(cx, |d, cx| d.close(window, cx));
                         cx.notify();
@@ -3544,7 +6114,7 @@ impl Render for ManageView {
                 })
             },
             on_closed: {
-                let weak = weak_detail;
+                let weak = weak_detail.clone();
                 Rc::new(move |_, _, cx| {
                     let _ = weak.update(cx, |view, cx| {
                         if view
@@ -3553,6 +6123,8 @@ impl Render for ManageView {
                             .is_some_and(|s| !s.saving)
                         {
                             view.resource_detail_session = None;
+                            view.detail_url_editing = false;
+                            view.lightbox_preview = None;
                             cx.notify();
                         }
                     });
@@ -3562,20 +6134,127 @@ impl Render for ManageView {
         let resource_detail_sheet = render_resource_detail_sheet(
             &self.resource_detail_sheet,
             self.resource_detail_session.as_ref(),
+            resource_meta_state.as_ref(),
             false,
             &self.detail_rename_input,
+            &self.detail_tag_input,
+            &self.detail_url_input,
             &self.resource_detail_scroll,
             resource_detail_callbacks,
             window,
             cx,
         );
 
+        let batch_bar =
+            (self.multi_select_mode && supports_multi_select(self.category)).then(|| {
+                self.render_batch_action_bar(
+                    &visible_ids,
+                    is_read_only,
+                    any_selected_delete_locked,
+                    window,
+                    cx,
+                )
+            });
+        let batch_delete_dialog = self.render_batch_delete_dialog(cx);
+
+        let lightbox_overlay = self.lightbox_preview.as_ref().map(|(source, dims)| {
+            let mut props = PreviewLightboxProps::new("manage-preview", source);
+            props.dimensions = *dims;
+            props.focus_handle = Some(&self.lightbox_focus);
+            props.scroll = Some(&self.lightbox_scroll);
+            props.labels = localized_preview_labels();
+            let weak_lb = weak_detail.clone();
+            render_preview_lightbox(
+                props,
+                Rc::new(move |window, cx| {
+                    let _ = weak_lb.update(cx, |view, cx| view.close_lightbox(window, cx));
+                }),
+                window,
+                cx,
+            )
+        });
+        let sight_reticle_lightbox_overlay = if self.sight_reticle_lightbox_open {
+            self.sight_detail_session.as_ref().map(|sess| {
+                let mut lb_props = SightLightboxProps::new(
+                    "manage-sight-reticle",
+                    sess.canvas_content(),
+                    sess.canvas_state,
+                    &sess.blk_files,
+                );
+                lb_props.focus_handle = Some(&self.lightbox_focus);
+                lb_props.labels = localized_sight_canvas_labels();
+                let weak_state = weak_detail.clone();
+                let weak_close = weak_detail.clone();
+                render_sight_lightbox(
+                    lb_props,
+                    Some(Rc::new(move |next_state, window, cx| {
+                        let _ = weak_state.update(cx, |view, cx| {
+                            view.update_sight_canvas_state(next_state, window, cx);
+                        });
+                    })),
+                    Rc::new(move |window, cx| {
+                        let _ = weak_close.update(cx, |view, cx| view.close_lightbox(window, cx));
+                    }),
+                    window,
+                    cx,
+                )
+            })
+        } else {
+            None
+        };
+
         div()
+            .id("manage-view-root")
+            .track_focus(&self.focus_handle)
             .size_full()
             .relative()
             .flex()
             .flex_col()
             .min_h_0()
+            .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
+                let key = event.keystroke.key.as_str();
+                let mods = &event.keystroke.modifiers;
+                if key == "escape"
+                    && (view.lightbox_preview.is_some() || view.sight_reticle_lightbox_open)
+                {
+                    cx.stop_propagation();
+                    view.close_lightbox(window, cx);
+                    return;
+                }
+                if view.is_any_text_input_focused(window, cx) {
+                    return;
+                }
+                if mods.control
+                    && !mods.alt
+                    && !mods.shift
+                    && !mods.platform
+                    && key.eq_ignore_ascii_case("v")
+                    && view.active_detail_target().is_some()
+                {
+                    cx.stop_propagation();
+                    view.paste_active_detail_preview(window, cx);
+                    return;
+                }
+                if !mods.control
+                    && !mods.alt
+                    && !mods.platform
+                    && view.lightbox_preview.is_none()
+                    && !view.sight_reticle_lightbox_open
+                    && view.active_detail_target().is_some()
+                {
+                    match key {
+                        "left" => {
+                            cx.stop_propagation();
+                            view.step_active_detail(-1, window, cx);
+                        }
+                        "right" => {
+                            cx.stop_propagation();
+                            view.step_active_detail(1, window, cx);
+                        }
+                        _ => {}
+                    }
+                }
+            }))
             // Top bar: Left-aligned category switcher + Right-aligned Playset dropdown menu
             .child(top_bar)
             // Scrollable cards area with native interactive Material 3 scrollbar
@@ -3586,14 +6265,209 @@ impl Render for ManageView {
                     .min_h_0()
                     .w_full()
                     .child(scroll_body)
-                    .child(Scrollbar::vertical("manage-scrollbar", &self.scroll)),
+                    .child(Scrollbar::vertical("manage-scrollbar", &self.scroll))
+                    .when_some(batch_bar, |container, bar| container.child(bar)),
             )
             .child(sight_detail_sheet)
             .child(skin_detail_sheet)
             .child(sound_detail_sheet)
             .child(sound_effective_sheet)
             .child(resource_detail_sheet)
+            .child(batch_delete_dialog)
+            .when_some(lightbox_overlay, |root, lb| root.child(lb))
+            .when_some(sight_reticle_lightbox_overlay, |root, lb| root.child(lb))
     }
+}
+
+fn format_sight_card_info(
+    rec: &SightRecord,
+    vehicle_names: &BTreeMap<String, String>,
+) -> (Option<String>, bool) {
+    let label_for = |target: &str| {
+        if target.eq_ignore_ascii_case("all_tanks") {
+            rust_i18n::t!("manage.sight_scope_all").into_owned()
+        } else {
+            localized_vehicle_name(vehicle_names, target)
+        }
+    };
+
+    if rec.has_usersights_structure {
+        let targets: Vec<String> = if let Some(selected) = &rec.selected_targets {
+            selected.clone()
+        } else {
+            let mut dirs = BTreeSet::new();
+            for blk in &rec.blk_files {
+                if let Some((first, _)) = blk.split_once('/')
+                    && !first.is_empty()
+                {
+                    dirs.insert(first.to_owned());
+                }
+            }
+            dirs.into_iter().collect()
+        };
+        if !targets.is_empty() {
+            let labels: Vec<String> = targets.iter().map(|t| label_for(t)).collect();
+            return (Some(labels.join(" · ")), false);
+        }
+    } else {
+        match &rec.scope {
+            SightScope::AllTanks => {
+                return (
+                    Some(rust_i18n::t!("manage.sight_scope_all").into_owned()),
+                    false,
+                );
+            }
+            SightScope::Vehicles(vs) if !vs.is_empty() => {
+                let labels: Vec<String> = vs.iter().map(|v| label_for(v)).collect();
+                return (Some(labels.join(" · ")), false);
+            }
+            SightScope::Vehicles(_) => {}
+        }
+    }
+
+    match rec.blk_files.first() {
+        Some(blk) => (Some(blk.clone()), true),
+        None => (None, false),
+    }
+}
+
+struct ModMetaLookup {
+    display_name: String,
+    enabled: bool,
+    favorite: bool,
+    tags: Vec<String>,
+    source_url: Option<String>,
+    preview_path: Option<PathBuf>,
+    preview_dimensions: Option<[u32; 2]>,
+}
+
+fn find_mod_meta(snap: &AppSnapshot, kind: ModKind, mod_id: &str) -> Option<ModMetaLookup> {
+    match kind {
+        ModKind::Skin => snap
+            .skins
+            .items
+            .iter()
+            .find(|i| i.record.id == mod_id)
+            .map(|i| ModMetaLookup {
+                display_name: i.record.display_name.clone(),
+                enabled: i.enabled,
+                favorite: i.record.favorite,
+                tags: i.record.tags.clone(),
+                source_url: i.record.source_url.clone(),
+                preview_path: i.preview_path.clone(),
+                preview_dimensions: i.preview_dimensions,
+            }),
+        ModKind::Sound => snap
+            .sounds
+            .items
+            .iter()
+            .find(|i| i.record.id == mod_id)
+            .map(|i| ModMetaLookup {
+                display_name: i.record.display_name.clone(),
+                enabled: i.enabled,
+                favorite: i.record.favorite,
+                tags: i.record.tags.clone(),
+                source_url: i.record.source_url.clone(),
+                preview_path: i.preview_path.clone(),
+                preview_dimensions: i.preview_dimensions,
+            }),
+        ModKind::Sight => snap
+            .sights
+            .items
+            .iter()
+            .find(|i| i.record.id == mod_id)
+            .map(|i| ModMetaLookup {
+                display_name: i.record.display_name.clone(),
+                enabled: i.enabled,
+                favorite: i.record.favorite,
+                tags: i.record.tags.clone(),
+                source_url: i.record.source_url.clone(),
+                preview_path: i.preview_path.clone(),
+                preview_dimensions: i.preview_dimensions,
+            }),
+        ModKind::Hangar => snap
+            .hangars
+            .items
+            .iter()
+            .find(|i| i.record.id == mod_id)
+            .map(|i| ModMetaLookup {
+                display_name: i.record.display_name.clone(),
+                enabled: i.enabled,
+                favorite: i.record.favorite,
+                tags: i.record.tags.clone(),
+                source_url: i.record.source_url.clone(),
+                preview_path: i.preview_path.clone(),
+                preview_dimensions: i.preview_dimensions,
+            }),
+        ModKind::Mission => snap
+            .missions
+            .items
+            .iter()
+            .find(|i| i.record.id == mod_id)
+            .map(|i| ModMetaLookup {
+                display_name: i.record.display_name.clone(),
+                enabled: i.enabled,
+                favorite: i.record.favorite,
+                tags: i.record.tags.clone(),
+                source_url: i.record.source_url.clone(),
+                preview_path: i.preview_path.clone(),
+                preview_dimensions: i.preview_dimensions,
+            }),
+        ModKind::Localization => None,
+    }
+}
+
+fn collect_unique_tags<'a>(iter: impl Iterator<Item = &'a String>) -> Vec<String> {
+    let mut by_lower: BTreeMap<String, String> = BTreeMap::new();
+    for tag in iter {
+        let trimmed = tag.trim();
+        if !trimmed.is_empty() {
+            by_lower
+                .entry(trimmed.to_lowercase())
+                .or_insert_with(|| trimmed.to_owned());
+        }
+    }
+    by_lower.into_values().collect()
+}
+
+fn sort_records<'a, T>(
+    items: &mut [&'a T],
+    order: SortOrder,
+    key: impl Fn(&'a T) -> (u64, &'a str, u64),
+) {
+    items.sort_by(|a, b| {
+        let (imp_a, name_a, size_a) = key(a);
+        let (imp_b, name_b, size_b) = key(b);
+        match order {
+            SortOrder::ImportedDesc => imp_b
+                .cmp(&imp_a)
+                .then_with(|| name_a.to_lowercase().cmp(&name_b.to_lowercase())),
+            SortOrder::NameAsc => name_a
+                .to_lowercase()
+                .cmp(&name_b.to_lowercase())
+                .then_with(|| imp_b.cmp(&imp_a)),
+            SortOrder::SizeDesc => size_b
+                .cmp(&size_a)
+                .then_with(|| name_a.to_lowercase().cmp(&name_b.to_lowercase())),
+        }
+    });
+}
+
+fn compute_grid_metrics(measured_width: f32, viewport_width: f32) -> (usize, f32) {
+    let container_w = if measured_width > 120.0 {
+        measured_width
+    } else {
+        (viewport_width - 252.0).clamp(480.0, 1064.0)
+    };
+    let cols = if container_w >= GRID_THREE_COL_MIN_CONTAINER_WIDTH_PX {
+        3usize
+    } else {
+        2usize
+    };
+    let card_w = ((container_w - GRID_CARD_GAP_PX * (cols - 1) as f32) / cols as f32)
+        .max(GRID_CARD_MIN_WIDTH_PX);
+    let preview_h = (card_w * 5.0 / 4.0).round();
+    (cols, preview_h)
 }
 
 fn card_container_color(enabled: bool, window: &Window, cx: &App) -> gpui::Hsla {

@@ -1,12 +1,15 @@
 //! Docked Material 3 Sight Detail `SideSheet` (`SheetEdge::End`, `SheetMode::Modal`,
 //! `SheetPlacement::Docked`) scoped to [`crate::features::manage::ManageView`].
 //!
-//! Unified search-dropdown + clickable capsule target selector for both structured
-//! `UserSights/<target>/` packs and bare `.blk` sights:
-//! - Fuzzy search across supported targets (matching both localized `units.csv` names and raw IDs)
-//! - Dropdown shows ONLY supported vehicles using their localized display names; clicking applies immediately
-//! - Currently applied targets render below as clickable capsules (localized names); clicking removes immediately
-//! - Zero file list clutter.
+//! Features:
+//! - Shared prev/next navigation, favorite star, and inline enable toggle
+//! - Top connected segmented switcher (`Preview` / `Sight`) switching cleanly between the uniform
+//!   `4:5` (`384×480px`) Cover Image (`render_preview_pane`) and the live GPU vector Reticle
+//!   Preview (`render_sight_canvas` with full-window Reticle Lightbox and always-visible
+//!   multi-`.blk` switcher across `Loading`, `Ready`, and `Error` states)
+//! - Unified search-dropdown + bounded clickable capsule target selector for both structured
+//!   `UserSights/<target>/` packs and bare `.blk` sights
+//! - Custom tags & optional source URL metadata
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
@@ -22,8 +25,17 @@ use gpui_material::{
     SheetEdge, SheetMode, SheetPlacement, Text, TextField, TextFieldState,
 };
 use gpui_material_symbols::Symbol;
-use wingman_core::{SightDetails, SightRecord, SightScope};
+use wingman_core::{SightDetails, SightGeometry, SightRecord, SightScope};
 
+use crate::components::detail_meta::{
+    DetailMetaCallbacks, DetailMetaState, localized_sight_canvas_labels,
+    render_compact_mode_switcher, render_detail_footer, render_detail_header_bar,
+    render_detail_preview_pane, render_detail_tags_and_source,
+};
+use crate::components::sight_canvas::{
+    SIGHT_CANVAS_HEIGHT_PX, SightCanvasContent, SightCanvasProps, SightCanvasState,
+    SightCanvasStateChangeFn, render_sight_canvas,
+};
 use crate::components::{
     DETAIL_RENAME_ROW_HEIGHT_PX, TOOLBAR_CONTROL_HEIGHT_PX, render_toolbar_search_field, tonal_pill,
 };
@@ -33,6 +45,17 @@ use crate::theme::role_color;
 
 /// Maximum dropdown search suggestions rendered simultaneously below the search input.
 const MAX_DROPDOWN_RESULTS: usize = 12;
+/// Maximum applied target capsules rendered before collapsing behind a `+N more` expand button.
+const MAX_COLLAPSED_APPLIED_TARGETS: usize = 24;
+
+/// Active preview tab inside the Sight Detail `SideSheet` (`Preview` / `Sight`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SightPreviewMode {
+    /// Uniform `4:5` (`384×480px`) cover image preview (or compact `40px` add-cover strip).
+    Preview,
+    /// Native GPUI Canvas reticle preview (`260px` optics frame + multi-`.blk` switcher + Lightbox).
+    Reticle,
+}
 
 /// Active Sight Detail inspection/edit session owned locally by `ManageView`.
 #[derive(Debug, Clone)]
@@ -43,6 +66,21 @@ pub struct SightDetailSession {
     pub display_name: String,
     /// Current on-disk byte size of the managed sight directory.
     pub byte_size: u64,
+    /// Available `.blk` relative paths inside the managed sight for multi-`.blk` reticle preview.
+    pub blk_files: Vec<String>,
+    /// Active top segmented preview tab (`Preview` when a cover exists, `Reticle` otherwise).
+    pub preview_mode: SightPreviewMode,
+    /// Interactive optics state (day/night backdrop, illumination, selected `.blk` index).
+    pub canvas_state: SightCanvasState,
+    /// Lazily loaded [`SightGeometry`] for the currently selected `.blk` file.
+    pub geometry: Option<SightGeometry>,
+    /// `true` while [`SightGeometry`] is being parsed on a background thread.
+    pub geometry_loading: bool,
+    /// `true` only after an uncached parse exceeds the `180ms` debounce threshold, suppressing
+    /// `"Loading..."` flicker on normal ~2–10ms local `.blk` parses.
+    pub show_loading_indicator: bool,
+    /// Optional concise parse error message when the selected `.blk` cannot be rendered.
+    pub geometry_error: Option<SharedString>,
     /// Authoritative on-disk layout, supported target directories, and `matchExpClass` state.
     pub details: SightDetails,
     /// Currently applied target IDs:
@@ -50,6 +88,8 @@ pub struct SightDetailSession {
     ///   are applied; `Some(list)` means only those subdirectories are applied.
     /// - For bare `.blk` sights: always `Some(list)` (e.g. `["all_tanks"]`, `["us_m4a3_75"]`, or `[]`).
     pub applied_targets: Option<Vec<String>>,
+    /// `true` when the user expanded an applied-target list longer than `24` vehicles.
+    pub show_all_applied_targets: bool,
     /// `true` while a display-name rename is running in the background.
     pub renaming: bool,
     /// `true` while a target update or `matchExpClass` patch is running in the background.
@@ -57,7 +97,35 @@ pub struct SightDetailSession {
 }
 
 impl SightDetailSession {
-    /// Builds a detail session from a [`SightRecord`] and its freshly inspected [`SightDetails`].
+    /// Builds an immediate optimistic session directly from an in-memory [`SightRecord`] so the
+    /// `SideSheet` opens instantaneously on click with zero synchronous disk I/O.
+    pub fn from_record_optimistic(record: &SightRecord) -> Self {
+        let target_dirs = if record.has_usersights_structure {
+            let mut dirs = BTreeSet::new();
+            for blk in &record.blk_files {
+                if let Some((first, _)) = blk.split_once('/')
+                    && !first.is_empty()
+                {
+                    dirs.insert(first.to_owned());
+                }
+            }
+            dirs.into_iter().collect()
+        } else {
+            match &record.scope {
+                SightScope::AllTanks => vec!["all_tanks".to_owned()],
+                SightScope::Vehicles(vs) => vs.clone(),
+            }
+        };
+        let details = SightDetails {
+            has_subdir_layout: record.has_usersights_structure,
+            target_dirs,
+            blk_files: record.blk_files.clone(),
+            missing_match_exp_class_count: 0,
+        };
+        Self::from_record(record, details)
+    }
+
+    /// Builds a detail session from a [`SightRecord`] and its inspected [`SightDetails`].
     pub fn from_record(record: &SightRecord, details: SightDetails) -> Self {
         let applied_targets = if details.has_subdir_layout {
             record.selected_targets.clone()
@@ -69,14 +137,68 @@ impl SightDetailSession {
             Some(list)
         };
 
+        let blk_files = if !details.blk_files.is_empty() {
+            details.blk_files.clone()
+        } else {
+            record.blk_files.clone()
+        };
+
+        let preview_mode = if record.preview_image.is_some() {
+            SightPreviewMode::Preview
+        } else {
+            SightPreviewMode::Reticle
+        };
+
         Self {
             sight_id: record.id.clone(),
             display_name: record.display_name.clone(),
             byte_size: record.byte_size,
+            blk_files,
+            preview_mode,
+            canvas_state: SightCanvasState::default(),
+            geometry: None,
+            geometry_loading: true,
+            show_loading_indicator: false,
+            geometry_error: None,
             details,
             applied_targets,
+            show_all_applied_targets: false,
             renaming: false,
             saving: false,
+        }
+    }
+
+    /// Updates this session in place once async `inspect_sight` completes.
+    pub fn apply_inspected_details(&mut self, details: SightDetails) {
+        if !details.blk_files.is_empty() {
+            self.blk_files = details.blk_files.clone();
+            if self.canvas_state.selected_blk_idx >= self.blk_files.len() {
+                self.canvas_state.selected_blk_idx = 0;
+            }
+        }
+        self.details = details;
+    }
+
+    /// Returns the active [`SightCanvasContent`] for both the docked canvas and Reticle Lightbox.
+    ///
+    /// Keeps previously rendered [`SightGeometry`] visible during `.blk` switches
+    /// (stale-while-revalidate) and suppresses the loading indicator during the first `180ms`
+    /// (`SightCanvasContent::Pending`) so fast parses never flash `"Loading..."`.
+    pub fn canvas_content(&self) -> SightCanvasContent<'_> {
+        if let Some(geom) = self.geometry.as_ref() {
+            SightCanvasContent::Ready(geom)
+        } else if self.geometry_loading {
+            if self.show_loading_indicator {
+                SightCanvasContent::Loading
+            } else {
+                SightCanvasContent::Pending
+            }
+        } else {
+            SightCanvasContent::Error(self.geometry_error.clone().unwrap_or_else(|| {
+                rust_i18n::t!("detail_ux.sight_canvas_empty")
+                    .into_owned()
+                    .into()
+            }))
         }
     }
 
@@ -97,9 +219,22 @@ pub type DetailTargetFn = Rc<dyn Fn(String, &mut Window, &mut App)>;
 /// Callback invoked when the detail sheet closes.
 pub type DetailClosedFn = Rc<dyn Fn(DialogCloseReason, &mut Window, &mut App)>;
 
+/// Callback invoked when switching the Sight Detail preview tab (`Preview` / `Sight`).
+pub type SightPreviewModeFn = Rc<dyn Fn(SightPreviewMode, &mut Window, &mut App)>;
+
 /// Callbacks wired from `ManageView` into the Sight Detail `SideSheet`.
 #[derive(Clone)]
 pub struct SightDetailCallbacks {
+    /// Shared metadata, navigation, cover preview, tags, and source URL callbacks.
+    pub meta: DetailMetaCallbacks,
+    /// Switches between the `Preview` cover tab and the `Sight` reticle canvas tab.
+    pub on_preview_mode_change: SightPreviewModeFn,
+    /// Updates day/night backdrop, illumination, or selected `.blk` index in `SightCanvasState`.
+    pub on_canvas_state_change: SightCanvasStateChangeFn,
+    /// Opens the full-window Reticle Lightbox for the currently loaded reticle preview.
+    pub on_open_reticle_lightbox: DetailActionFn,
+    /// Toggles expanding/collapsing applied target capsules when more than 24 targets exist.
+    pub on_toggle_show_all_targets: DetailActionFn,
     /// Commits the edited display name for the sight.
     pub on_rename: DetailActionFn,
     /// Immediately applies a supported target selected from the search dropdown.
@@ -125,22 +260,28 @@ pub struct SightDetailCallbacks {
 pub fn render_sight_detail_sheet(
     sheet_state: &Entity<DialogState>,
     session: Option<&SightDetailSession>,
+    meta: Option<&DetailMetaState>,
     vehicle_names: &BTreeMap<String, String>,
     is_locked: bool,
     rename_input: &Entity<TextFieldState>,
     search_input: &Entity<TextFieldState>,
+    tag_input: &Entity<TextFieldState>,
+    url_input: &Entity<TextFieldState>,
     scroll: &ScrollHandle,
     callbacks: SightDetailCallbacks,
     window: &Window,
     cx: &App,
 ) -> Sheet {
-    let body = if let Some(sess) = session {
+    let body = if let (Some(sess), Some(meta_state)) = (session, meta) {
         render_body(
             sess,
+            meta_state,
             vehicle_names,
             is_locked,
             rename_input,
             search_input,
+            tag_input,
+            url_input,
             scroll,
             &callbacks,
             window,
@@ -151,35 +292,21 @@ pub fn render_sight_detail_sheet(
         div().into_any_element()
     };
 
-    let saving = session.is_some_and(|s| s.saving || s.renaming);
+    let saving = session.is_some_and(|s| s.saving || s.renaming)
+        || meta.is_some_and(|m| m.preview_busy || m.meta_busy);
     let on_reveal = Rc::clone(&callbacks.on_reveal);
+    let on_open_url = Rc::clone(&callbacks.meta.on_open_url);
     let on_close = Rc::clone(&callbacks.on_close);
     let on_closed = Rc::clone(&callbacks.on_closed);
 
-    let footer = div()
-        .w_full()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(10.))
-        .child(
-            Button::text(
-                "sight-detail-reveal",
-                rust_i18n::t!("manage.reveal_action").into_owned(),
-            )
-            .size(ControlSize::Small)
-            .leading_icon(symbol_icon(Symbol::FOLDER_OPEN))
-            .on_activate(move |window, cx| on_reveal(window, cx)),
-        )
-        .child(
-            Button::text(
-                "sight-detail-close",
-                rust_i18n::t!("material.close").into_owned(),
-            )
-            .size(ControlSize::Small)
-            .disabled(saving)
-            .on_activate(move |window, cx| on_close(window, cx)),
-        );
+    let footer = render_detail_footer(
+        "sight-detail",
+        meta.and_then(|m| m.source_url.as_deref()),
+        saving,
+        on_reveal,
+        on_open_url,
+        on_close,
+    );
 
     Sheet::new(
         "wingman-sight-detail-sheet",
@@ -190,8 +317,8 @@ pub fn render_sight_detail_sheet(
     .edge(SheetEdge::End)
     .mode(SheetMode::Modal)
     .placement(SheetPlacement::Docked)
-    .extent(px(450.))
-    .max_width(px(480.))
+    .extent(px(432.))
+    .max_width(px(448.))
     .show_close(true)
     .footer(footer)
     .on_closed(move |reason, window, cx| on_closed(reason, window, cx))
@@ -200,10 +327,13 @@ pub fn render_sight_detail_sheet(
 #[allow(clippy::too_many_arguments)]
 fn render_body(
     sess: &SightDetailSession,
+    meta: &DetailMetaState,
     vehicle_names: &BTreeMap<String, String>,
     is_locked: bool,
     rename_input: &Entity<TextFieldState>,
     search_input: &Entity<TextFieldState>,
+    tag_input: &Entity<TextFieldState>,
+    url_input: &Entity<TextFieldState>,
     scroll: &ScrollHandle,
     callbacks: &SightDetailCallbacks,
     window: &Window,
@@ -217,13 +347,64 @@ fn render_body(
         && draft_name != sess.display_name;
     let on_rename = Rc::clone(&callbacks.on_rename);
 
+    let on_select_preview = Rc::clone(&callbacks.on_preview_mode_change);
+    let on_select_reticle = Rc::clone(&callbacks.on_preview_mode_change);
+    let preview_switcher = render_compact_mode_switcher(
+        "sight-detail-preview-mode",
+        "sight-detail-preview-tab-preview",
+        rust_i18n::t!("detail_ux.sight_tab_preview").into_owned(),
+        "sight-detail-preview-tab-reticle",
+        rust_i18n::t!("detail_ux.sight_tab_reticle").into_owned(),
+        sess.preview_mode == SightPreviewMode::Reticle,
+        Rc::new(move |window, cx| on_select_preview(SightPreviewMode::Preview, window, cx)),
+        Rc::new(move |window, cx| on_select_reticle(SightPreviewMode::Reticle, window, cx)),
+        window,
+        cx,
+    );
+
+    let active_preview_el = match sess.preview_mode {
+        SightPreviewMode::Preview => render_detail_preview_pane(
+            "sight-detail-preview",
+            meta,
+            false,
+            &callbacks.meta,
+            window,
+            cx,
+        ),
+        SightPreviewMode::Reticle => {
+            let mut canvas_props = SightCanvasProps::with_content(
+                "sight-detail-canvas",
+                sess.canvas_content(),
+                sess.canvas_state,
+                &sess.blk_files,
+            );
+            canvas_props.height_px = SIGHT_CANVAS_HEIGHT_PX;
+            canvas_props.labels = localized_sight_canvas_labels();
+            canvas_props.on_open_lightbox = Some(Rc::clone(&callbacks.on_open_reticle_lightbox));
+            render_sight_canvas(
+                canvas_props,
+                Some(Rc::clone(&callbacks.on_canvas_state_change)),
+                window,
+                cx,
+            )
+        }
+    };
+
     let mut content = div()
         .w_full()
         .flex()
         .flex_col()
         .gap(px(14.))
-        .px(px(20.))
-        .py(px(12.));
+        .py(px(8.))
+        .child(render_detail_header_bar(
+            "sight-detail",
+            meta,
+            &callbacks.meta,
+            window,
+            cx,
+        ))
+        .child(preview_switcher)
+        .child(active_preview_el);
 
     // Header summary + inline rename card
     content = content.child(
@@ -345,7 +526,6 @@ fn render_body(
             }),
     );
 
-    // Search input (fixed-height pill search box, zero stretching when typing)
     target_section = target_section.child(render_toolbar_search_field(
         "sight-detail-target-search",
         "sight-detail-target-search-clear",
@@ -358,7 +538,6 @@ fn render_body(
         cx,
     ));
 
-    // Search-engine-style dropdown list directly under the search box when user types a query
     if has_query {
         let candidates = search_supported_targets(sess, vehicle_names, &query);
         let dropdown_bg = role_color(ColorRole::SurfaceContainerHigh, window, cx);
@@ -441,7 +620,7 @@ fn render_body(
         target_section = target_section.child(dropdown);
     }
 
-    // Currently applied targets rendered as clickable capsules (localized names ONLY; clicking removes!)
+    // Currently applied targets rendered as bounded clickable capsules
     let pill_bg = role_color(ColorRole::SecondaryContainer, window, cx);
     let pill_fg = role_color(ColorRole::OnSecondaryContainer, window, cx);
     let pill_hover_bg = role_color(ColorRole::ErrorContainer, window, cx);
@@ -482,8 +661,14 @@ fn render_body(
                 .into_any_element()
         }
         Some(list) if !list.is_empty() => {
+            let visible_count = if sess.show_all_applied_targets {
+                list.len()
+            } else {
+                list.len().min(MAX_COLLAPSED_APPLIED_TARGETS)
+            };
+            let hidden_count = list.len().saturating_sub(visible_count);
             let mut pills = div().w_full().flex().items_center().flex_wrap().gap(px(6.));
-            for target_id in list {
+            for target_id in &list[..visible_count] {
                 let display_name = localized_vehicle_name(vehicle_names, target_id);
                 let a11y = rust_i18n::t!(
                     "manage.sight_detail.remove_target_label",
@@ -504,6 +689,22 @@ fn render_body(
                     move |window, cx| on_remove(tid_remove.clone(), window, cx),
                 ));
             }
+            if hidden_count > 0
+                || (sess.show_all_applied_targets && list.len() > MAX_COLLAPSED_APPLIED_TARGETS)
+            {
+                let on_toggle_more = Rc::clone(&callbacks.on_toggle_show_all_targets);
+                let toggle_label = if hidden_count > 0 {
+                    rust_i18n::t!("detail_ux.sight_targets_show_more", count = hidden_count)
+                        .into_owned()
+                } else {
+                    rust_i18n::t!("detail_ux.sight_targets_show_less").into_owned()
+                };
+                pills = pills.child(
+                    Button::text("sight-targets-toggle-more", toggle_label)
+                        .size(ControlSize::ExtraSmall)
+                        .on_activate(move |window, cx| on_toggle_more(window, cx)),
+                );
+            }
             pills.into_any_element()
         }
         _ => Text::body_medium(rust_i18n::t!("manage.sight_detail.applied_empty").into_owned())
@@ -512,7 +713,17 @@ fn render_body(
     };
 
     target_section = target_section.child(applied_area);
-    content = content.child(target_section);
+    content = content
+        .child(target_section)
+        .child(render_detail_tags_and_source(
+            "sight-detail",
+            meta,
+            tag_input,
+            url_input,
+            &callbacks.meta,
+            window,
+            cx,
+        ));
 
     div()
         .relative()
@@ -562,8 +773,6 @@ fn render_removable_capsule(
         .child(symbol_icon(Symbol::CLOSE).size(px(14.)).color_override(fg))
 }
 
-/// Fuzzy-searches ONLY supported targets for `sess` against `query`, returning `(target_id, display_name)`
-/// ranked by relevance.
 fn search_supported_targets(
     sess: &SightDetailSession,
     vehicle_names: &BTreeMap<String, String>,
@@ -578,9 +787,6 @@ fn search_supported_targets(
         return Vec::new();
     }
 
-    // Already-selected targets are excluded from dropdown suggestions when in explicit list mode.
-    // (When a structured pack is in `applied_targets == None` ["all applied"], we keep all
-    // supported targets searchable so picking one narrows the pack cleanly.)
     let already_applied: BTreeSet<String> = sess
         .applied_targets
         .as_ref()
@@ -602,7 +808,6 @@ fn search_supported_targets(
             }
         }
     } else {
-        // Bare `.blk` sight: supports `all_tanks` + every vehicle in the player's local `units.csv`.
         if !already_applied.contains("all_tanks") {
             let all_label = rust_i18n::t!("import.sight_scope_all").into_owned();
             let all_lower = all_label.to_lowercase();
@@ -620,8 +825,6 @@ fn search_supported_targets(
             }
         }
 
-        // Fallback when `units.csv` has no matching entry (e.g. player hasn't generated `lang/`
-        // yet) and user typed a clean ASCII vehicle ID slug directly.
         if scored.is_empty() {
             let trimmed = query.trim();
             let is_clean_slug = !trimmed.is_empty()
@@ -646,8 +849,6 @@ fn search_supported_targets(
         .collect()
 }
 
-/// Returns a relevance rank (`0` = best) if every whitespace-separated token matches either
-/// `display_lower` or `id_lower`, or `None` if any token fails to match.
 fn fuzzy_match_rank(tokens: &[String], display_lower: &str, id_lower: &str) -> Option<u8> {
     if !tokens
         .iter()

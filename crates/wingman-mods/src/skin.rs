@@ -62,6 +62,33 @@ pub struct SkinDetails {
     pub total_replacements: usize,
 }
 
+impl SkinDetails {
+    /// Returns a concise human-readable resolution & compression format summary derived from the
+    /// primary (largest) `.dds` texture header (e.g. `"8K · BC7"`, `"4K · DXT5"`, `"2K · DXT1"`).
+    ///
+    /// Returns `None` when the skin contains no readable `.dds` textures.
+    #[must_use]
+    pub fn resolution_format_summary(&self) -> Option<String> {
+        let primary = self.dds_textures.first()?;
+        let max_dim = primary.width.max(primary.height);
+        if max_dim == 0 {
+            return Some(primary.format.clone());
+        }
+        let res = match max_dim {
+            8192.. => "8K".to_owned(),
+            4096..=8191 => "4K".to_owned(),
+            2048..=4095 => "2K".to_owned(),
+            1024..=2047 => "1K".to_owned(),
+            _ => format!("{}×{}", primary.width, primary.height),
+        };
+        if primary.format.trim().is_empty() {
+            Some(res)
+        } else {
+            Some(format!("{res} · {}", primary.format))
+        }
+    }
+}
+
 /// Result returned after losslessly repairing `.tga` ↔ `.dds` extension mismatches in skin `.blk`s.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkinFixReport {

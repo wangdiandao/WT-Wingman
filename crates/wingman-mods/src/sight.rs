@@ -3,8 +3,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use wingman_blk::{BlkKind, classify_blk_bytes, decode_blk_bytes, ensure_sight_match_exp_class};
-use wingman_config::{SightRecord, SightScope, atomic_write_raw};
+use wingman_blk::{
+    BlkKind, SightGeometry, classify_blk_bytes, decode_blk_bytes, ensure_sight_match_exp_class,
+    parse_sight_geometry_from_bytes,
+};
+use wingman_config::{SightRecord, SightScope, atomic_write_raw, validate_relative_path};
 
 use crate::error::ModsError;
 
@@ -187,6 +190,61 @@ pub fn patch_sight_dir_match_exp_class(sight_dir: &Path) -> Result<SightPatchRep
         patched_files,
         total_bytes,
     })
+}
+
+/// Loads and parses [`SightGeometry`] from a `.blk` file inside a managed [`SightRecord`].
+///
+/// When `blk_rel_path` is `None`, selects the first `.blk` file in `sight.blk_files` (falling
+/// back to scanning `sight.stored_path`). Returns `(resolved_rel_path, geometry)`.
+pub fn load_sight_geometry(
+    sight: &SightRecord,
+    blk_rel_path: Option<&str>,
+) -> Result<(String, SightGeometry), ModsError> {
+    if !sight.stored_path.is_dir() {
+        return Err(ModsError::NotFound(sight.stored_path.display().to_string()));
+    }
+
+    let resolved_rel =
+        if let Some(requested) = blk_rel_path.map(str::trim).filter(|s| !s.is_empty()) {
+            let clean = validate_relative_path(Path::new(requested))?;
+            clean
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/")
+        } else if let Some(first) = sight.blk_files.first() {
+            let clean = validate_relative_path(Path::new(first))?;
+            clean
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/")
+        } else {
+            let mut blks = Vec::new();
+            collect_blk_files(&sight.stored_path, &mut blks)?;
+            blks.sort();
+            let first = blks.first().ok_or_else(|| {
+                ModsError::NotFound(format!("no .blk sight files found in {}", sight.id))
+            })?;
+            let rel = first
+                .strip_prefix(&sight.stored_path)
+                .map_err(|_| ModsError::NotFound(first.display().to_string()))?;
+            rel.components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/")
+        };
+
+    let disk_path = sight
+        .stored_path
+        .join(resolved_rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+    if !disk_path.is_file() {
+        return Err(ModsError::NotFound(disk_path.display().to_string()));
+    }
+
+    let raw = fs::read(&disk_path).map_err(|e| ModsError::io(&disk_path, e))?;
+    let geom = parse_sight_geometry_from_bytes(&raw)?;
+    Ok((resolved_rel, geom))
 }
 
 fn scope_to_target_dirs(scope: &SightScope) -> Vec<String> {

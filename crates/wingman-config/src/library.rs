@@ -3,8 +3,59 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::ConfigError;
+
 /// Current schema version for `library.json`.
 pub const LIBRARY_SCHEMA_VERSION: u32 = 1;
+
+const fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Normalizes user-defined mod tags by trimming whitespace, dropping empty entries, and
+/// deduplicating case-insensitively while preserving first-seen casing and order.
+#[must_use]
+pub fn normalize_mod_tags(raw_tags: Vec<String>) -> Vec<String> {
+    let mut seen_lower = BTreeSet::new();
+    let mut normalized = Vec::with_capacity(raw_tags.len());
+    for raw in raw_tags {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if seen_lower.insert(lower) {
+            normalized.push(trimmed.to_owned());
+        }
+    }
+    normalized
+}
+
+/// Validates and trims an optional mod source URL.
+///
+/// `None` or whitespace-only strings normalize to `Ok(None)`. Non-empty strings must start with
+/// `http://` or `https://` (case-insensitive) and contain a non-empty host after the scheme.
+pub fn normalize_source_url(raw_url: Option<String>) -> Result<Option<String>, ConfigError> {
+    let Some(raw) = raw_url else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"));
+    let Some(after_scheme) = rest else {
+        return Err(ConfigError::InvalidSourceUrl(trimmed.to_owned()));
+    };
+    let host = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    if host.is_empty() || host.chars().any(char::is_whitespace) {
+        return Err(ConfigError::InvalidSourceUrl(trimmed.to_owned()));
+    }
+    Ok(Some(trimmed.to_owned()))
+}
 
 /// Supported War Thunder managed mod category.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -39,6 +90,22 @@ pub struct SkinRecord {
     /// Texture filenames referenced by `.blk` `replace_tex` entries that are missing on disk.
     #[serde(default)]
     pub missing_textures: Vec<String>,
+    /// Relative preview image path under `<data_root>/previews/` (e.g. `skins/<id>.webp`).
+    /// Never stored inside `<WT_ROOT>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_image: Option<String>,
+    /// Persisted `[width, height]` pixel dimensions of the saved preview image.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_dimensions: Option<[u32; 2]>,
+    /// Whether the user favorited this skin.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub favorite: bool,
+    /// Deduplicated, trimmed user-defined tags.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    /// Optional user-provided `http://` or `https://` source URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_url: Option<String>,
 }
 
 impl SkinRecord {
@@ -85,6 +152,22 @@ pub struct SoundModRecord {
     /// (e.g. `"2.63.0.21"`). Used to surface calm FMOD compatibility reminders after major updates.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verified_game_version: Option<String>,
+    /// Relative preview image path under `<data_root>/previews/` (e.g. `sounds/<id>.webp`).
+    /// Never stored inside `<WT_ROOT>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_image: Option<String>,
+    /// Persisted `[width, height]` pixel dimensions of the saved preview image.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_dimensions: Option<[u32; 2]>,
+    /// Whether the user favorited this sound mod.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub favorite: bool,
+    /// Deduplicated, trimmed user-defined tags.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    /// Optional user-provided `http://` or `https://` source URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_url: Option<String>,
 }
 
 /// Deployment scope for a custom tank sight (`UserSights/`).
@@ -118,6 +201,22 @@ pub struct SightRecord {
     /// matching subdirectories, which may be empty).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selected_targets: Option<Vec<String>>,
+    /// Relative preview image path under `<data_root>/previews/` (e.g. `sights/<id>.webp`).
+    /// Never stored inside `<WT_ROOT>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_image: Option<String>,
+    /// Persisted `[width, height]` pixel dimensions of the saved preview image.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_dimensions: Option<[u32; 2]>,
+    /// Whether the user favorited this sight.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub favorite: bool,
+    /// Deduplicated, trimmed user-defined tags.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    /// Optional user-provided `http://` or `https://` source URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_url: Option<String>,
 }
 
 /// Community localization packaging paradigm detected on import.
@@ -182,6 +281,22 @@ pub struct HangarRecord {
     /// Total number of managed files in this hangar package.
     #[serde(default)]
     pub file_count: usize,
+    /// Relative preview image path under `<data_root>/previews/` (e.g. `hangars/<id>.webp`).
+    /// Never stored inside `<WT_ROOT>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_image: Option<String>,
+    /// Persisted `[width, height]` pixel dimensions of the saved preview image.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_dimensions: Option<[u32; 2]>,
+    /// Whether the user favorited this hangar.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub favorite: bool,
+    /// Deduplicated, trimmed user-defined tags.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    /// Optional user-provided `http://` or `https://` source URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_url: Option<String>,
 }
 
 /// Managed custom user mission / test-drive record storing only real metadata extracted from
@@ -206,6 +321,22 @@ pub struct MissionRecord {
     /// Total number of managed files in this mission package.
     #[serde(default)]
     pub file_count: usize,
+    /// Relative preview image path under `<data_root>/previews/` (e.g. `missions/<id>.webp`).
+    /// Never stored inside `<WT_ROOT>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_image: Option<String>,
+    /// Persisted `[width, height]` pixel dimensions of the saved preview image.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_dimensions: Option<[u32; 2]>,
+    /// Whether the user favorited this mission.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub favorite: bool,
+    /// Deduplicated, trimmed user-defined tags.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    /// Optional user-provided `http://` or `https://` source URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_url: Option<String>,
 }
 
 /// Persistent registry of all managed mods in the WT-Wingman library (`library.json`).
