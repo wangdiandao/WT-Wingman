@@ -37,7 +37,7 @@ use crate::components::import_sheet::{
 use crate::components::playset_menu::PlaysetMenuActions;
 use crate::components::preview_pane::{PreviewLightboxProps, render_preview_lightbox};
 use crate::features::home::HomeView;
-use crate::features::manage::{ManageCallbacks, ManageView};
+use crate::features::manage::{ManageCallbacks, ManageView, evict_mod_preview_assets};
 use crate::features::settings::{SettingsCallbacks, SettingsView};
 use crate::i18n::apply_locale;
 use crate::icons::{brand_logo_image, symbol_icon, symbol_icon_filled};
@@ -1954,7 +1954,8 @@ impl AppShell {
         self.store.update(cx, |s, cx| {
             s.set_busy_message(Some(rust_i18n::t!("import.importing").into_owned()), cx);
         });
-        let is_replace = options.replace_existing_id.is_some();
+        let replaced_id = options.replace_existing_id.clone();
+        let is_replace = replaced_id.is_some();
         let (core, manage_playset_id) = {
             let s = self.store.read(cx);
             (s.core_handle(), s.manage_playset_id().map(str::to_owned))
@@ -1976,6 +1977,10 @@ impl AppShell {
 
             let _ = weak.update_in(cx, |shell, window, cx| {
                 shell.import_in_flight = false;
+                if let Some(ref target_id) = replaced_id {
+                    let prev_snap = shell.store.read(cx).snapshot().clone();
+                    evict_mod_preview_assets(&prev_snap, &active_snap, kind, target_id, cx);
+                }
                 shell.store.update(cx, |s, cx| {
                     s.set_busy_message(None, cx);
                     s.apply_snapshots(active_snap, manage_snap, cx);

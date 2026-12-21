@@ -246,8 +246,6 @@ settings:
   user_sights_uid: "Account %{uid}"
   user_sights_legacy: "Game Root (Legacy)"
   backup_dir_label: "Library Directory"
-  volume_same_hardlink: "Same volume · Hardlink"
-  volume_cross_copy: "Cross volume · Copy"
   backup_dir_changed: "Library directory updated"
   game_dir_changed: "Game directory updated"
   user_sights_changed: "UserSights directory updated"

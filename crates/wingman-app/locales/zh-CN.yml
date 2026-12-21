@@ -246,8 +246,6 @@ settings:
   user_sights_uid: "账号 %{uid}"
   user_sights_legacy: "游戏根目录 (旧版)"
   backup_dir_label: "资源库目录"
-  volume_same_hardlink: "同盘 · 硬链接"
-  volume_cross_copy: "跨盘 · 复制"
   backup_dir_changed: "资源库目录已更新"
   game_dir_changed: "游戏目录已更新"
   user_sights_changed: "炮镜目录已更新"

@@ -14,10 +14,10 @@ use std::time::Duration;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     Anchor, Animation, AnimationExt as _, AnyElement, App, AppContext as _, Bounds, Context,
-    CursorStyle, ElementId, Entity, FocusHandle, Focusable as _, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, ParentElement, PathPromptOptions, Pixels, Render, Role,
-    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, StyledImage as _, Subscription,
-    UniformListScrollHandle, Window, div, img, px, uniform_list,
+    CursorStyle, ElementId, Entity, FocusHandle, Focusable as _, ImageSource, InteractiveElement,
+    IntoElement, KeyDownEvent, MouseButton, ObjectFit, ParentElement, PathPromptOptions, Pixels,
+    Render, Role, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, StyledImage as _,
+    Subscription, UniformListScrollHandle, Window, div, img, px, uniform_list,
 };
 use gpui_base::TestSupportExt as _;
 use gpui_material::theme::{ColorRole, CornerRole, LogicalEdges};
@@ -1485,6 +1485,7 @@ impl ManageView {
         let core = self.store.read(cx).core_handle();
         let store = self.store.clone();
         let on_toast = Rc::clone(&self.callbacks.on_toast);
+        let id_for_evict = id.clone();
         cx.spawn_in(window, async move |weak, cx| {
             let (res, snap) = cx
                 .background_executor()
@@ -1492,6 +1493,8 @@ impl ManageView {
                 .await;
             let _ = weak.update_in(cx, |view, window, cx| {
                 view.detail_preview_busy = false;
+                let prev_snap = store.read(cx).snapshot().clone();
+                evict_mod_preview_assets(&prev_snap, &snap, kind, &id_for_evict, cx);
                 store.update(cx, |s, cx| s.apply_snapshot(snap, cx));
                 match res {
                     Ok(_) => {
@@ -1533,6 +1536,7 @@ impl ManageView {
         let core = self.store.read(cx).core_handle();
         let store = self.store.clone();
         let on_toast = Rc::clone(&self.callbacks.on_toast);
+        let id_for_evict = id.clone();
         cx.spawn_in(window, async move |weak, cx| {
             let (res, snap) = cx
                 .background_executor()
@@ -1540,6 +1544,8 @@ impl ManageView {
                 .await;
             let _ = weak.update_in(cx, |view, window, cx| {
                 view.detail_preview_busy = false;
+                let prev_snap = store.read(cx).snapshot().clone();
+                evict_mod_preview_assets(&prev_snap, &snap, kind, &id_for_evict, cx);
                 store.update(cx, |s, cx| s.apply_snapshot(snap, cx));
                 match res {
                     Ok(_) => {
@@ -1577,6 +1583,7 @@ impl ManageView {
         let core = self.store.read(cx).core_handle();
         let store = self.store.clone();
         let on_toast = Rc::clone(&self.callbacks.on_toast);
+        let id_for_evict = skin_id.clone();
         cx.spawn_in(window, async move |weak, cx| {
             let (res, snap) = cx
                 .background_executor()
@@ -1584,6 +1591,8 @@ impl ManageView {
                 .await;
             let _ = weak.update_in(cx, |view, window, cx| {
                 view.detail_preview_busy = false;
+                let prev_snap = store.read(cx).snapshot().clone();
+                evict_mod_preview_assets(&prev_snap, &snap, ModKind::Skin, &id_for_evict, cx);
                 store.update(cx, |s, cx| s.apply_snapshot(snap, cx));
                 match res {
                     Ok(_) => on_toast(
@@ -1614,6 +1623,7 @@ impl ManageView {
         let core = self.store.read(cx).core_handle();
         let store = self.store.clone();
         let on_toast = Rc::clone(&self.callbacks.on_toast);
+        let id_for_evict = id.clone();
         cx.spawn_in(window, async move |weak, cx| {
             let (res, snap) = cx
                 .background_executor()
@@ -1621,6 +1631,8 @@ impl ManageView {
                 .await;
             let _ = weak.update_in(cx, |view, window, cx| {
                 view.detail_preview_busy = false;
+                let prev_snap = store.read(cx).snapshot().clone();
+                evict_mod_preview_assets(&prev_snap, &snap, kind, &id_for_evict, cx);
                 store.update(cx, |s, cx| s.apply_snapshot(snap, cx));
                 match res {
                     Ok(()) => on_toast(
@@ -3841,7 +3853,7 @@ impl ManageView {
         title: String,
         subtitle: Option<String>,
         subtitle_monospace: bool,
-        thumb_path: Option<PathBuf>,
+        preview_path: Option<PathBuf>,
         preview_dimensions: Option<[u32; 2]>,
         placeholder_symbol: Symbol,
         favorite: bool,
@@ -4049,7 +4061,7 @@ impl ManageView {
                     cb(window, cx);
                 }
             })
-            .child(match thumb_path {
+            .child(match preview_path {
                 Some(path) => img(path)
                     .size_full()
                     .object_fit(
@@ -4235,7 +4247,9 @@ impl ManageView {
             rec.display_name.clone(),
             subtitle,
             false,
-            item.thumb_path.clone(),
+            item.preview_path
+                .clone()
+                .or_else(|| item.thumb_path.clone()),
             item.preview_dimensions,
             Symbol::PALETTE,
             rec.favorite,
@@ -4446,20 +4460,19 @@ impl ManageView {
                 cx,
             ));
 
-        let sound_thumb = item.thumb_path.as_ref().map(|path| {
-            let layout = resolve_preview_layout(item.preview_dimensions);
-            div()
-                .size(px(44.))
-                .rounded(px(8.))
-                .overflow_hidden()
-                .flex_shrink_0()
-                .bg(role_color(ColorRole::SurfaceContainerHighest, window, cx))
-                .child(
-                    img(path.clone())
-                        .size_full()
-                        .object_fit(layout.object_fit.to_gpui()),
-                )
-        });
+        let sound_thumb = item
+            .thumb_path
+            .as_ref()
+            .or(item.preview_path.as_ref())
+            .map(|path| {
+                div()
+                    .size(px(44.))
+                    .rounded(px(8.))
+                    .overflow_hidden()
+                    .flex_shrink_0()
+                    .bg(role_color(ColorRole::SurfaceContainerHighest, window, cx))
+                    .child(img(path.clone()).size_full().object_fit(ObjectFit::Cover))
+            });
 
         let weak_row = cx.entity().downgrade();
         let item_for_row = item.clone();
@@ -4695,7 +4708,9 @@ impl ManageView {
             rec.display_name.clone(),
             subtitle,
             subtitle_monospace,
-            item.thumb_path.clone(),
+            item.preview_path
+                .clone()
+                .or_else(|| item.thumb_path.clone()),
             item.preview_dimensions,
             Symbol::CENTER_FOCUS_STRONG,
             rec.favorite,
@@ -4783,7 +4798,9 @@ impl ManageView {
             rec.display_name.clone(),
             Some(rec.entry_blk.clone()),
             true,
-            item.thumb_path.clone(),
+            item.preview_path
+                .clone()
+                .or_else(|| item.thumb_path.clone()),
             item.preview_dimensions,
             Symbol::WAREHOUSE,
             rec.favorite,
@@ -4872,7 +4889,9 @@ impl ManageView {
             rec.display_name.clone(),
             blk_subtitle,
             true,
-            item.thumb_path.clone(),
+            item.preview_path
+                .clone()
+                .or_else(|| item.thumb_path.clone()),
             item.preview_dimensions,
             Symbol::FLAG,
             rec.favorite,
@@ -6677,7 +6696,33 @@ struct ModMetaLookup {
     tags: Vec<String>,
     source_url: Option<String>,
     preview_path: Option<PathBuf>,
+    thumb_path: Option<PathBuf>,
     preview_dimensions: Option<[u32; 2]>,
+}
+
+pub(crate) fn evict_mod_preview_assets(
+    old_snap: &AppSnapshot,
+    new_snap: &AppSnapshot,
+    kind: ModKind,
+    mod_id: &str,
+    cx: &mut App,
+) {
+    let mut paths: Vec<PathBuf> = Vec::with_capacity(4);
+    for snap in [old_snap, new_snap] {
+        if let Some(meta) = find_mod_meta(snap, kind, mod_id) {
+            if let Some(p) = meta.preview_path {
+                paths.push(p);
+            }
+            if let Some(p) = meta.thumb_path {
+                paths.push(p);
+            }
+        }
+    }
+    paths.sort();
+    paths.dedup();
+    for path in paths {
+        ImageSource::from(path).remove_asset(cx);
+    }
 }
 
 fn find_mod_meta(snap: &AppSnapshot, kind: ModKind, mod_id: &str) -> Option<ModMetaLookup> {
@@ -6694,6 +6739,7 @@ fn find_mod_meta(snap: &AppSnapshot, kind: ModKind, mod_id: &str) -> Option<ModM
                 tags: i.record.tags.clone(),
                 source_url: i.record.source_url.clone(),
                 preview_path: i.preview_path.clone(),
+                thumb_path: i.thumb_path.clone(),
                 preview_dimensions: i.preview_dimensions,
             }),
         ModKind::Sound => snap
@@ -6708,6 +6754,7 @@ fn find_mod_meta(snap: &AppSnapshot, kind: ModKind, mod_id: &str) -> Option<ModM
                 tags: i.record.tags.clone(),
                 source_url: i.record.source_url.clone(),
                 preview_path: i.preview_path.clone(),
+                thumb_path: i.thumb_path.clone(),
                 preview_dimensions: i.preview_dimensions,
             }),
         ModKind::Sight => snap
@@ -6722,6 +6769,7 @@ fn find_mod_meta(snap: &AppSnapshot, kind: ModKind, mod_id: &str) -> Option<ModM
                 tags: i.record.tags.clone(),
                 source_url: i.record.source_url.clone(),
                 preview_path: i.preview_path.clone(),
+                thumb_path: i.thumb_path.clone(),
                 preview_dimensions: i.preview_dimensions,
             }),
         ModKind::Hangar => snap
@@ -6736,6 +6784,7 @@ fn find_mod_meta(snap: &AppSnapshot, kind: ModKind, mod_id: &str) -> Option<ModM
                 tags: i.record.tags.clone(),
                 source_url: i.record.source_url.clone(),
                 preview_path: i.preview_path.clone(),
+                thumb_path: i.thumb_path.clone(),
                 preview_dimensions: i.preview_dimensions,
             }),
         ModKind::Mission => snap
@@ -6750,6 +6799,7 @@ fn find_mod_meta(snap: &AppSnapshot, kind: ModKind, mod_id: &str) -> Option<ModM
                 tags: i.record.tags.clone(),
                 source_url: i.record.source_url.clone(),
                 preview_path: i.preview_path.clone(),
+                thumb_path: i.thumb_path.clone(),
                 preview_dimensions: i.preview_dimensions,
             }),
         ModKind::Localization => None,
