@@ -176,7 +176,7 @@ crates/wingman-app/src/
 │   ├── sight_canvas.rs      # Batched-GPU native GPUI Canvas reticle preview via wingman-blk::SightGeometry (uniform Loading/Ready/Error optics frame + interactive Reticle Lightbox)
 │   ├── import_sheet.rs      # Import Confirmation SideSheet (bundled preview / sight Canvas, variants & duplicate replace)
 │   ├── playset_menu.rs      # Fixed 196px Playset menu (New / Duplicate / Delete)
-│   └── *_detail_sheet.rs    # 5-category 424px docked SideSheets (prev/next cycling, inline toggle, favorite, tags, optional source URL)
+│   └── *_detail_sheet.rs    # 5-category 432px docked SideSheets (built-in 24px horizontal padding → exact 384×480px 4:5, prev/next cycling, inline toggle, favorite, tags, optional source URL)
 └── features/                # Fully autonomous slices, zero cross-imports
     ├── overview/            # Home status, Playset dropdown (incl. Vanilla), config.blk summary, 6 category cards
     ├── skins/               # Responsive 3/2-col dynamic exact 4:5 portrait cards (measured `round(card_w×5/4)` full-bleed Role::Button preview + quick Favorite), sort/favorite/tag filters, multi-select batch actions, SkinDetailSheet (clickable vehicle filter)

@@ -176,7 +176,7 @@ crates/wingman-app/src/
 │   ├── sight_canvas.rs      # 基于 wingman-blk::SightGeometry 的批处理 GPU 原生 Canvas 准星预览（Loading/Ready/Error 等高光学框 + 全窗口交互式准星灯箱）
 │   ├── import_sheet.rs      # 导入确认抽屉（附带预览图/炮镜 Canvas、多变体与重复替换选择）
 │   ├── playset_menu.rs      # 196px 等宽播放集菜单（新建 / 复制 / 删除）
-│   └── *_detail_sheet.rs    # 5 类资源 424px 贴边 SideSheet（上下项切换、内联启停、收藏、自定义标签、可选来源链接）
+│   └── *_detail_sheet.rs    # 5 类资源 432px 贴边 SideSheet（内置 24px 水平内边距 → 精确 384×480px 4:5，上下项切换、内联启停、收藏、自定义标签、可选来源链接）
 └── features/                # 各功能域完全自治，零交叉依赖
     ├── overview/            # 首页状态、播放集下拉菜单（含纯净模式）、config.blk 摘要、6 类资源汇总
     ├── skins/               # 响应式 3/2 列动态精确 4:5 竖向海报卡片（实测列宽 `round(card_w×5/4)` 通栏 Role::Button 预览框 + 快捷收藏）、排序/收藏/标签筛选、多选批量操作、SkinDetailSheet（可点击载具筛选）
