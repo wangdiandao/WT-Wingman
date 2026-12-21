@@ -49,17 +49,17 @@ use wingman_core::{
 
 #[test]
 fn parse_cli_data_dir_handles_both_forms() {
-    assert_eq!(parse_cli_data_dir(vec!["wingman-app".into()]), None);
+    assert_eq!(parse_cli_data_dir(vec!["wt-wingman".into()]), None);
     assert_eq!(
         parse_cli_data_dir(vec![
-            "wingman-app".into(),
+            "wt-wingman".into(),
             "--data-dir".into(),
             "D:/wt-data".into()
         ]),
         Some(PathBuf::from("D:/wt-data"))
     );
     assert_eq!(
-        parse_cli_data_dir(vec!["wingman-app".into(), "--data-dir=E:/isolated".into()]),
+        parse_cli_data_dir(vec!["wt-wingman".into(), "--data-dir=E:/isolated".into()]),
         Some(PathBuf::from("E:/isolated"))
     );
 }

@@ -8,6 +8,10 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 - Added zero-copy cross-volume NTFS directory junctions (Skins, exclusive structured Sights, content-free Missions) and unprivileged cross-volume file symlinks, staged single-extraction imports with multi-file batch commit and cached Localization Diff Review, surface-scoped incremental playset reconciliation (`SurfaceMask`) with dirty-CSV-only `lang/` compilation and in-memory `LocWorkspace` reuse, $O(N)$ byte-slice parallel CSV parsing and diff application, domain-dirty incremental `AppSnapshot` caching with lock-free UI snapshot application and process polling, and `uniform_list` virtualized Manage grids with optimistic switches.
 
+### Changed
+
+- Renamed the Windows desktop executable from `wingman-app.exe` to `wt-wingman.exe` (keeping the `wingman-app` Cargo package name intact) and updated the embedded Windows icon linker target.
+
 ### Core & Game Integration
 
 - Added 7 headless backend crates (`wingman-blk`, `wingman-sys`, `wingman-game`, `wingman-config`, `wingman-loc`, `wingman-mods`, and `wingman-core`) implementing compliant file-level War Thunder mod management with path-traversal protection and atomic config/ledger persistence.

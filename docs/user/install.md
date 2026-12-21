@@ -41,7 +41,7 @@ Because community releases are not code-signed initially, Windows Defender Smart
 .\WT-Wingman-0.1.0-windows-x64-setup.exe /S /D=D:\Apps\WT-Wingman
 ```
 
-- **Portable zip**: Extract anywhere and run `wingman-app.exe`. Because an empty `.portable` marker file sits alongside the executable, all app data stays inside `WT-Wingman\data`.
+- **Portable zip**: Extract anywhere and run `wt-wingman.exe`. Because an empty `.portable` marker file sits alongside the executable, all app data stays inside `WT-Wingman\data`.
 
 > **Tip**: For zero-duplication NTFS hardlink deployment of large skin and sound libraries, place your **Managed Library** on the same drive volume as your War Thunder installation.
 

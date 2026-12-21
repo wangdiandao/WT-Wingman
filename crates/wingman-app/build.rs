@@ -29,13 +29,10 @@ fn main() {
 
     let res_bytes = build_icon_res(&ico_path).expect("failed to build Windows icon .res resource");
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
-    let res_path = out_dir.join("wingman-app-icon.res");
-    fs::write(&res_path, res_bytes).expect("failed to write wingman-app-icon.res");
+    let res_path = out_dir.join("wt-wingman-icon.res");
+    fs::write(&res_path, res_bytes).expect("failed to write wt-wingman-icon.res");
 
-    println!(
-        "cargo:rustc-link-arg-bin=wingman-app={}",
-        res_path.display()
-    );
+    println!("cargo:rustc-link-arg-bin=wt-wingman={}", res_path.display());
 }
 
 fn build_icon_res(ico_path: &Path) -> Result<Vec<u8>, String> {
