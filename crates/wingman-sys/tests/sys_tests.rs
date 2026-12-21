@@ -4,9 +4,12 @@ use std::path::Path;
 use tempfile::TempDir;
 use wingman_sys::{
     DataDirSource, DeployedLinkMethod, LinkStrategy, MockProcessChecker, ProcessChecker,
-    SystemProcessChecker, atomic_write, atomic_write_str, create_directory_junction,
-    deploy_directory, deploy_file, extract_cli_data_dir, fast_copy, is_directory_junction,
-    is_read_only, is_same_volume, remove_directory_junction, resolve_app_paths_with,
+    SystemProcessChecker, atomic_write, atomic_write_str, can_create_directory_junction,
+    create_directory_junction, create_file_symlink, deploy_directory,
+    deploy_directory_with_junction_hint, deploy_directory_with_volume_hint, deploy_file,
+    deploy_file_in_existing_dir, deploy_file_with_hints, extract_cli_data_dir, fast_copy,
+    is_directory_junction, is_file_symlink, is_read_only, is_same_volume,
+    probe_unprivileged_file_symlink, remove_directory_junction, resolve_app_paths_with,
     strip_verbatim_prefix, verified_copy,
 };
 
@@ -237,4 +240,160 @@ fn strips_verbatim_prefix_cleanly() {
             Path::new(r"\\server\share\wt")
         );
     }
+}
+
+#[test]
+fn directory_junction_capability_and_hint_helpers_work() {
+    let dir = TempDir::new().expect("tempdir");
+    let src = dir.path().join("src_skin");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("hull.dds"), b"DDS_DATA").unwrap();
+
+    // Local filesystem paths support directory junctions (NTFS on Windows, symlinks on Unix).
+    let dst_a = dir.path().join("dst_a");
+    assert!(can_create_directory_junction(&src, &dst_a));
+
+    // On Windows, UNC network paths must be rejected by can_create_directory_junction.
+    #[cfg(windows)]
+    {
+        assert!(!can_create_directory_junction(
+            Path::new(r"\\server\share\skin"),
+            &dst_a
+        ));
+        assert!(!can_create_directory_junction(
+            Path::new(r"\\?\UNC\server\share\skin"),
+            &dst_a
+        ));
+        assert!(!can_create_directory_junction(
+            &src,
+            Path::new(r"\\server\share\dst")
+        ));
+    }
+
+    // Even when `same_volume` is false, AutoHardlink unlocks cross-volume junctions when supported.
+    let method_cross =
+        deploy_directory_with_volume_hint(&src, &dst_a, LinkStrategy::AutoHardlink, false).unwrap();
+    assert_eq!(method_cross, DeployedLinkMethod::DirectoryJunction);
+    assert!(is_directory_junction(&dst_a));
+    assert!(!is_file_symlink(&dst_a));
+    assert_eq!(fs::read(dst_a.join("hull.dds")).unwrap(), b"DDS_DATA");
+
+    // Replacing an existing junction with a new target preserves the old target.
+    let src2 = dir.path().join("src_skin_2");
+    fs::create_dir_all(&src2).unwrap();
+    fs::write(src2.join("hull.dds"), b"DDS_DATA_2").unwrap();
+    let method_relink =
+        deploy_directory_with_junction_hint(&src2, &dst_a, LinkStrategy::AutoHardlink, true)
+            .unwrap();
+    assert_eq!(method_relink, DeployedLinkMethod::DirectoryJunction);
+    assert_eq!(fs::read(dst_a.join("hull.dds")).unwrap(), b"DDS_DATA_2");
+    assert_eq!(fs::read(src.join("hull.dds")).unwrap(), b"DDS_DATA");
+    remove_directory_junction(&dst_a).unwrap();
+
+    // Explicit allow_junction=false falls back to recursive fast copy.
+    let dst_copy = dir.path().join("dst_copy");
+    let method_copy =
+        deploy_directory_with_junction_hint(&src, &dst_copy, LinkStrategy::AutoHardlink, false)
+            .unwrap();
+    assert_eq!(method_copy, DeployedLinkMethod::VerifiedCopy);
+    assert!(!is_directory_junction(&dst_copy));
+    assert_eq!(fs::read(dst_copy.join("hull.dds")).unwrap(), b"DDS_DATA");
+
+    // AlwaysCopy ignores allow_junction=true.
+    let dst_always = dir.path().join("dst_always");
+    let method_always =
+        deploy_directory_with_junction_hint(&src, &dst_always, LinkStrategy::AlwaysCopy, true)
+            .unwrap();
+    assert_eq!(method_always, DeployedLinkMethod::VerifiedCopy);
+    assert!(!is_directory_junction(&dst_always));
+    assert_eq!(fs::read(dst_always.join("hull.dds")).unwrap(), b"DDS_DATA");
+}
+
+#[test]
+fn file_symlink_probe_and_deploy_file_with_hints_work() {
+    let dir = TempDir::new().expect("tempdir");
+    let src = dir.path().join("crew.bank");
+    let payload = b"FMOD_BANK_PAYLOAD_12345";
+    fs::write(&src, payload).unwrap();
+
+    // Non-existent dir returns false cleanly.
+    assert!(!probe_unprivileged_file_symlink(
+        &dir.path().join("missing")
+    ));
+    // Regular file is not a file symlink.
+    assert!(!is_file_symlink(&src));
+
+    // Probe must never leave temporary files behind.
+    let probe_dir = dir.path().join("probe_clean");
+    fs::create_dir_all(&probe_dir).unwrap();
+    let can_symlink = probe_unprivileged_file_symlink(&probe_dir);
+    let leftover: Vec<_> = fs::read_dir(&probe_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert!(leftover.is_empty(), "probe left files behind: {leftover:?}");
+
+    // create_file_symlink rejects directories.
+    let a_dir = dir.path().join("some_dir");
+    fs::create_dir_all(&a_dir).unwrap();
+    assert!(create_file_symlink(&a_dir, &dir.path().join("bad_link")).is_err());
+
+    // When OS permits unprivileged file symlinks, verify create_file_symlink & is_file_symlink.
+    let dst_sym = dir.path().join("cross_vol_sim.bank");
+    let method_sym = deploy_file_with_hints(
+        &src,
+        &dst_sym,
+        LinkStrategy::AutoHardlink,
+        false,
+        true,
+        payload.len() as u64,
+    )
+    .unwrap();
+    assert_eq!(fs::read(&dst_sym).unwrap(), payload);
+    if can_symlink {
+        assert_eq!(method_sym, DeployedLinkMethod::FileSymlink);
+        assert!(is_file_symlink(&dst_sym));
+        assert!(!is_directory_junction(&dst_sym));
+
+        // Direct create_file_symlink roundtrip + safe removal preserving source.
+        let direct_link = dir.path().join("sub").join("direct.bank");
+        create_file_symlink(&src, &direct_link).unwrap();
+        assert!(is_file_symlink(&direct_link));
+        assert_eq!(fs::read(&direct_link).unwrap(), payload);
+        fs::remove_file(&direct_link).unwrap();
+        assert_eq!(fs::read(&src).unwrap(), payload);
+    } else {
+        // Without Developer Mode / privilege on Windows, falls back cleanly to VerifiedCopy.
+        assert_eq!(method_sym, DeployedLinkMethod::VerifiedCopy);
+        assert!(!is_file_symlink(&dst_sym));
+    }
+
+    // Backwards-compatible deploy_file_in_existing_dir with same_volume=false copies directly.
+    let dst_copy = dir.path().join("compat_copy.bank");
+    let method_compat = deploy_file_in_existing_dir(
+        &src,
+        &dst_copy,
+        LinkStrategy::AutoHardlink,
+        false,
+        payload.len() as u64,
+    )
+    .unwrap();
+    assert_eq!(method_compat, DeployedLinkMethod::VerifiedCopy);
+    assert!(!is_file_symlink(&dst_copy));
+    assert_eq!(fs::read(&dst_copy).unwrap(), payload);
+
+    // AlwaysCopy bypasses both hardlink and file symlink hints.
+    let dst_always = dir.path().join("always_copy_hints.bank");
+    let method_always = deploy_file_with_hints(
+        &src,
+        &dst_always,
+        LinkStrategy::AlwaysCopy,
+        true,
+        true,
+        payload.len() as u64,
+    )
+    .unwrap();
+    assert_eq!(method_always, DeployedLinkMethod::VerifiedCopy);
+    assert!(!is_file_symlink(&dst_always));
+    assert_eq!(fs::read(&dst_always).unwrap(), payload);
 }

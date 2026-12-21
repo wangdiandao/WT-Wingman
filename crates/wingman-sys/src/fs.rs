@@ -13,11 +13,12 @@ const COPY_BUFFER_SIZE: usize = 64 * 1024;
 /// Strategy used when deploying files or directories from the managed library into the game tree.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum LinkStrategy {
-    /// Prefer NTFS hardlinks / directory junctions on the same volume, falling back to verified
-    /// copy across volumes or unsupported filesystems.
+    /// Prefer NTFS hardlinks, directory junctions (including cross-volume local NTFS junctions),
+    /// and unprivileged file symlinks when available, falling back to fast copy across unsupported
+    /// filesystems.
     #[default]
     AutoHardlink,
-    /// Always copy files with post-write SHA-256 verification.
+    /// Always copy files with post-write verification.
     AlwaysCopy,
 }
 
@@ -26,7 +27,9 @@ pub enum LinkStrategy {
 pub enum DeployedLinkMethod {
     /// Same-volume file hardlink.
     Hardlink,
-    /// Same-volume NTFS directory junction (or Unix symlink fallback).
+    /// Single-file symbolic link (including unprivileged cross-volume symlinks on Windows).
+    FileSymlink,
+    /// NTFS directory junction (same-volume or cross-volume local) or Unix directory symlink.
     DirectoryJunction,
     /// Verified copy written atomically.
     VerifiedCopy,
@@ -327,12 +330,41 @@ pub fn deploy_file_in_existing_dir(
     same_volume: bool,
     expected_len: u64,
 ) -> Result<DeployedLinkMethod, SysError> {
-    if strategy == LinkStrategy::AutoHardlink && same_volume {
-        if dst.symlink_metadata().is_ok() {
-            let _ = fs::remove_file(dst);
+    deploy_file_with_hints(src, dst, strategy, same_volume, false, expected_len)
+}
+
+/// Batch-oriented variant of [`deploy_file`] supporting optional unprivileged cross-volume file
+/// symlinks in addition to same-volume hardlinks.
+///
+/// Under [`LinkStrategy::AutoHardlink`]:
+/// 1. If `same_volume`, tries a same-volume hardlink ([`DeployedLinkMethod::Hardlink`]).
+/// 2. Otherwise (or if hardlink fails), if `allow_file_symlink`, tries [`create_file_symlink`]
+///    ([`DeployedLinkMethod::FileSymlink`]).
+/// 3. Falls back to length-verified fast copy ([`DeployedLinkMethod::VerifiedCopy`]).
+pub fn deploy_file_with_hints(
+    src: &Path,
+    dst: &Path,
+    strategy: LinkStrategy,
+    same_volume: bool,
+    allow_file_symlink: bool,
+    expected_len: u64,
+) -> Result<DeployedLinkMethod, SysError> {
+    if strategy == LinkStrategy::AutoHardlink {
+        if same_volume {
+            if dst.symlink_metadata().is_ok() {
+                let _ = fs::remove_file(dst);
+            }
+            if fs::hard_link(src, dst).is_ok() {
+                return Ok(DeployedLinkMethod::Hardlink);
+            }
         }
-        if fs::hard_link(src, dst).is_ok() {
-            return Ok(DeployedLinkMethod::Hardlink);
+        if allow_file_symlink {
+            if dst.symlink_metadata().is_ok() {
+                let _ = fs::remove_file(dst);
+            }
+            if create_file_symlink(src, dst).is_ok() {
+                return Ok(DeployedLinkMethod::FileSymlink);
+            }
         }
     }
 
@@ -340,10 +372,128 @@ pub fn deploy_file_in_existing_dir(
     Ok(DeployedLinkMethod::VerifiedCopy)
 }
 
+/// Returns `true` if `path` is a file symbolic link (not a directory junction/symlink).
+#[must_use]
+pub fn is_file_symlink(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        };
+        match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                let attrs = meta.file_attributes();
+                (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                    && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0
+            }
+            Err(_) => false,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let is_sym = fs::symlink_metadata(path)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false);
+        is_sym && !fs::metadata(path).map(|m| m.is_dir()).unwrap_or(false)
+    }
+}
+
+/// Creates a single-file symbolic link at `link` pointing to existing file `target`.
+///
+/// On Windows, calls `CreateSymbolicLinkW` with `SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE`
+/// (`0x2`), allowing unprivileged creation when Developer Mode is enabled (or when elevated).
+/// On Unix, creates a standard POSIX symbolic link via `std::os::unix::fs::symlink`.
+pub fn create_file_symlink(target: &Path, link: &Path) -> Result<(), SysError> {
+    let meta = fs::metadata(target).map_err(|e| SysError::io(target, e))?;
+    if !meta.is_file() {
+        return Err(SysError::NotAFile(target.to_path_buf()));
+    }
+
+    if let Some(parent) = link.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(|e| SysError::io(parent, e))?;
+    }
+
+    create_file_symlink_platform(target, link)
+}
+
+/// Probes whether the current process can create unprivileged single-file symbolic links inside
+/// `dir` by creating and immediately deleting a tiny temporary probe symlink.
+///
+/// Returns `false` cleanly if `dir` does not exist, is not writable, or the OS denies symlink
+/// creation privilege.
+#[must_use]
+pub fn probe_unprivileged_file_symlink(dir: &Path) -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    if !dir.is_dir() {
+        return false;
+    }
+
+    let Ok(tmp_target) = Builder::new()
+        .prefix(".wt-wingman-symprobe-src-")
+        .suffix(".tmp")
+        .tempfile_in(dir)
+    else {
+        return false;
+    };
+
+    let pid = std::process::id();
+    let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let link_path = dir.join(format!(".wt-wingman-symprobe-lnk-{pid}-{seq}.tmp"));
+    if link_path.symlink_metadata().is_ok() {
+        let _ = fs::remove_file(&link_path);
+    }
+
+    let created = create_file_symlink(tmp_target.path(), &link_path).is_ok();
+    let _ = fs::remove_file(&link_path);
+    created
+}
+
+/// Returns `true` if a directory junction can be created at `dst` pointing to `src`.
+///
+/// On Windows, NTFS directory junctions (`IO_REPARSE_TAG_MOUNT_POINT`) work across different local
+/// volumes (e.g. `C:` <-> `D:`) without administrator privileges as long as `src` is a local
+/// non-UNC path and `dst`'s volume supports reparse points (`FILE_SUPPORTS_REPARSE_POINTS`).
+/// On Unix, directory symlinks are supported across volumes so this returns `true`.
+#[must_use]
+pub fn can_create_directory_junction(src: &Path, dst: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        if is_unc_path(src) || is_unc_path(dst) {
+            return false;
+        }
+        if let Ok(canon_src) = fs::canonicalize(src) {
+            let clean_src = strip_verbatim_prefix(&canon_src);
+            if is_unc_path(&clean_src) {
+                return false;
+            }
+        }
+        let Ok(anchor_src) = nearest_existing_ancestor(src) else {
+            return false;
+        };
+        if !windows_is_local_drive(&anchor_src) {
+            return false;
+        }
+        let Ok(anchor_dst) = nearest_existing_ancestor(dst) else {
+            return false;
+        };
+        windows_volume_supports_reparse_points(&anchor_dst)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (src, dst);
+        true
+    }
+}
+
 /// Creates a directory junction at `link` pointing to existing directory `target`.
 ///
 /// On Windows, creates a native NTFS mount-point reparse point (`IO_REPARSE_TAG_MOUNT_POINT`)
-/// without spawning `cmd.exe` and without requiring administrator privileges.
+/// without spawning `cmd.exe` and without requiring administrator privileges. Works across
+/// different local NTFS drives when `target` is a local non-UNC path.
 /// On Unix, creates a directory symlink.
 pub fn create_directory_junction(target: &Path, link: &Path) -> Result<(), SysError> {
     let meta = fs::metadata(target).map_err(|e| SysError::io(target, e))?;
@@ -399,8 +549,9 @@ pub fn remove_directory_junction(link: &Path) -> Result<(), SysError> {
     }
 }
 
-/// Deploys a directory from `src` to `dst`: attempts a same-volume directory junction under
-/// [`LinkStrategy::AutoHardlink`], otherwise recursively deploys files via [`fast_copy`].
+/// Deploys a directory from `src` to `dst`: attempts a directory junction (including cross-volume
+/// local NTFS junctions on Windows) under [`LinkStrategy::AutoHardlink`], otherwise recursively
+/// deploys files via [`fast_copy`].
 pub fn deploy_directory(
     src: &Path,
     dst: &Path,
@@ -411,20 +562,41 @@ pub fn deploy_directory(
         return Err(SysError::NotADirectory(src.to_path_buf()));
     }
 
-    let same_vol =
-        strategy == LinkStrategy::AutoHardlink && is_same_volume(src, dst).unwrap_or(false);
-    deploy_directory_with_volume_hint(src, dst, strategy, same_vol)
+    let allow_junction =
+        strategy == LinkStrategy::AutoHardlink && can_create_directory_junction(src, dst);
+    deploy_directory_with_junction_hint(src, dst, strategy, allow_junction)
 }
 
 /// Fast variant of [`deploy_directory`] when the caller has already determined whether `src` and
 /// `dst` live on the same volume.
+///
+/// Under [`LinkStrategy::AutoHardlink`], allows creating a directory junction even when
+/// `!same_volume` if [`can_create_directory_junction`] returns `true`, falling back cleanly to
+/// recursive fast copy if junction creation fails.
 pub fn deploy_directory_with_volume_hint(
     src: &Path,
     dst: &Path,
     strategy: LinkStrategy,
     same_volume: bool,
 ) -> Result<DeployedLinkMethod, SysError> {
-    if strategy == LinkStrategy::AutoHardlink && same_volume {
+    let allow_junction = strategy == LinkStrategy::AutoHardlink
+        && (same_volume || can_create_directory_junction(src, dst));
+    deploy_directory_with_junction_hint(src, dst, strategy, allow_junction)
+}
+
+/// Fast variant of [`deploy_directory`] when the caller has already probed whether directory
+/// junctions are supported between `src`'s root and `dst`'s root (via
+/// [`can_create_directory_junction`]).
+///
+/// Under [`LinkStrategy::AutoHardlink`] with `allow_junction == true`, attempts a directory
+/// junction first and falls back cleanly to recursive fast copy if junction creation fails.
+pub fn deploy_directory_with_junction_hint(
+    src: &Path,
+    dst: &Path,
+    strategy: LinkStrategy,
+    allow_junction: bool,
+) -> Result<DeployedLinkMethod, SysError> {
+    if strategy == LinkStrategy::AutoHardlink && allow_junction {
         if is_directory_junction(dst) {
             remove_directory_junction(dst)?;
         }
@@ -460,6 +632,119 @@ fn copy_dir_recursive_fast(src: &Path, dst: &Path) -> Result<(), SysError> {
 }
 
 #[cfg(windows)]
+fn is_unc_path(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    if let Some(Component::Prefix(prefix)) = path.components().next() {
+        return matches!(prefix.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..));
+    }
+    let raw = path.to_string_lossy();
+    raw.starts_with(r"\\?\UNC\") || (raw.starts_with(r"\\") && !raw.starts_with(r"\\?\"))
+}
+
+#[cfg(windows)]
+fn windows_is_local_drive(existing_path: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+
+    const DRIVE_REMOTE: u32 = 4;
+    const DRIVE_UNKNOWN: u32 = 0;
+    const DRIVE_NO_ROOT_DIR: u32 = 1;
+
+    let Ok(mut vol) = windows_volume_path_name(existing_path) else {
+        return false;
+    };
+    if vol.starts_with(r"\\") {
+        return false;
+    }
+    if !vol.ends_with('\\') {
+        vol.push('\\');
+    }
+    let wide: Vec<u16> = std::ffi::OsStr::new(&vol)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let drive_type = unsafe { GetDriveTypeW(wide.as_ptr()) };
+    !matches!(drive_type, DRIVE_REMOTE | DRIVE_UNKNOWN | DRIVE_NO_ROOT_DIR)
+}
+
+#[cfg(windows)]
+fn windows_volume_supports_reparse_points(existing_path: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+    use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationW;
+
+    const FILE_SUPPORTS_REPARSE_POINTS: u32 = 0x0000_0080;
+
+    let Ok(mut vol) = windows_volume_path_name(existing_path) else {
+        return false;
+    };
+    if vol.starts_with(r"\\") {
+        return false;
+    }
+    if !vol.ends_with('\\') {
+        vol.push('\\');
+    }
+    let wide: Vec<u16> = std::ffi::OsStr::new(&vol)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut fs_flags: u32 = 0;
+    let ok = unsafe {
+        GetVolumeInformationW(
+            wide.as_ptr(),
+            ptr::null_mut(),
+            0,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut fs_flags,
+            ptr::null_mut(),
+            0,
+        )
+    };
+    ok != 0 && (fs_flags & FILE_SUPPORTS_REPARSE_POINTS) != 0
+}
+
+#[cfg(windows)]
+fn create_file_symlink_platform(target: &Path, link: &Path) -> Result<(), SysError> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateSymbolicLinkW, SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE,
+    };
+
+    let canonical_target = fs::canonicalize(target).map_err(|e| SysError::io(target, e))?;
+    let clean_target = strip_verbatim_prefix(&canonical_target);
+
+    let wide_link: Vec<u16> = link
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let wide_target: Vec<u16> = clean_target
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let ok = unsafe {
+        CreateSymbolicLinkW(
+            wide_link.as_ptr(),
+            wide_target.as_ptr(),
+            SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE,
+        )
+    };
+    if !ok {
+        return Err(SysError::io(link, io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn create_file_symlink_platform(target: &Path, link: &Path) -> Result<(), SysError> {
+    let canonical_target = fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+    std::os::unix::fs::symlink(&canonical_target, link).map_err(|e| SysError::io(link, e))
+}
+
+#[cfg(windows)]
 fn create_directory_junction_platform(target: &Path, link: &Path) -> Result<(), SysError> {
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
@@ -475,6 +760,15 @@ fn create_directory_junction_platform(target: &Path, link: &Path) -> Result<(), 
 
     let canonical_target = fs::canonicalize(target).map_err(|e| SysError::io(target, e))?;
     let clean_target = strip_verbatim_prefix(&canonical_target);
+    if is_unc_path(&clean_target) {
+        return Err(SysError::io(
+            target,
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "directory junctions cannot target UNC network paths",
+            ),
+        ));
+    }
 
     // NTFS mount-point SubstituteName requires the `\??\` NT object namespace prefix.
     let print_name = clean_target.to_string_lossy().into_owned();

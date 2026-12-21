@@ -17,11 +17,11 @@ pub use atomic::{StoreNotice, atomic_write_raw, atomic_write_with_backup, load_w
 pub use error::ConfigError;
 pub use ledger::{
     DeployMethod, DeployedEntry, DeploymentLedger, LEDGER_SCHEMA_VERSION, ManagedSurface,
-    validate_relative_path,
+    normalize_ledger_key, validate_relative_path,
 };
 pub use library::{
-    HangarRecord, LIBRARY_SCHEMA_VERSION, LocModRecord, LocParadigm, MissionRecord, ModKind,
-    ModLibrary, SightRecord, SightScope, SkinRecord, SoundDomainTag, SoundModRecord,
+    HangarRecord, LIBRARY_SCHEMA_VERSION, LibraryLookup, LocModRecord, LocParadigm, MissionRecord,
+    ModKind, ModLibrary, SightRecord, SightScope, SkinRecord, SoundDomainTag, SoundModRecord,
     normalize_mod_tags, normalize_source_url,
 };
 pub use paths::{
@@ -204,10 +204,10 @@ impl ConfigStore {
         atomic_write_with_backup(&path, &bytes)
     }
 
-    /// Atomically saves `ledger.json` with `.bak` backup.
+    /// Atomically saves `ledger.json` as compact JSON with `.bak` backup.
     pub fn save_ledger(&self) -> Result<(), ConfigError> {
         let path = self.paths.ledger_file();
-        let bytes = serde_json::to_vec_pretty(&self.ledger).map_err(|e| ConfigError::Json {
+        let bytes = serde_json::to_vec(&self.ledger).map_err(|e| ConfigError::Json {
             path: path.clone(),
             source: e,
         })?;
@@ -574,6 +574,7 @@ mod tests {
             favorite: false,
             tags: vec![],
             source_url: None,
+            dds_summary: None,
         });
         store.library.upsert_sound(SoundModRecord {
             id: "snd-1".into(),
@@ -772,6 +773,7 @@ playsets = []
         assert_eq!(ledger.entries[0].source_path, None);
         assert_eq!(ledger.entries[0].source_mtime_secs, None);
         assert!(ledger.managed_loc_mod_ids.is_empty());
+        assert_eq!(ledger.loc_overrides_fingerprint, None);
     }
 
     #[test]
@@ -853,6 +855,7 @@ playsets = []
         assert!(!parsed.skins[0].favorite);
         assert!(parsed.skins[0].tags.is_empty());
         assert_eq!(parsed.skins[0].source_url, None);
+        assert_eq!(parsed.skins[0].dds_summary, None);
         assert!(!parsed.sounds[0].favorite);
         assert!(!parsed.sights[0].favorite);
         assert!(!parsed.hangars[0].favorite);
@@ -865,6 +868,7 @@ playsets = []
         assert!(!serialized.contains("\"favorite\""));
         assert!(!serialized.contains("\"tags\""));
         assert!(!serialized.contains("\"source_url\""));
+        assert!(!serialized.contains("\"dds_summary\""));
 
         // Tag & URL normalization helpers
         assert_eq!(
@@ -911,5 +915,230 @@ playsets = []
         assert!(dup.is_sound_bank_disabled("snd-1", "crew.bank"));
         assert_eq!(dup.enabled_hangar.as_deref(), Some("hangar-1"));
         assert_eq!(dup.enabled_missions, vec!["mission-1"]);
+    }
+
+    #[test]
+    fn atomic_backup_hardlink_isolation_compact_ledger_and_new_fields() {
+        let dir = TempDir::new().unwrap();
+        let paths = DataPaths::from_root(dir.path().join("WT-Wingman-Data"));
+        paths.ensure_dirs().unwrap();
+
+        // 1. atomic_write_with_backup keeps .bak pointing to a distinct intact inode.
+        let target = dir.path().join("state.json");
+        let bak = atomic::backup_path_for(&target);
+        atomic_write_with_backup(&target, br#"{"v":1}"#).unwrap();
+        assert!(!bak.exists());
+
+        atomic_write_with_backup(&target, br#"{"v":2}"#).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), br#"{"v":2}"#);
+        assert_eq!(fs::read(&bak).unwrap(), br#"{"v":1}"#);
+
+        atomic_write_with_backup(&target, br#"{"v":3}"#).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), br#"{"v":3}"#);
+        assert_eq!(fs::read(&bak).unwrap(), br#"{"v":2}"#);
+
+        // Overwriting primary in-place must NEVER mutate .bak.
+        fs::write(&target, b"CORRUPTED_PRIMARY").unwrap();
+        assert_eq!(fs::read(&bak).unwrap(), br#"{"v":2}"#);
+
+        let (recovered, notice): (serde_json::Value, _) = load_with_recovery(
+            &target,
+            |b| serde_json::from_slice(b).map_err(|e| e.to_string()),
+            || serde_json::json!({"v": 0}),
+        )
+        .unwrap();
+        assert_eq!(recovered["v"], 2);
+        assert!(matches!(
+            notice,
+            Some(StoreNotice::RecoveredFromBackup { .. })
+        ));
+
+        // 2. Compact ledger JSON, DeployMethod::Symlink, managed_path_set, normalize_ledger_key,
+        //    and loc_overrides_fingerprint roundtrip & clear().
+        let mut store = ConfigStore::open(paths.clone()).unwrap();
+        store.ledger.loc_overrides_fingerprint = Some("fp-abc-123".into());
+        store
+            .ledger
+            .record_entry(DeployedEntry {
+                relative_path: PathBuf::from(r"sound\mod\Crew.bank"),
+                surface: ManagedSurface::SoundMod,
+                mod_id: "snd-1".into(),
+                method: DeployMethod::Symlink,
+                byte_size: 4096,
+                deployed_at: 1_700_000_001,
+                is_dir: false,
+                source_path: None,
+                source_mtime_secs: None,
+            })
+            .unwrap();
+        store
+            .ledger
+            .record_entry(DeployedEntry {
+                relative_path: PathBuf::from("UserSkins/My_Skin"),
+                surface: ManagedSurface::UserSkins,
+                mod_id: "skin-1".into(),
+                method: DeployMethod::Junction,
+                byte_size: 8192,
+                deployed_at: 1_700_000_002,
+                is_dir: true,
+                source_path: None,
+                source_mtime_secs: None,
+            })
+            .unwrap();
+
+        let managed = store.ledger.managed_path_set();
+        assert_eq!(managed.len(), 2);
+        assert!(managed.contains(&normalize_ledger_key(Path::new("SOUND/MOD/CREW.BANK"))));
+        assert!(managed.contains(&normalize_ledger_key(Path::new(r"userskins\my_skin"))));
+        assert!(!managed.contains(&normalize_ledger_key(Path::new("userskins/other"))));
+
+        store.save_ledger().unwrap();
+        let raw_ledger = fs::read_to_string(paths.ledger_file()).unwrap();
+        assert!(
+            !raw_ledger.contains('\n'),
+            "ledger.json must be compact single-line JSON"
+        );
+        assert!(raw_ledger.contains(r#""method":"symlink""#));
+        assert!(raw_ledger.contains(r#""loc_overrides_fingerprint":"fp-abc-123""#));
+
+        let reopened = ConfigStore::open(paths.clone()).unwrap();
+        assert_eq!(reopened.ledger.entries.len(), 2);
+        assert_eq!(reopened.ledger.entries[0].method, DeployMethod::Symlink);
+        assert_eq!(
+            reopened.ledger.loc_overrides_fingerprint.as_deref(),
+            Some("fp-abc-123")
+        );
+
+        store.ledger.clear();
+        assert_eq!(store.ledger.loc_overrides_fingerprint, None);
+        assert!(store.ledger.entries.is_empty());
+        let empty_ledger_json = serde_json::to_string(&store.ledger).unwrap();
+        assert!(!empty_ledger_json.contains("loc_overrides_fingerprint"));
+
+        // 3. SkinRecord::dds_summary serde backcompat + omission when None.
+        let mut skin = SkinRecord {
+            id: "skin-dds".into(),
+            display_name: "DDS Skin".into(),
+            stored_path: paths.skins_dir().join("skin-dds"),
+            byte_size: 1024,
+            imported_at: 1_700_000_000,
+            deploy_folder_name: None,
+            vehicle_ids: vec!["f_16c".into()],
+            blk_files: vec!["f_16c.blk".into()],
+            missing_textures: vec![],
+            preview_image: None,
+            preview_dimensions: None,
+            favorite: false,
+            tags: vec![],
+            source_url: None,
+            dds_summary: None,
+        };
+        let encoded_none = serde_json::to_string(&skin).unwrap();
+        assert!(!encoded_none.contains("dds_summary"));
+
+        skin.dds_summary = Some("4K BC7".into());
+        let encoded_some = serde_json::to_string(&skin).unwrap();
+        assert!(encoded_some.contains(r#""dds_summary":"4K BC7""#));
+        let decoded_skin: SkinRecord = serde_json::from_str(&encoded_some).unwrap();
+        assert_eq!(decoded_skin.dds_summary.as_deref(), Some("4K BC7"));
+
+        // 4. LibraryLookup O(1) index across all 6 mod categories.
+        let mut library = ModLibrary::default();
+        library.upsert_skin(skin.clone());
+        library.upsert_sound(SoundModRecord {
+            id: "snd-idx".into(),
+            display_name: "Sound".into(),
+            stored_path: paths.sounds_dir().join("snd-idx"),
+            byte_size: 10,
+            imported_at: 1,
+            bank_files: vec![],
+            domain_tags: vec![],
+            verified_game_version: None,
+            preview_image: None,
+            preview_dimensions: None,
+            favorite: false,
+            tags: vec![],
+            source_url: None,
+        });
+        library.upsert_sight(SightRecord {
+            id: "sight-idx".into(),
+            display_name: "Sight".into(),
+            stored_path: paths.sights_dir().join("sight-idx"),
+            byte_size: 10,
+            imported_at: 1,
+            blk_files: vec![],
+            scope: SightScope::AllTanks,
+            has_usersights_structure: false,
+            selected_targets: None,
+            preview_image: None,
+            preview_dimensions: None,
+            favorite: false,
+            tags: vec![],
+            source_url: None,
+        });
+        library.upsert_loc(LocModRecord {
+            id: "loc-idx".into(),
+            display_name: "Loc".into(),
+            stored_path: paths.loc_overlays_dir().join("loc-idx"),
+            byte_size: 10,
+            imported_at: 1,
+            paradigm: LocParadigm::CustomOverlay,
+            target_csv_files: vec![],
+            entry_count: 5,
+            modular_blk_files: vec![],
+            pack_json_name: None,
+            pack_json_kind: None,
+        });
+        library.upsert_hangar(HangarRecord {
+            id: "hangar-idx".into(),
+            display_name: "Hangar".into(),
+            stored_path: paths.hangars_dir().join("hangar-idx"),
+            byte_size: 10,
+            imported_at: 1,
+            entry_blk: "h.blk".into(),
+            mission_blk: None,
+            has_custom_content: false,
+            file_count: 1,
+            preview_image: None,
+            preview_dimensions: None,
+            favorite: false,
+            tags: vec![],
+            source_url: None,
+        });
+        library.upsert_mission(MissionRecord {
+            id: "mission-idx".into(),
+            display_name: "Mission".into(),
+            stored_path: paths.missions_dir().join("mission-idx"),
+            byte_size: 10,
+            imported_at: 1,
+            mission_blks: vec![],
+            has_loc_csv: false,
+            has_custom_content: false,
+            file_count: 1,
+            preview_image: None,
+            preview_dimensions: None,
+            favorite: false,
+            tags: vec![],
+            source_url: None,
+        });
+
+        let idx = library.lookup();
+        assert_eq!(idx.get_skin("skin-dds"), Some(&skin));
+        assert!(idx.get_skin("missing").is_none());
+        assert_eq!(idx.get_sound("snd-idx").unwrap().display_name, "Sound");
+        assert_eq!(idx.get_sight("sight-idx").unwrap().display_name, "Sight");
+        assert_eq!(idx.get_loc("loc-idx").unwrap().display_name, "Loc");
+        assert_eq!(idx.get_hangar("hangar-idx").unwrap().display_name, "Hangar");
+        assert_eq!(
+            idx.get_mission("mission-idx").unwrap().display_name,
+            "Mission"
+        );
+        assert!(idx.contains(ModKind::Skin, "skin-dds"));
+        assert!(idx.contains(ModKind::Sound, "snd-idx"));
+        assert!(idx.contains(ModKind::Sight, "sight-idx"));
+        assert!(idx.contains(ModKind::Localization, "loc-idx"));
+        assert!(idx.contains(ModKind::Hangar, "hangar-idx"));
+        assert!(idx.contains(ModKind::Mission, "mission-idx"));
+        assert!(!idx.contains(ModKind::Skin, "snd-idx"));
     }
 }
