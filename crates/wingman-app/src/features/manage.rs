@@ -457,6 +457,9 @@ pub struct ManageView {
     lightbox_preview: Option<(PreviewSource, Option<[u32; 2]>)>,
     lightbox_focus: FocusHandle,
     lightbox_scroll: ScrollHandle,
+    /// Deferred flag set by `set_category` (which has no `&mut Window`) so any open detail
+    /// `SideSheet` and Lightbox are closed cleanly on the next render frame.
+    close_sheets_pending: bool,
 
     // Scoped docked Sight Detail SideSheet state (strictly owned by ManageView)
     sight_detail_sheet: Entity<DialogState>,
@@ -618,6 +621,7 @@ impl ManageView {
             lightbox_preview: None,
             lightbox_focus: cx.focus_handle(),
             lightbox_scroll: ScrollHandle::new(),
+            close_sheets_pending: false,
             sight_detail_sheet,
             sight_detail_scroll: ScrollHandle::new(),
             sight_detail_search_input,
@@ -2671,6 +2675,13 @@ impl ManageView {
             self.multi_select_mode = false;
             self.selected_ids.clear();
             self.batch_tag_open = false;
+            self.sight_detail_session = None;
+            self.skin_detail_session = None;
+            self.sound_detail_session = None;
+            self.resource_detail_session = None;
+            self.detail_url_editing = false;
+            self.lightbox_preview = None;
+            self.close_sheets_pending = true;
             self.scroll.set_offset(gpui::Point::default());
             self.clear_sound_drag();
             self.pending_reorder = None;
@@ -2730,6 +2741,7 @@ impl ManageView {
             {
                 let _ = weak.update(cx, |view, cx| {
                     if view.category != next {
+                        view.close_all_detail_sheets(window, cx);
                         view.category = next;
                         view.filter = StatusFilter::All;
                         view.tag_filter = None;
@@ -3225,20 +3237,37 @@ impl ManageView {
                 let mod_id_cb = mod_id.to_owned();
                 row.child(
                     div()
+                        .relative()
+                        .w(px(24.))
+                        .h(px(20.))
                         .flex_shrink_0()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(
-                            Checkbox::new(
-                                SharedString::from(format!("{card_id}-select")),
-                                title.clone(),
-                                CheckboxState::from(is_selected),
-                            )
-                            .show_label(false)
-                            .on_change(move |_, _, cx| {
-                                let _ = weak_cb.update(cx, |view, cx| {
-                                    view.toggle_card_selection(mod_id_cb.clone(), false, cx);
-                                });
-                            }),
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    Checkbox::new(
+                                        SharedString::from(format!("{card_id}-select")),
+                                        title.clone(),
+                                        CheckboxState::from(is_selected),
+                                    )
+                                    .show_label(false)
+                                    .on_change(
+                                        move |_, _, cx| {
+                                            let _ = weak_cb.update(cx, |view, cx| {
+                                                view.toggle_card_selection(
+                                                    mod_id_cb.clone(),
+                                                    false,
+                                                    cx,
+                                                );
+                                            });
+                                        },
+                                    ),
+                                ),
                         ),
                 )
             });
@@ -4407,6 +4436,11 @@ impl ManageView {
 
 impl Render for ManageView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.close_sheets_pending {
+            self.close_sheets_pending = false;
+            self.close_all_detail_sheets(window, cx);
+        }
+
         let (snap, manage_playset_id, is_locked, active_snap) = {
             let s = self.store.read(cx);
             (
@@ -5256,6 +5290,7 @@ impl Render for ManageView {
                     let _ = weak.update(cx, |view, cx| {
                         view.sight_detail_session = None;
                         view.detail_url_editing = false;
+                        view.lightbox_preview = None;
                         view.sight_detail_sheet
                             .update(cx, |d, cx| d.close(window, cx));
                         cx.notify();
@@ -5273,6 +5308,7 @@ impl Render for ManageView {
                         {
                             view.sight_detail_session = None;
                             view.detail_url_editing = false;
+                            view.lightbox_preview = None;
                             cx.notify();
                         }
                     });
@@ -5352,6 +5388,7 @@ impl Render for ManageView {
                     let _ = weak.update(cx, |view, cx| {
                         view.skin_detail_session = None;
                         view.detail_url_editing = false;
+                        view.lightbox_preview = None;
                         view.skin_detail_sheet
                             .update(cx, |d, cx| d.close(window, cx));
                         cx.notify();
@@ -5369,6 +5406,7 @@ impl Render for ManageView {
                         {
                             view.skin_detail_session = None;
                             view.detail_url_editing = false;
+                            view.lightbox_preview = None;
                             cx.notify();
                         }
                     });
@@ -5452,6 +5490,7 @@ impl Render for ManageView {
                     let _ = weak.update(cx, |view, cx| {
                         view.sound_detail_session = None;
                         view.detail_url_editing = false;
+                        view.lightbox_preview = None;
                         view.sound_detail_sheet
                             .update(cx, |d, cx| d.close(window, cx));
                         cx.notify();
@@ -5469,6 +5508,7 @@ impl Render for ManageView {
                         {
                             view.sound_detail_session = None;
                             view.detail_url_editing = false;
+                            view.lightbox_preview = None;
                             cx.notify();
                         }
                     });
@@ -5560,6 +5600,7 @@ impl Render for ManageView {
                     let _ = weak.update(cx, |view, cx| {
                         view.resource_detail_session = None;
                         view.detail_url_editing = false;
+                        view.lightbox_preview = None;
                         view.resource_detail_sheet
                             .update(cx, |d, cx| d.close(window, cx));
                         cx.notify();
@@ -5577,6 +5618,7 @@ impl Render for ManageView {
                         {
                             view.resource_detail_session = None;
                             view.detail_url_editing = false;
+                            view.lightbox_preview = None;
                             cx.notify();
                         }
                     });

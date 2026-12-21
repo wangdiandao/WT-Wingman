@@ -354,10 +354,11 @@ pub fn render_sight_canvas(
     } else {
         state.selected_blk_idx.min(blk_count - 1)
     };
-    let active_blk_label = props
-        .blk_files
-        .get(active_blk_idx)
-        .map(|name| format!("{}/{blk_count} · {name}", active_blk_idx + 1));
+    let active_blk_label = props.blk_files.get(active_blk_idx).map(|name| {
+        let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+        let full = format!("{}/{blk_count} · {base}", active_blk_idx + 1);
+        truncate_chars(&full, 24)
+    });
 
     let reticle_canvas = canvas(
         |_bounds, _window, _cx| {},
@@ -444,13 +445,12 @@ pub fn render_sight_canvas(
                 },
             ))
             .child(
-                div().max_w(px(176.)).px(px(4.)).min_w_0().child(
+                div().px(px(4.)).flex_shrink_0().child(
                     Text::new(label_text)
                         .id(SharedString::from(format!("{prefix}-blk-label")))
                         .role(TypeRole::LabelSmall)
                         .monospace(true)
-                        .color_override(white().opacity(0.92))
-                        .truncate_to_container(),
+                        .color_override(white().opacity(0.92)),
                 ),
             )
             .child(optics_toggle_button(
@@ -491,6 +491,17 @@ pub fn render_sight_canvas(
         )
         .test_support()
         .into_any_element()
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let count = text.chars().count();
+    if count <= max_chars {
+        text.to_owned()
+    } else {
+        let mut out: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
 }
 
 fn optics_toggle_button(
@@ -1241,6 +1252,12 @@ mod tests {
             assert!(
                 window.try_find("sight-test-blk-switcher").is_some(),
                 "multi-.blk switcher pill must render when blk_files.len() > 1"
+            );
+            let blk_label = window.find("sight-test-blk-label");
+            assert!(
+                f32::from(blk_label.bounds().size.width) > 30.0,
+                "multi-.blk switcher filename label must stay visible (not collapsed to 0px), got {:?}",
+                blk_label.bounds().size.width
             );
 
             // Toggle night background, illumination, and advance .blk index via real clicks

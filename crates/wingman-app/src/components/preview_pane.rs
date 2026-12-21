@@ -709,14 +709,29 @@ pub fn render_preview_lightbox(
     let on_close_key = Rc::clone(&on_close);
     let on_close_btn = Rc::clone(&on_close);
 
-    let image_content: AnyElement = if tall {
-        let scroll_width = (viewport.width - px(96.)).min(px(920.)).max(px(280.));
-        let rendered_height = match props.dimensions {
+    let max_w = (viewport.width - px(96.)).max(px(240.));
+    let max_h = (viewport.height - px(96.)).max(px(180.));
+    let scrollable_tall = tall
+        && match props.dimensions {
+            Some([w, h]) if w > 0 && h > 0 => (h as f32) > f32::from(max_h) * 1.25,
+            _ => false,
+        };
+
+    let image_content: AnyElement = if scrollable_tall {
+        let (scroll_width, rendered_height) = match props.dimensions {
             Some([w, h]) if w > 0 && h > 0 => {
+                let natural_w = px(w as f32);
+                let width = max_w
+                    .min(px(920.))
+                    .min(natural_w)
+                    .max(px(200.).min(natural_w));
                 let aspect = h as f32 / w as f32;
-                scroll_width * aspect
+                (width, width * aspect)
             }
-            _ => viewport.height * 1.6,
+            _ => {
+                let width = max_w.min(px(920.)).max(px(280.));
+                (width, viewport.height * 1.6)
+            }
         };
 
         let mut scroll_box = div()
@@ -752,13 +767,20 @@ pub fn render_preview_lightbox(
             })
             .into_any_element()
     } else {
-        let max_w = (viewport.width - px(96.)).max(px(240.));
-        let max_h = (viewport.height - px(96.)).max(px(180.));
+        let (stage_w, stage_h) = match props.dimensions {
+            Some([w, h]) if w > 0 && h > 0 => {
+                let wf = w as f32;
+                let hf = h as f32;
+                let scale = (f32::from(max_w) / wf).min(f32::from(max_h) / hf).min(1.0);
+                (px((wf * scale).max(1.0)), px((hf * scale).max(1.0)))
+            }
+            _ => (max_w, max_h),
+        };
 
         div()
             .id(SharedString::from(format!("{prefix}-lightbox-stage")))
-            .w(max_w)
-            .h(max_h)
+            .w(stage_w)
+            .h(stage_h)
             .flex()
             .items_center()
             .justify_center()
