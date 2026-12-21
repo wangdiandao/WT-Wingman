@@ -190,7 +190,7 @@ crates/wingman-app/src/
 
 ### UI 解耦红线
 
-1. **分域只读快照（Sliced Snapshot Projection）**：`AppSnapshot` 按业务域拆分为独立 `Arc` 子树并附带单调 `Revision`，所有字段严格源自真实游戏/压缩包文件或用户显式录入的可选标注，严禁构造假数据；全部 5 类资源视图切片均投影可选的外部预览路径（`1600px` 主图与 `640px` 列表缩略图）、持久化 `[width, height]` 尺寸（供 UI 零解码判定 `w/h <= 1.15` Cover 与 `w/h > 1.15` Contain）以及可选 `favorite` / `tags` / `source_url`：
+1. **分域只读快照（Sliced Snapshot Projection）**：`AppSnapshot` 按业务域拆分为独立 `Arc` 子树并附带单调 `Revision`，所有字段严格源自真实游戏/压缩包文件或用户显式录入的可选标注，严禁构造假数据；全部 5 类资源视图切片均投影可选的外部预览路径（`1600px` 主图供 `4:5` 网格卡片、`SideSheet` 与灯箱共享高清纹理缓存，`640px` `.thumb.webp` 供紧凑 `44×44px` 音效行使用）、持久化 `[width, height]` 尺寸（供 UI 零解码判定 `w/h <= 1.15` Cover 与 `w/h > 1.15` Contain）以及可选 `favorite` / `tags` / `source_url`：
    - `overview: Arc<OverviewSlice>`（当前游戏目录、客户端来源、版本、运行态、`config.blk` 开关含 `hangarBlk`、当前激活播放集/纯净模式、6 类资源计数与磁盘统计）
    - `skins: Arc<SkinsSlice>`（涂装索引、载具 ID、缺失纹理告警、预览/标注元数据、计数）
    - `sounds: Arc<SoundsSlice>`（当前播放集按优先级排序的音效包——覆盖语音包、VWS、武器/引擎/击杀音效与音乐，`.bank` `SoundDomainTag` 音频域分类、冲突图、最终生效文件映射、预览/标注元数据）
@@ -236,7 +236,7 @@ crates/wingman-app/src/
   - 纯 `.exe`/`.dll` 工具与安装包仍直接拒绝导入；混入有效 Mod 的安装器予以剥离并告警；缺失 `.blk` 的残缺涂装或无法解析的二进制 `.blk` 明确提示而不误入库；
   - 面对**多变体载荷**（如分目录存放的多版本同名 `.bank`、包含多款载具目录的涂装合集、含多套可选文件的自定义文本 CSV），自动拆分为可选的 `ImportVariant` 交由用户选择，绝不静默互相覆盖。
 - **导入前预览与重复/更新原地替换**：嗅探阶段同步提取压缩包/目录中的附带预览图（`preview.*`/`cover.*`/`screenshot.*` 等）或炮镜 `SightGeometry` 供 `ImportSheet` 进行导入前可视化预览，并与现有受管库执行重复/更新匹配；当检测到已有 Mod 时，用户可选择**「替换已有 Mod」**（原子替换受管载荷并按需对账，同时完整保留原 `id`、封面图、收藏、自定义标签、来源链接及所有播放集绑定）或**「作为新 Mod 导入」**。
-- **外部隔离预览图管线（零游戏污染）**：5 类资源（涂装、音效、炮镜、机库、任务）的预览图由 `wingman-mods` 无头解码并等比缩放，通过原子写盘保存为 `<data_root>/previews/<kind>/<mod_id>.webp`（主图长边上限 `1600px`，适配高分屏 `384×480px` 抽屉与灯箱）与 HiDPI 列表缩略图 `.thumb.webp`（长边上限 `640px`，适配动态 `4:5` 竖向海报卡片），同时在索引记录 `[width, height]` 供 UI 在统一的 `4:5` 预览框中零解码判定竖/方图 `Cover`（`w/h <= 1.15`）或横图 `Contain`（`w/h > 1.15`）。支持导入自动提取、涂装无封面时的主 DDS 2D 预览生成回退、以及剪贴板 `Ctrl+V`/拖放/文件选择器替换；删除 Mod 时同步清理对应预览文件，全程绝不向 `<WT_ROOT>` 写入任何预览文件。
+- **外部隔离预览图管线（零游戏污染）**：5 类资源（涂装、音效、炮镜、机库、任务）的预览图由 `wingman-mods` 无头解码并直接从原图执行单次高质量等比缩放（`<= 4096px` 使用 Lanczos3，`> 4096px` 使用 CatmullRom，避免二次重采样发糊），通过原子写盘保存为 `<data_root>/previews/<kind>/<mod_id>.webp`（主图长边上限 `1600px` 无损 WebP，由动态 `4:5` 竖向海报卡片、`384×480px` 抽屉与灯箱共享 GPUI 纹理缓存，杜绝旧缩略图、细长竖图或高分屏放大发糊）与紧凑列表缩略图 `.thumb.webp`（长边上限 `640px`，供 `44×44px` 音效行以 `ObjectFit::Cover` 渲染），同时在索引记录 `[width, height]` 供 UI 在统一的 `4:5` 预览框中零解码判定竖/方图 `Cover`（`w/h <= 1.15`）或横图 `Contain`（`w/h > 1.15`）。支持导入自动提取、涂装无封面时的主 DDS 2D 预览生成回退、以及剪贴板 `Ctrl+V`/拖放/文件选择器替换（更新或清除后同步失效 GPUI 图像缓存）；删除 Mod 时同步清理对应预览文件，全程绝不向 `<WT_ROOT>` 写入任何预览文件。
 - **播放集（Playset）事务化部署、账本与 6 类资源规则**：
   - 托管资源默认按类型存入游戏目录外的受管库；内置虚拟态 **`Vanilla / 纯净模式`**（`active_playset_id = None`）与多个命名 **播放集（Playset）**（支持新建、**复制播放集**完整克隆全部资源启停/音效顺序/禁用 `.bank`/激活机库及文本工作区、以及删除）统一驱动部署对账（`reconcile_playset`）；
   - 切换播放集或进入纯净模式时，**仅清理部署账本登记的路径**（并安全卸载 WT-Wingman 写入的 `localization.blk` 条目及移除 `config.blk` 顶层 `hangarBlk`），绝不误删游戏本体或玩家未纳管的私有文件；
