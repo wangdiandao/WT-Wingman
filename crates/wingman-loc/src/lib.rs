@@ -21,7 +21,8 @@ pub use blk::{
 pub use compiler::{
     CompileReport, KeyDiagnostic, ModularDeployReport, OverlayConflict, WINGMAN_MODULAR_DIR,
     build_overlay_csv_table, compile_overlays_onto_table, compile_overlays_to_dir,
-    deploy_modular_overlays, rebase_overlays_against_base, undeploy_modular_overlays,
+    deploy_modular_overlays, deploy_workspace_modular, rebase_overlays_against_base,
+    undeploy_modular_overlays,
 };
 pub use csv::{CsvRow, CsvTable, DetectedEncoding, LineEnding, is_id_header, strip_angle_brackets};
 pub use detect::{
