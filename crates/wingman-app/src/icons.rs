@@ -1,11 +1,14 @@
-//! Cached Material Symbols icon helpers with outlined/filled variable-axis switching.
+//! Cached Material Symbols icon helpers and embedded WT-Wingman brand logo image.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock, RwLock};
 
+use gpui::{Image, ImageFormat};
 use gpui_material::Icon;
 use gpui_material_symbols::{Style as SymbolStyle, Symbol};
+
+const BRAND_LOGO_SVG: &[u8] = include_bytes!("../../../assets/logo.svg");
 
 type SymbolCacheKey = (Symbol, SymbolStyle, bool);
 
@@ -62,4 +65,13 @@ pub fn symbol_icon(symbol: Symbol) -> Icon {
 /// Returns a rounded filled (`FILL=1`) Material Symbol [`Icon`].
 pub fn symbol_icon_filled(symbol: Symbol) -> Icon {
     Icon::svg_data(cached_symbol_svg_bytes(symbol, SymbolStyle::Rounded, true))
+}
+
+/// Returns the cached full-color WT-Wingman brand logo [`Image`] backed by `assets/logo.svg`.
+pub fn brand_logo_image() -> Arc<Image> {
+    static BRAND_LOGO: OnceLock<Arc<Image>> = OnceLock::new();
+    Arc::clone(
+        BRAND_LOGO
+            .get_or_init(|| Arc::new(Image::from_bytes(ImageFormat::Svg, BRAND_LOGO_SVG.to_vec()))),
+    )
 }
