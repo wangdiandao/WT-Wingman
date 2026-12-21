@@ -173,18 +173,18 @@ crates/wingman-app/src/
 │   └── update_dialog.rs     # 应用内更新弹窗（CHANGELOG 展示与 SHA-256 校验安装）
 ├── components/              # 跨资源复用的纯展示/交互组件（零跨 feature 状态耦合）
 │   ├── preview_pane.rs      # 自适应 410px SideSheet 预览组件（16:9 Cover / 280px Contain + 灯箱 + Ctrl+V/拖放）
-│   ├── sight_canvas.rs      # 基于 wingman-blk::SightGeometry 的 410×260px 原生 GPUI Canvas 准星预览
+│   ├── sight_canvas.rs      # 基于 wingman-blk::SightGeometry 的批处理 GPU 原生 Canvas 准星预览（Loading/Ready/Error 等高光学框 + 全窗口交互式准星灯箱）
 │   ├── import_sheet.rs      # 导入确认抽屉（附带预览图/炮镜 Canvas、多变体与重复替换选择）
 │   ├── playset_menu.rs      # 196px 等宽播放集菜单（新建 / 复制 / 删除）
 │   └── *_detail_sheet.rs    # 5 类资源贴边 SideSheet（上下项切换、内联启停、收藏、自定义标签、可选来源链接）
 └── features/                # 各功能域完全自治，零交叉依赖
     ├── overview/            # 首页状态、播放集下拉菜单（含纯净模式）、config.blk 摘要、6 类资源汇总
-    ├── skins/               # 虚拟化涂装网格（渐进缩略图）、排序/收藏/标签筛选、多选批量操作、SkinDetailSheet（DdsTextureInfo + 可点击载具筛选）
-    ├── sounds/              # 音效优先级列表（渐进缩略图）、冲突提示、SoundDetailSheet（SoundDomainTag 分组全选开关）与生效映射抽屉
-    ├── sights/              # 炮镜网格（渐进缩略图）、多选批量操作、SightDetailSheet（Canvas 准星 + 截图切换 + 载具目标）
+    ├── skins/               # 响应式 3/2 列纵向等高卡片（310px + 172px 预览框 + 快捷收藏）、排序/收藏/标签筛选、多选批量操作、SkinDetailSheet（可点击载具筛选）
+    ├── sounds/              # 音效优先级列表（64px 行 + 渐进缩略图 + 快捷收藏 + 整行点击/拖拽）、SoundDetailSheet（乐观局部状态防闪烁 + SoundDomainTag 分组开关）与生效映射抽屉
+    ├── sights/              # 响应式 3/2 列纵向等高卡片、多选批量操作、乐观即时打开 SightDetailSheet（封面 + Canvas 准星垂直排布 + 准星灯箱 + 折叠载具胶囊）
     ├── localization/        # 左侧文件导航（含收藏文本）+ 虚拟化 CSV 直编表、后台跨文件模糊搜索、来源撤回、全宽 Diff 审查与应用
-    ├── hangars/             # 自定义机库互斥单选列表（渐进缩略图）、入口 .blk 与自定义 content/ 资产信息
-    ├── missions/            # 自定义任务与试车场多选列表（渐进缩略图）、多选批量操作、.blk / usr_*.csv / content/ 资产信息
+    ├── hangars/             # 自定义机库互斥单选纵向卡片、入口 .blk 与自定义 content/ 资产信息
+    ├── missions/            # 自定义任务与试车场多选纵向卡片、多选批量操作、.blk / usr_*.csv / content/ 资产信息
     └── settings/            # 游戏目录探测与选择、备份/资源库目录、部署策略、界面语言
 ```
 
@@ -192,14 +192,14 @@ crates/wingman-app/src/
 
 1. **分域只读快照（Sliced Snapshot Projection）**：`AppSnapshot` 按业务域拆分为独立 `Arc` 子树并附带单调 `Revision`，所有字段严格源自真实游戏/压缩包文件或用户显式录入的可选标注，严禁构造假数据；全部 5 类资源视图切片均投影可选的外部预览路径（主图与列表缩略图）、持久化 `[width, height]` 尺寸（供 UI 零解码判定 `w/h >= 1.35` 与 `< 1.35`）以及可选 `favorite` / `tags` / `source_url`：
    - `overview: Arc<OverviewSlice>`（当前游戏目录、客户端来源、版本、运行态、`config.blk` 开关含 `hangarBlk`、当前激活播放集/纯净模式、6 类资源计数与磁盘统计）
-   - `skins: Arc<SkinsSlice>`（涂装索引、载具 ID、`DdsTextureInfo` 分辨率/压缩摘要、缺失纹理告警、预览/标注元数据、计数）
+   - `skins: Arc<SkinsSlice>`（涂装索引、载具 ID、缺失纹理告警、预览/标注元数据、计数）
    - `sounds: Arc<SoundsSlice>`（当前播放集按优先级排序的音效包——覆盖语音包、VWS、武器/引擎/击杀音效与音乐，`.bank` `SoundDomainTag` 音频域分类、冲突图、最终生效文件映射、预览/标注元数据）
-   - `sights: Arc<SightsSlice>`（炮镜索引、目标作用域、检测到的 UID / 旧版 `UserSights` 路径、预览/标注元数据；`SightGeometry` 按需由 `WingmanCore` 加载供原生 Canvas 渲染）
+   - `sights: Arc<SightsSlice>`（炮镜索引、目标作用域、检测到的 UID / 旧版 `UserSights` 路径、预览/标注元数据；`SightGeometry` 按需由 `WingmanCore` 异步加载并通过单调请求代次 `sight_geometry_req_gen` 丢弃过期结果）
    - `localization: Arc<LocalizationSlice>`（`lang/` 与 `localization.blk` 健康度、官方 CSV 文件及修改统计、来源批次摘要与当前播放集已修改词条计数）
    - `hangars: Arc<HangarsSlice>`（机库索引、入口 `<hangar>.blk`、可选伴生任务 `.blk`、自定义 `content/pkg_local/` 标记、单播放集互斥单选激活态、预览/标注元数据）
    - `missions: Arc<MissionsSlice>`（自定义任务与试车场索引、任务 `.blk` 清单、`usr_*.csv` 与自定义 `content/` 标记、单播放集多选启用态、预览/标注元数据）
    - `settings: Arc<SettingsSlice>`（游戏目录列表、备份/资源库目录、部署策略、语言与启动恢复 `StoreNotice`）
-2. **局部状态私有化**：输入框、搜索词、排序方式、收藏/标签筛选态、多选集合、灯箱开关、炮镜 Canvas 视图切换（日夜/照明/多 `.blk`/`准星` vs `截图`）、滚动句柄与未保存表单草稿全部归属各自 `Feature` / 组件的局部状态。
+2. **局部状态私有化**：输入框、搜索词、排序方式、收藏/标签筛选态、多选集合、图片/准星灯箱开关、音效 `.bank` 乐观切换状态（`pending_bank_disabled` 避免回弹闪烁）、炮镜 Canvas 视图状态（日夜/照明/多 `.blk`、单调请求代次、目标胶囊展开态）、滚动句柄与未保存表单草稿全部归属各自 `Feature` / 组件的局部状态。
 3. **宿主化浮层（消灭全局 `ActiveModal`）**：`AppShell` 仅提供 `ShellHandle::open_sheet(...)` 与 `ShellHandle::confirm(...)`，功能切片提交自包含视图 Entity，增删面板无需改动全局枚举。
 
 <a id="core-backend-subsystems"></a>
@@ -242,7 +242,7 @@ crates/wingman-app/src/
   - 切换播放集或进入纯净模式时，**仅清理部署账本登记的路径**（并安全卸载 WT-Wingman 写入的 `localization.blk` 条目及移除 `config.blk` 顶层 `hangarBlk`），绝不误删游戏本体或玩家未纳管的私有文件；
   - 同卷默认优先使用 NTFS 硬链接/目录联接实现零空间冗余与毫秒级启停，跨卷或配置为始终复制时回退至 SHA-256 校验复制；
   - **音效（`sound/mod/`）**：已启用音效包在当前播放集内按优先级队列解析，同名 `.bank` 由高优先级包胜出部署至 `sound/mod/`，所有冲突输出为结构化 `BankConflict` 透明呈现；每个 `.bank` 具备真实 `SoundDomainTag` 音频域归属，支持按音频域一键批量启停并在单次对账中落盘；
-  - **炮镜（`UserSights/`）**：提供按需加载的 `wingman-blk::SightGeometry` 供原生 GPUI Canvas 渲染 `410×260px` 准星预览（含日夜背景、`crosshairLightColor` 照明高亮与多 `.blk` 切换）；
+  - **炮镜（`UserSights/`）**：按需异步加载 `wingman-blk::SightGeometry`（单调请求代次防乱序），供原生 GPUI Canvas 以批处理 GPU 路径与视口裁剪渲染 `410×260px` 准星预览及全窗口交互式准星灯箱（支持日夜背景、`crosshairLightColor` 照明高亮、多 `.blk` 切换与无法解析 `.blk` 的等高错误回退框）；
   - **机库（单选互斥）**：每个播放集仅允许激活 **1 个机库**（受《战争雷霆》单一 `hangarBlk` 约束）；部署时将 `<hangar>.blk`、可选伴生任务 `.blk` 与 `content/pkg_local/` 资产按部署账本落盘至 `<WT_ROOT>/` 并无损写入 `config.blk` 顶层 `hangarBlk:t="<hangar>.blk"`；停用或回滚至纯净模式时，完整清理账本登记的机库文件并移除 `config.blk` 中的 `hangarBlk`；
   - **任务 / 试车场（多选启用）**：单个播放集可同时启用多个自定义任务/试车场，按部署账本部署至 `<WT_ROOT>/UserMissions/`（`*.blk` + `usr_*.csv`）及可选 `<WT_ROOT>/content/`，停用或切换纯净模式时精准清理账本记录，绝不触碰玩家自建私有任务。
 
@@ -269,4 +269,4 @@ flowchart LR
 - **默认落盘于程序安装目录**：受管备份/资源库目录默认位于程序安装目录下（如 `<exe_dir>/WT-Wingman-Data` 或 `<exe_dir>/data`，内部组织 `library/{skins,sounds,sights,hangars,missions}`、`previews/{skins,sounds,sights,hangars,missions}`、`loc_workspaces/` 与 `backups/`），可在设置页自定义或通过 `--data-dir` / `WT_WINGMAN_DATA_DIR` 覆盖；若安装目录不可写则自动安全回退至用户本地数据目录，Debug 构建使用隔离目录避免污染正式数据。
 - **可同步域（`SyncableConfig`, `settings.toml`）**：界面语言、部署策略（`AutoHardlink` / `AlwaysCopy`）、播放集（Playset）定义（支持新建、复制、删除，含单选机库、多选任务与其余受管资源启停）、音效优先级与禁用 `.bank` 覆写、以及文本覆写排序。
 - **本机环境域（`LocalMachineConfig`, `local.toml`）**：已探测与选定的《战争雷霆》安装路径、备份/资源库目录、窗口几何尺寸与本机环境状态。
-- **资源库索引与部署账本**：仅持久化可从真实文件提取的元数据（Mod 清单、载具 ID、`DdsTextureInfo` 摘要、`.bank` 清单与音频域、炮镜作用域、本地化范式、机库入口 `.blk`/伴生任务与自定义 `content/` 标记、任务 `.blk`/`usr_*.csv`/自定义 `content/` 标记及部署账本），以及位于游戏目录之外的可选预览引用（`preview_image`、`preview_dimensions`）与用户显式录入的可选标注（`favorite`、`tags`、`source_url`，未设置时省略不序列化，绝不编造），经由 `.tmp -> sync_all -> rename` 原子写入；配置文件损坏时自动隔离为 `.broken-<unix>` 并从 `.bak` 恢复，通过 `StoreNotice` 清晰提示。
+- **资源库索引与部署账本**：仅持久化可从真实文件提取的元数据（Mod 清单、载具 ID、`.bank` 清单与音频域、炮镜作用域、本地化范式、机库入口 `.blk`/伴生任务与自定义 `content/` 标记、任务 `.blk`/`usr_*.csv`/自定义 `content/` 标记及部署账本），以及位于游戏目录之外的可选预览引用（`preview_image`、`preview_dimensions`）与用户显式录入的可选标注（`favorite`、`tags`、`source_url`，未设置时省略不序列化，绝不编造），经由 `.tmp -> sync_all -> rename` 原子写入；配置文件损坏时自动隔离为 `.broken-<unix>` 并从 `.bak` 恢复，通过 `StoreNotice` 清晰提示。
