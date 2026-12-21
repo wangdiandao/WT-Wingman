@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="WT-Wingman">
+  <defs>
+    <linearGradient id="wt-red" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#C62B00"/>
+      <stop offset="100%" stop-color="#9E2200"/>
+    </linearGradient>
+    <linearGradient id="wt-gun" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#123646"/>
+      <stop offset="100%" stop-color="#0C2430"/>
+    </linearGradient>
+    <filter id="wt-shadow" x="-16%" y="-16%" width="132%" height="136%">
+      <feDropShadow dx="0" dy="3.5" stdDeviation="4" flood-color="#000000" flood-opacity="0.34"/>
+    </filter>
+  </defs>
+
+  <g transform="translate(128,126) scale(0.92) translate(-128,-128)">
+    <!-- 1. Die-cut white sticker backing with soft shadow -->
+    <g filter="url(#wt-shadow)">
+      <path d="M128,18 Q166,86 238,128 Q166,170 128,238 Q90,170 18,128 Q90,86 128,18 Z" fill="#FFFFFF" stroke="#FFFFFF" stroke-width="24" stroke-linejoin="round"/>
+      <g transform="translate(125,131) rotate(17) translate(-96,-58) scale(1.04)">
+        <path d="M12,10 L132,10 L139,3 L154,3 L154,19 L160,21 L172,15 L170,29 L191,32 L191,38 C180,40 176,47 178,56 L189,103 L196,105 L195,121 L148,121 L148,111 L155,107 L150,74 L141,87 L115,87 L105,74 L22,74 L4,55 L2,46 L0,46 L0,25 L2,25 L4,19 Z" fill="#FFFFFF" stroke="#FFFFFF" stroke-width="24" stroke-linejoin="round"/>
+      </g>
+    </g>
+
+    <!-- 2. Shattered War Thunder crimson diamond shards -->
+    <g fill="url(#wt-red)">
+      <polygon points="128,24 91,72 110,88 139,86 147,48"/>
+      <polygon points="155,56 196,100 142,104"/>
+      <polygon points="24,128 63,94 88,136 47,148"/>
+      <polygon points="232,128 205,110 208,143"/>
+      <polygon points="86,178 110,178 101,201"/>
+      <polygon points="119,174 165,174 173,184 128,232 109,207"/>
+      <polygon points="171,171 183,171 177,181"/>
+    </g>
+
+    <!-- 3. White separation halo + Apex Wingman silhouette -->
+    <g transform="translate(125,131) rotate(17) translate(-96,-58) scale(1.04)">
+      <path d="M12,10 L132,10 L139,3 L154,3 L154,19 L160,21 L172,15 L170,29 L191,32 L191,38 C180,40 176,47 178,56 L189,103 L196,105 L195,121 L148,121 L148,111 L155,107 L150,74 L141,87 L115,87 L105,74 L22,74 L4,55 L2,46 L0,46 L0,25 L2,25 L4,19 Z" fill="#FFFFFF" stroke="#FFFFFF" stroke-width="9" stroke-linejoin="round"/>
+
+      <path d="M12,10 L18,10 L18,13 L23,13 L23,10 L30,10 L30,13 L35,13 L35,10 L42,10 L42,13 L47,13 L47,10 L54,10 L54,13 L59,13 L59,10 L66,10 L66,13 L71,13 L71,10 L78,10 L78,13 L83,13 L83,10 L90,10 L90,13 L95,13 L95,10 L102,10 L102,13 L107,13 L107,10 L132,10 L139,3 L154,3 L154,19 L160,21 L172,15 L170,29 L191,32 L191,38 C180,40 176,47 178,56 L189,103 L196,105 L195,121 L148,121 L148,111 L155,107 L150,74 L141,87 L115,87 L105,74 L72,74 L72,78 L66,78 L66,74 L60,74 L60,78 L54,78 L54,74 L48,74 L48,78 L42,78 L42,74 L36,74 L36,78 L30,78 L30,74 L22,74 L4,55 L2,46 L0,46 L0,25 L2,25 L4,19 Z" fill="url(#wt-gun)"/>
+
+      <!-- Essential through-holes & revolver cylinder flutes -->
+      <rect x="85" y="22" width="22" height="6" rx="3" fill="#FFFFFF"/>
+      <rect x="85" y="42" width="22" height="6" rx="3" fill="#FFFFFF"/>
+      <polygon points="161,24 167,19.5 166,27" fill="#FFFFFF"/>
+      <polygon points="113,61 146,61 141,81 119,81" fill="#FFFFFF"/>
+      <path d="M133,60 L139.5,60 L132,77 L126.5,75.5 Z" fill="url(#wt-gun)"/>
+      <rect x="188.5" y="109" width="3.8" height="8" rx="1.5" fill="#FFFFFF"/>
+    </g>
+  </g>
+</svg>
