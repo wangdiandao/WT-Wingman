@@ -12,9 +12,9 @@ use gpui::Context;
 use wingman_core::{
     AppSnapshot, CommitImportOptions, CommitImportReport, CoreError, DataPaths, DeployStrategy,
     DetectedInstallation, HangarDetails, Language, MissionDetails, MissionRecord, ModKind, Playset,
-    ReconcileReport, SightDetails, SightPatchReport, SightRecord, SightScope, SkinDetails,
-    SkinFixReport, SkinRecord, SniffResult, SoundModRecord, StoreNotice, ThemeMode, UiDensity,
-    WingmanCore,
+    ReconcileReport, SavedPreview, SightDetails, SightGeometry, SightPatchReport, SightRecord,
+    SightScope, SkinDetails, SkinFixReport, SkinRecord, SniffResult, SoundDomainTag,
+    SoundModRecord, StoreNotice, ThemeMode, UiDensity, WingmanCore,
 };
 use wingman_sys::{ProcessChecker, SystemProcessChecker};
 
@@ -786,6 +786,151 @@ pub fn patch_sight_match_exp_class_on_core(
     lock_and_run(core, |c| {
         c.patch_sight_match_exp_class(sight_id).map_err(Box::new)
     })
+}
+
+/// Saves a mod's preview image from raw encoded image bytes via
+/// [`WingmanCore::set_mod_preview_bytes`].
+pub fn set_mod_preview_bytes_on_core(
+    core: &Arc<Mutex<AppCore>>,
+    kind: ModKind,
+    id: &str,
+    bytes: &[u8],
+) -> (StoreResult<SavedPreview>, AppSnapshot) {
+    lock_and_run(core, |c| {
+        c.set_mod_preview_bytes(kind, id, bytes).map_err(Box::new)
+    })
+}
+
+/// Saves a mod's preview image from a local file path via
+/// [`WingmanCore::set_mod_preview_from_path`].
+pub fn set_mod_preview_from_path_on_core(
+    core: &Arc<Mutex<AppCore>>,
+    kind: ModKind,
+    id: &str,
+    path: &Path,
+) -> (StoreResult<SavedPreview>, AppSnapshot) {
+    lock_and_run(core, |c| {
+        c.set_mod_preview_from_path(kind, id, path)
+            .map_err(Box::new)
+    })
+}
+
+/// Generates a 2D preview image from a managed skin's primary DDS texture via
+/// [`WingmanCore::generate_skin_dds_preview`].
+pub fn generate_skin_dds_preview_on_core(
+    core: &Arc<Mutex<AppCore>>,
+    skin_id: &str,
+) -> (StoreResult<SavedPreview>, AppSnapshot) {
+    lock_and_run(core, |c| {
+        c.generate_skin_dds_preview(skin_id).map_err(Box::new)
+    })
+}
+
+/// Clears a managed mod's preview image and removes its files under `<data_root>/previews/` via
+/// [`WingmanCore::clear_mod_preview`].
+pub fn clear_mod_preview_on_core(
+    core: &Arc<Mutex<AppCore>>,
+    kind: ModKind,
+    id: &str,
+) -> (StoreResult<()>, AppSnapshot) {
+    lock_and_run(core, |c| c.clear_mod_preview(kind, id).map_err(Box::new))
+}
+
+/// Updates a managed mod's favorite star flag via [`WingmanCore::set_mod_favorite`].
+pub fn set_mod_favorite_on_core(
+    core: &Arc<Mutex<AppCore>>,
+    kind: ModKind,
+    id: &str,
+    favorite: bool,
+) -> (StoreResult<()>, AppSnapshot) {
+    lock_and_run(core, |c| {
+        c.set_mod_favorite(kind, id, favorite).map_err(Box::new)
+    })
+}
+
+/// Replaces a managed mod's custom tags via [`WingmanCore::set_mod_tags`].
+pub fn set_mod_tags_on_core(
+    core: &Arc<Mutex<AppCore>>,
+    kind: ModKind,
+    id: &str,
+    tags: Vec<String>,
+) -> (StoreResult<()>, AppSnapshot) {
+    lock_and_run(core, |c| c.set_mod_tags(kind, id, tags).map_err(Box::new))
+}
+
+/// Sets or clears a managed mod's optional source URL via [`WingmanCore::set_mod_source_url`].
+pub fn set_mod_source_url_on_core(
+    core: &Arc<Mutex<AppCore>>,
+    kind: ModKind,
+    id: &str,
+    url: Option<String>,
+) -> (StoreResult<()>, AppSnapshot) {
+    lock_and_run(core, |c| {
+        c.set_mod_source_url(kind, id, url).map_err(Box::new)
+    })
+}
+
+/// Batch disables or re-enables all `.bank` files matching `domain` inside a sound mod via
+/// [`WingmanCore::set_sound_domain_disabled`].
+pub fn set_sound_domain_disabled_on_core(
+    core: &Arc<Mutex<AppCore>>,
+    playset_id: Option<&str>,
+    sound_id: &str,
+    domain: SoundDomainTag,
+    disabled: bool,
+) -> (StoreResult<()>, AppSnapshot) {
+    lock_and_run(core, |c| {
+        c.set_sound_domain_disabled(playset_id, sound_id, domain, disabled)
+            .map_err(Box::new)
+    })
+}
+
+/// Batch enables or disables multiple mods inside `playset_id` via
+/// [`WingmanCore::batch_set_mods_enabled`].
+pub fn batch_set_mods_enabled_on_core(
+    core: &Arc<Mutex<AppCore>>,
+    playset_id: Option<&str>,
+    kind: ModKind,
+    ids: &[String],
+    enabled: bool,
+) -> (StoreResult<usize>, AppSnapshot) {
+    lock_and_run(core, |c| {
+        c.batch_set_mods_enabled(playset_id, kind, ids, enabled)
+            .map_err(Box::new)
+    })
+}
+
+/// Permanently deletes multiple mods from the managed library via
+/// [`WingmanCore::batch_delete_mods`].
+pub fn batch_delete_mods_on_core(
+    core: &Arc<Mutex<AppCore>>,
+    kind: ModKind,
+    ids: &[String],
+) -> (StoreResult<usize>, AppSnapshot) {
+    lock_and_run(core, |c| c.batch_delete_mods(kind, ids).map_err(Box::new))
+}
+
+/// Adds a custom tag to multiple managed mods via [`WingmanCore::batch_add_tag`].
+pub fn batch_add_tag_on_core(
+    core: &Arc<Mutex<AppCore>>,
+    kind: ModKind,
+    ids: &[String],
+    tag: &str,
+) -> (StoreResult<usize>, AppSnapshot) {
+    lock_and_run(core, |c| c.batch_add_tag(kind, ids, tag).map_err(Box::new))
+}
+
+/// Loads and parses [`SightGeometry`] from a managed sight's `.blk` file via
+/// [`WingmanCore::load_sight_geometry`] (safe for background threads).
+pub fn load_sight_geometry_on_core(
+    core: &Arc<Mutex<AppCore>>,
+    sight_id: &str,
+    blk_rel_path: Option<&str>,
+) -> StoreResult<(String, SightGeometry)> {
+    let guard = core.lock().expect("WingmanCore mutex poisoned");
+    guard
+        .load_sight_geometry(sight_id, blk_rel_path)
+        .map_err(Box::new)
 }
 
 /// Formats a real byte size into a compact human-readable string (`B` / `KB` / `MB` / `GB`).

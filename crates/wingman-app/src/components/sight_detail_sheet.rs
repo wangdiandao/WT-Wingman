@@ -1,12 +1,14 @@
 //! Docked Material 3 Sight Detail `SideSheet` (`SheetEdge::End`, `SheetMode::Modal`,
 //! `SheetPlacement::Docked`) scoped to [`crate::features::manage::ManageView`].
 //!
-//! Unified search-dropdown + clickable capsule target selector for both structured
-//! `UserSights/<target>/` packs and bare `.blk` sights:
-//! - Fuzzy search across supported targets (matching both localized `units.csv` names and raw IDs)
-//! - Dropdown shows ONLY supported vehicles using their localized display names; clicking applies immediately
-//! - Currently applied targets render below as clickable capsules (localized names); clicking removes immediately
-//! - Zero file list clutter.
+//! Features:
+//! - Shared prev/next navigation, favorite star, and inline enable toggle
+//! - Dual-mode preview area: native GPU vector reticle renderer (`render_sight_canvas`) paired with
+//!   an optional cover screenshot (`render_preview_pane`) behind a compact `Reticle` / `Screenshot`
+//!   segmented toggle
+//! - Unified search-dropdown + clickable capsule target selector for both structured
+//!   `UserSights/<target>/` packs and bare `.blk` sights
+//! - Custom tags & optional source URL metadata
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
@@ -18,12 +20,21 @@ use gpui::{
 };
 use gpui_material::theme::ColorRole;
 use gpui_material::{
-    Banner, Button, ControlSize, DialogCloseReason, DialogState, Scrollbar, SemanticTone, Sheet,
+    Banner, Button, ButtonGroup, ButtonGroupItem, ButtonGroupSelection, ButtonGroupWidth,
+    ControlSize, DialogCloseReason, DialogState, LinearProgress, Scrollbar, SemanticTone, Sheet,
     SheetEdge, SheetMode, SheetPlacement, Text, TextField, TextFieldState,
 };
 use gpui_material_symbols::Symbol;
-use wingman_core::{SightDetails, SightRecord, SightScope};
+use wingman_core::{SightDetails, SightGeometry, SightRecord, SightScope};
 
+use crate::components::detail_meta::{
+    DetailMetaCallbacks, DetailMetaState, localized_sight_canvas_labels, render_detail_footer,
+    render_detail_header_bar, render_detail_preview_pane, render_detail_tags_and_source,
+};
+use crate::components::sight_canvas::{
+    SIGHT_CANVAS_CORNER_RADIUS_PX, SIGHT_CANVAS_HEIGHT_PX, SightCanvasProps, SightCanvasState,
+    SightCanvasStateChangeFn, render_sight_canvas,
+};
 use crate::components::{
     DETAIL_RENAME_ROW_HEIGHT_PX, TOOLBAR_CONTROL_HEIGHT_PX, render_toolbar_search_field, tonal_pill,
 };
@@ -34,6 +45,33 @@ use crate::theme::role_color;
 /// Maximum dropdown search suggestions rendered simultaneously below the search input.
 const MAX_DROPDOWN_RESULTS: usize = 12;
 
+/// Dual-mode preview tab inside the Sight Detail `SideSheet`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SightPreviewMode {
+    /// Live vector reticle preview rendered from `.blk` [`SightGeometry`].
+    #[default]
+    Reticle,
+    /// User-attached / bundled cover screenshot managed via `preview_pane`.
+    Screenshot,
+}
+
+impl SightPreviewMode {
+    const fn as_id(self) -> &'static str {
+        match self {
+            Self::Reticle => "reticle",
+            Self::Screenshot => "screenshot",
+        }
+    }
+
+    fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "reticle" => Some(Self::Reticle),
+            "screenshot" => Some(Self::Screenshot),
+            _ => None,
+        }
+    }
+}
+
 /// Active Sight Detail inspection/edit session owned locally by `ManageView`.
 #[derive(Debug, Clone)]
 pub struct SightDetailSession {
@@ -43,6 +81,16 @@ pub struct SightDetailSession {
     pub display_name: String,
     /// Current on-disk byte size of the managed sight directory.
     pub byte_size: u64,
+    /// Available `.blk` relative paths inside the managed sight for multi-`.blk` reticle preview.
+    pub blk_files: Vec<String>,
+    /// Active preview mode (`Reticle` vector canvas vs `Screenshot` cover image).
+    pub preview_mode: SightPreviewMode,
+    /// Interactive optics state (day/night backdrop, illumination, selected `.blk` index).
+    pub canvas_state: SightCanvasState,
+    /// Lazily loaded [`SightGeometry`] for the currently selected `.blk` file.
+    pub geometry: Option<SightGeometry>,
+    /// `true` while [`SightGeometry`] is being parsed on a background thread.
+    pub geometry_loading: bool,
     /// Authoritative on-disk layout, supported target directories, and `matchExpClass` state.
     pub details: SightDetails,
     /// Currently applied target IDs:
@@ -69,10 +117,21 @@ impl SightDetailSession {
             Some(list)
         };
 
+        let blk_files = if !details.blk_files.is_empty() {
+            details.blk_files.clone()
+        } else {
+            record.blk_files.clone()
+        };
+
         Self {
             sight_id: record.id.clone(),
             display_name: record.display_name.clone(),
             byte_size: record.byte_size,
+            blk_files,
+            preview_mode: SightPreviewMode::Reticle,
+            canvas_state: SightCanvasState::default(),
+            geometry: None,
+            geometry_loading: true,
             details,
             applied_targets,
             renaming: false,
@@ -94,12 +153,20 @@ impl SightDetailSession {
 pub type DetailActionFn = Rc<dyn Fn(&mut Window, &mut App)>;
 /// Callback taking a target ID string (vehicle ID or `"all_tanks"`).
 pub type DetailTargetFn = Rc<dyn Fn(String, &mut Window, &mut App)>;
+/// Callback switching between `Reticle` and `Screenshot` preview modes.
+pub type DetailPreviewModeFn = Rc<dyn Fn(SightPreviewMode, &mut Window, &mut App)>;
 /// Callback invoked when the detail sheet closes.
 pub type DetailClosedFn = Rc<dyn Fn(DialogCloseReason, &mut Window, &mut App)>;
 
 /// Callbacks wired from `ManageView` into the Sight Detail `SideSheet`.
 #[derive(Clone)]
 pub struct SightDetailCallbacks {
+    /// Shared metadata, navigation, preview, tags, and source URL callbacks.
+    pub meta: DetailMetaCallbacks,
+    /// Switches between `Reticle` vector preview and `Screenshot` cover preview.
+    pub on_preview_mode_change: DetailPreviewModeFn,
+    /// Updates day/night backdrop, illumination, or selected `.blk` index in `SightCanvasState`.
+    pub on_canvas_state_change: SightCanvasStateChangeFn,
     /// Commits the edited display name for the sight.
     pub on_rename: DetailActionFn,
     /// Immediately applies a supported target selected from the search dropdown.
@@ -125,22 +192,28 @@ pub struct SightDetailCallbacks {
 pub fn render_sight_detail_sheet(
     sheet_state: &Entity<DialogState>,
     session: Option<&SightDetailSession>,
+    meta: Option<&DetailMetaState>,
     vehicle_names: &BTreeMap<String, String>,
     is_locked: bool,
     rename_input: &Entity<TextFieldState>,
     search_input: &Entity<TextFieldState>,
+    tag_input: &Entity<TextFieldState>,
+    url_input: &Entity<TextFieldState>,
     scroll: &ScrollHandle,
     callbacks: SightDetailCallbacks,
     window: &Window,
     cx: &App,
 ) -> Sheet {
-    let body = if let Some(sess) = session {
+    let body = if let (Some(sess), Some(meta_state)) = (session, meta) {
         render_body(
             sess,
+            meta_state,
             vehicle_names,
             is_locked,
             rename_input,
             search_input,
+            tag_input,
+            url_input,
             scroll,
             &callbacks,
             window,
@@ -151,35 +224,21 @@ pub fn render_sight_detail_sheet(
         div().into_any_element()
     };
 
-    let saving = session.is_some_and(|s| s.saving || s.renaming);
+    let saving = session.is_some_and(|s| s.saving || s.renaming)
+        || meta.is_some_and(|m| m.preview_busy || m.meta_busy);
     let on_reveal = Rc::clone(&callbacks.on_reveal);
+    let on_open_url = Rc::clone(&callbacks.meta.on_open_url);
     let on_close = Rc::clone(&callbacks.on_close);
     let on_closed = Rc::clone(&callbacks.on_closed);
 
-    let footer = div()
-        .w_full()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(10.))
-        .child(
-            Button::text(
-                "sight-detail-reveal",
-                rust_i18n::t!("manage.reveal_action").into_owned(),
-            )
-            .size(ControlSize::Small)
-            .leading_icon(symbol_icon(Symbol::FOLDER_OPEN))
-            .on_activate(move |window, cx| on_reveal(window, cx)),
-        )
-        .child(
-            Button::text(
-                "sight-detail-close",
-                rust_i18n::t!("material.close").into_owned(),
-            )
-            .size(ControlSize::Small)
-            .disabled(saving)
-            .on_activate(move |window, cx| on_close(window, cx)),
-        );
+    let footer = render_detail_footer(
+        "sight-detail",
+        meta.and_then(|m| m.source_url.as_deref()),
+        saving,
+        on_reveal,
+        on_open_url,
+        on_close,
+    );
 
     Sheet::new(
         "wingman-sight-detail-sheet",
@@ -200,10 +259,13 @@ pub fn render_sight_detail_sheet(
 #[allow(clippy::too_many_arguments)]
 fn render_body(
     sess: &SightDetailSession,
+    meta: &DetailMetaState,
     vehicle_names: &BTreeMap<String, String>,
     is_locked: bool,
     rename_input: &Entity<TextFieldState>,
     search_input: &Entity<TextFieldState>,
+    tag_input: &Entity<TextFieldState>,
+    url_input: &Entity<TextFieldState>,
     scroll: &ScrollHandle,
     callbacks: &SightDetailCallbacks,
     window: &Window,
@@ -223,7 +285,134 @@ fn render_body(
         .flex_col()
         .gap(px(14.))
         .px(px(20.))
-        .py(px(12.));
+        .py(px(12.))
+        .child(render_detail_header_bar(
+            "sight-detail",
+            meta,
+            &callbacks.meta,
+            window,
+            cx,
+        ));
+
+    // Dual-mode preview area: Reticle vector canvas vs Screenshot cover image
+    let on_mode = Rc::clone(&callbacks.on_preview_mode_change);
+    let mode_toggle = ButtonGroup::connected(
+        "sight-detail-preview-mode",
+        rust_i18n::t!("detail_ux.sight_mode_reticle").into_owned(),
+        [
+            ButtonGroupItem::new(
+                SightPreviewMode::Reticle.as_id(),
+                rust_i18n::t!("detail_ux.sight_mode_reticle").into_owned(),
+            ),
+            ButtonGroupItem::new(
+                SightPreviewMode::Screenshot.as_id(),
+                rust_i18n::t!("detail_ux.sight_mode_screenshot").into_owned(),
+            ),
+        ],
+    )
+    .size(ControlSize::ExtraSmall)
+    .width(ButtonGroupWidth::FitContent)
+    .sliding_indicator(true)
+    .selection(
+        ButtonGroupSelection::SingleRequired,
+        [SharedString::from(sess.preview_mode.as_id())],
+    )
+    .on_change(move |selection, window, cx| {
+        if let Some(first) = selection.into_iter().next()
+            && let Some(mode) = SightPreviewMode::from_id(first.as_ref())
+        {
+            on_mode(mode, window, cx);
+        }
+    });
+
+    let preview_area: gpui::AnyElement = match sess.preview_mode {
+        SightPreviewMode::Reticle => {
+            if let Some(geom) = sess.geometry.as_ref() {
+                let mut props = SightCanvasProps::new(
+                    "sight-detail-canvas",
+                    geom,
+                    sess.canvas_state,
+                    &sess.blk_files,
+                );
+                props.height_px = SIGHT_CANVAS_HEIGHT_PX;
+                props.labels = localized_sight_canvas_labels();
+                render_sight_canvas(
+                    props,
+                    Some(Rc::clone(&callbacks.on_canvas_state_change)),
+                    window,
+                    cx,
+                )
+            } else if sess.geometry_loading {
+                div()
+                    .w_full()
+                    .h(px(SIGHT_CANVAS_HEIGHT_PX))
+                    .rounded(px(SIGHT_CANVAS_CORNER_RADIUS_PX))
+                    .bg(role_color(ColorRole::SurfaceContainerLow, window, cx))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(10.))
+                    .px(px(24.))
+                    .child(
+                        div().w(px(140.)).child(
+                            LinearProgress::new(
+                                "sight-detail-canvas-loading",
+                                rust_i18n::t!("detail_ux.sight_canvas_loading").into_owned(),
+                            )
+                            .indeterminate(),
+                        ),
+                    )
+                    .child(
+                        Text::label_medium(
+                            rust_i18n::t!("detail_ux.sight_canvas_loading").into_owned(),
+                        )
+                        .color(ColorRole::OnSurfaceVariant),
+                    )
+                    .into_any_element()
+            } else {
+                div()
+                    .w_full()
+                    .h(px(100.))
+                    .rounded(px(SIGHT_CANVAS_CORNER_RADIUS_PX))
+                    .bg(role_color(ColorRole::SurfaceContainerLow, window, cx))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        Text::label_medium(
+                            rust_i18n::t!("detail_ux.sight_canvas_empty").into_owned(),
+                        )
+                        .color(ColorRole::OnSurfaceVariant),
+                    )
+                    .into_any_element()
+            }
+        }
+        SightPreviewMode::Screenshot => render_detail_preview_pane(
+            "sight-detail-preview",
+            meta,
+            false,
+            &callbacks.meta,
+            window,
+            cx,
+        ),
+    };
+
+    content = content.child(
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_start()
+                    .child(mode_toggle),
+            )
+            .child(preview_area),
+    );
 
     // Header summary + inline rename card
     content = content.child(
@@ -512,7 +701,17 @@ fn render_body(
     };
 
     target_section = target_section.child(applied_area);
-    content = content.child(target_section);
+    content = content
+        .child(target_section)
+        .child(render_detail_tags_and_source(
+            "sight-detail",
+            meta,
+            tag_input,
+            url_input,
+            &callbacks.meta,
+            window,
+            cx,
+        ));
 
     div()
         .relative()
@@ -578,9 +777,6 @@ fn search_supported_targets(
         return Vec::new();
     }
 
-    // Already-selected targets are excluded from dropdown suggestions when in explicit list mode.
-    // (When a structured pack is in `applied_targets == None` ["all applied"], we keep all
-    // supported targets searchable so picking one narrows the pack cleanly.)
     let already_applied: BTreeSet<String> = sess
         .applied_targets
         .as_ref()
@@ -602,7 +798,6 @@ fn search_supported_targets(
             }
         }
     } else {
-        // Bare `.blk` sight: supports `all_tanks` + every vehicle in the player's local `units.csv`.
         if !already_applied.contains("all_tanks") {
             let all_label = rust_i18n::t!("import.sight_scope_all").into_owned();
             let all_lower = all_label.to_lowercase();
@@ -620,8 +815,6 @@ fn search_supported_targets(
             }
         }
 
-        // Fallback when `units.csv` has no matching entry (e.g. player hasn't generated `lang/`
-        // yet) and user typed a clean ASCII vehicle ID slug directly.
         if scored.is_empty() {
             let trimmed = query.trim();
             let is_clean_slug = !trimmed.is_empty()

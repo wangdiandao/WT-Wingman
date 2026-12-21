@@ -1,5 +1,6 @@
 //! Reusable Material 3 Expressive UI components shared across feature views and shell.
 
+pub mod detail_meta;
 pub mod import_sheet;
 pub mod playset_menu;
 pub mod preview_pane;

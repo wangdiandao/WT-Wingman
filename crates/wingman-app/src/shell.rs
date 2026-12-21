@@ -1451,6 +1451,7 @@ impl AppShell {
             include_unreferenced_loc_csvs: session.include_unreferenced_csvs,
             enable_in_active_playset: allow_enable && session.enable_in_playset,
             target_playset_id,
+            replace_existing_id: None,
         };
         let plan = session.plan.clone();
         let kind = session.kind;
