@@ -123,7 +123,10 @@ pub type SightCanvasActionFn = Rc<dyn Fn(&mut Window, &mut App)>;
 /// Content state rendered inside the fixed-height sight optics frame.
 #[derive(Debug, Clone)]
 pub enum SightCanvasContent<'a> {
-    /// Selected `.blk` file is currently being parsed off the UI thread.
+    /// Initial fast parse in flight (`< 180ms`): renders a calm optics aperture backdrop with
+    /// zero loading bar or text so typical ~3ms `.blk` parses never flash `"Loading..."`.
+    Pending,
+    /// Selected `.blk` file is still being parsed after the debounce threshold (`>= 180ms`).
     Loading,
     /// Parsed [`SightGeometry`] ready for GPU vector rendering.
     Ready(&'a SightGeometry),
@@ -504,6 +507,24 @@ pub fn render_sight_canvas(
                     el.on_click(move |_, window, cx| cb(window, cx))
                 })
                 .child(reticle_canvas)
+                .into_any_element()
+        }
+        SightCanvasContent::Pending => {
+            let aperture_diam = (props.height_px * 0.72).max(120.0);
+            div()
+                .id(SharedString::from(format!("{prefix}-pending-stage")))
+                .size_full()
+                .bg(stage_bg)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .size(px(aperture_diam))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(stage_fg.opacity(0.14)),
+                )
                 .into_any_element()
         }
         SightCanvasContent::Loading => div()

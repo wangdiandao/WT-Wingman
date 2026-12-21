@@ -14,6 +14,7 @@ use gpui::{
     AnyElement, App, Entity, InteractiveElement, IntoElement, ParentElement, Role, SharedString,
     StatefulInteractiveElement, Styled, Window, div, px,
 };
+use gpui_base::TestSupportExt as _;
 use gpui_material::theme::ColorRole;
 use gpui_material::{
     Button, ControlSize, Divider, IconButton, Switch, Text, TextField, TextFieldState, Tooltip,
@@ -687,6 +688,82 @@ pub fn render_detail_footer(
             .size(ControlSize::Small)
             .disabled(saving)
             .on_activate(move |window, cx| on_close(window, cx)),
+        )
+        .into_any_element()
+}
+
+/// Renders a sleek `34px`-tall left-aligned fit-content two-option segmented pill switcher
+/// (`h(px(28.))` buttons inside a `p(px(3.))` `SurfaceContainerHigh` track — uniform `3px` padding
+/// on all 4 sides with zero wasted vertical touch-target margin).
+#[allow(clippy::too_many_arguments)]
+pub fn render_compact_mode_switcher(
+    group_id: impl Into<SharedString>,
+    left_id: impl Into<SharedString>,
+    left_label: impl Into<SharedString>,
+    right_id: impl Into<SharedString>,
+    right_label: impl Into<SharedString>,
+    right_selected: bool,
+    on_select_left: DetailMetaActionFn,
+    on_select_right: DetailMetaActionFn,
+    window: &Window,
+    cx: &App,
+) -> AnyElement {
+    let track_bg = role_color(ColorRole::SurfaceContainerHigh, window, cx);
+    let active_bg = role_color(ColorRole::Primary, window, cx);
+    let hover_bg = role_color(ColorRole::OnSurface, window, cx).opacity(0.08);
+
+    let make_tab =
+        |id: SharedString, label: SharedString, selected: bool, on_select: DetailMetaActionFn| {
+            let mut btn = gpui_base::Button::new(id)
+                .role(Role::Tab)
+                .aria_selected(selected)
+                .accessibility_label(label.clone())
+                .h(px(28.))
+                .px(px(12.))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .on_click(move |_, window, cx| on_select(window, cx));
+            btn = if selected {
+                btn.bg(active_bg)
+                    .child(Text::label_medium(label).color(ColorRole::OnPrimary))
+            } else {
+                btn.hover(move |s| s.bg(hover_bg))
+                    .child(Text::label_medium(label).color(ColorRole::OnSurfaceVariant))
+            };
+            btn
+        };
+
+    div()
+        .w_full()
+        .flex()
+        .items_center()
+        .justify_start()
+        .child(
+            div()
+                .id(group_id.into())
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(2.))
+                .p(px(3.))
+                .rounded_full()
+                .bg(track_bg)
+                .test_support()
+                .child(make_tab(
+                    left_id.into(),
+                    left_label.into(),
+                    !right_selected,
+                    on_select_left,
+                ))
+                .child(make_tab(
+                    right_id.into(),
+                    right_label.into(),
+                    right_selected,
+                    on_select_right,
+                )),
         )
         .into_any_element()
 }

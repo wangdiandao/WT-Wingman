@@ -13,9 +13,9 @@ use gpui::{
 use gpui_base::TestSupportExt as _;
 use gpui_material::theme::ColorRole;
 use gpui_material::{
-    Banner, Button, ButtonGroup, ButtonGroupItem, ButtonGroupSelection, ButtonGroupWidth, Checkbox,
-    CheckboxState, Chip, ControlSize, DialogCloseReason, DialogState, Divider, Radio, Scrollbar,
-    SemanticTone, Sheet, SheetEdge, SheetMode, SheetPlacement, Text, TextField, TextFieldState,
+    Banner, Button, Checkbox, CheckboxState, Chip, ControlSize, DialogCloseReason, DialogState,
+    Divider, Radio, Scrollbar, SemanticTone, Sheet, SheetEdge, SheetMode, SheetPlacement, Text,
+    TextField, TextFieldState,
 };
 use gpui_material_symbols::Symbol;
 use wingman_core::{
@@ -23,6 +23,7 @@ use wingman_core::{
     SniffResult, SniffWarning, VariantMetadata,
 };
 
+use crate::components::detail_meta::render_compact_mode_switcher;
 use crate::components::preview_pane::{
     PreviewActionFn, PreviewPaneCallbacks, PreviewPaneLabels, PreviewPaneProps, PreviewSource,
     render_preview_pane,
@@ -478,51 +479,24 @@ fn render_sheet_body(
             .gap(px(8.));
 
         if sight_geom.is_some() && preview_source.is_some() {
-            let on_mode = Rc::clone(&callbacks.on_set_preview_mode);
-            let selected_id = match sess.preview_mode {
-                ImportPreviewMode::Screenshot => "screenshot",
-                ImportPreviewMode::Reticle => "reticle",
-            };
-            let mode_switcher = ButtonGroup::connected(
+            let on_screenshot = Rc::clone(&callbacks.on_set_preview_mode);
+            let on_reticle = Rc::clone(&callbacks.on_set_preview_mode);
+            preview_block = preview_block.child(render_compact_mode_switcher(
                 "import-preview-mode-toggle",
+                "import-preview-mode-screenshot",
                 rust_i18n::t!("import_playset.preview_mode_screenshot").into_owned(),
-                [
-                    ButtonGroupItem::new(
-                        "screenshot",
-                        rust_i18n::t!("import_playset.preview_mode_screenshot").into_owned(),
-                    ),
-                    ButtonGroupItem::new(
-                        "reticle",
-                        rust_i18n::t!("import_playset.preview_mode_reticle").into_owned(),
-                    ),
-                ],
-            )
-            .size(ControlSize::ExtraSmall)
-            .width(ButtonGroupWidth::FitContent)
-            .sliding_indicator(true)
-            .selection(
-                ButtonGroupSelection::SingleRequired,
-                [SharedString::from(selected_id)],
-            )
-            .on_change(move |selection, window, cx| {
-                if let Some(first) = selection.into_iter().next() {
-                    match first.as_ref() {
-                        "screenshot" => on_mode(ImportPreviewMode::Screenshot, window, cx),
-                        "reticle" => on_mode(ImportPreviewMode::Reticle, window, cx),
-                        _ => {}
-                    }
-                }
-            });
-            preview_block = preview_block.child(
-                div().w_full().flex().items_center().justify_start().child(
-                    div()
-                        .flex_none()
-                        .p(px(3.))
-                        .rounded_full()
-                        .bg(role_color(ColorRole::SurfaceContainerHigh, window, cx))
-                        .child(mode_switcher),
-                ),
-            );
+                "import-preview-mode-reticle",
+                rust_i18n::t!("import_playset.preview_mode_reticle").into_owned(),
+                sess.preview_mode == ImportPreviewMode::Reticle,
+                Rc::new(move |window, cx| {
+                    on_screenshot(ImportPreviewMode::Screenshot, window, cx);
+                }),
+                Rc::new(move |window, cx| {
+                    on_reticle(ImportPreviewMode::Reticle, window, cx);
+                }),
+                window,
+                cx,
+            ));
         }
 
         let show_reticle = sight_geom.is_some()

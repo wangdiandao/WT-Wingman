@@ -5654,10 +5654,12 @@ fn import_sheet_renders_preview_sight_canvas_toggle_and_replaces_existing_mod(
             "ImportSheet Preview/Sight switcher must stay compact fit-content; got {:?}",
             import_switcher_bounds.size.width
         );
-        window.click(
-            (ElementId::from("import-preview-mode-toggle"), "screenshot"),
-            cx,
+        assert!(
+            f32::from(import_switcher_bounds.size.height) <= 36.0,
+            "ImportSheet Preview/Sight switcher must stay tight (~34px); got {:?}",
+            import_switcher_bounds.size.height
         );
+        window.click("import-preview-mode-screenshot", cx);
         window.render_frame(cx);
         assert!(window.try_find("import-cover-preview-frame").is_some());
         assert!(
@@ -5985,12 +5987,18 @@ fn manage_vertical_cards_favorite_sight_stacked_lightbox_and_optimistic_sound_sw
             window.try_find("wingman-sight-detail-sheet").is_some(),
             "Sight Detail SideSheet must open immediately without waiting on disk I/O"
         );
-        // No cover yet -> defaults to Sight (Reticle) tab, and top switcher stays compact fit-content
+        // No cover yet -> defaults to Sight (Reticle) tab, top switcher stays tight 34px fit-content,
+        // and initial fast parse suppresses any "正在解析炮镜" loading flash!
         let sight_switcher_bounds = window.find("sight-detail-preview-mode").bounds();
         assert!(
             f32::from(sight_switcher_bounds.size.width) < 240.0,
             "SightDetailSheet Preview/Sight switcher must stay compact fit-content; got {:?}",
             sight_switcher_bounds.size.width
+        );
+        assert!(
+            f32::from(sight_switcher_bounds.size.height) <= 36.0,
+            "SightDetailSheet Preview/Sight switcher must stay tight (~34px); got {:?}",
+            sight_switcher_bounds.size.height
         );
         assert!(
             window
@@ -5999,16 +6007,17 @@ fn manage_vertical_cards_favorite_sight_stacked_lightbox_and_optimistic_sound_sw
             "Sight Detail without cover must default to Sight (reticle) tab"
         );
         assert!(
+            window.try_find("sight-detail-canvas-loading-bar").is_none(),
+            "Initial fast Sight parse must suppress loading bar/text flash during 180ms debounce"
+        );
+        assert!(
             window
                 .try_find("sight-detail-preview-empty-strip")
                 .is_none(),
             "Preview pane must stay hidden while Sight tab is active"
         );
         // Switch top segmented control to Preview (`预览图`) -> shows cover pane / add-cover strip
-        window.click(
-            (ElementId::from("sight-detail-preview-mode"), "preview"),
-            cx,
-        );
+        window.click("sight-detail-preview-tab-preview", cx);
         window.render_frame(cx);
         assert!(
             window
@@ -6023,10 +6032,7 @@ fn manage_vertical_cards_favorite_sight_stacked_lightbox_and_optimistic_sound_sw
             "Sight canvas must hide when Preview tab is active"
         );
         // Switch back to Sight (`炮镜`)
-        window.click(
-            (ElementId::from("sight-detail-preview-mode"), "reticle"),
-            cx,
-        );
+        window.click("sight-detail-preview-tab-reticle", cx);
         window.render_frame(cx);
         assert!(
             window

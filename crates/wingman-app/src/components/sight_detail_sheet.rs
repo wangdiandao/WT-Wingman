@@ -21,16 +21,16 @@ use gpui::{
 };
 use gpui_material::theme::ColorRole;
 use gpui_material::{
-    Banner, Button, ButtonGroup, ButtonGroupItem, ButtonGroupSelection, ButtonGroupWidth,
-    ControlSize, DialogCloseReason, DialogState, Scrollbar, SemanticTone, Sheet, SheetEdge,
-    SheetMode, SheetPlacement, Text, TextField, TextFieldState,
+    Banner, Button, ControlSize, DialogCloseReason, DialogState, Scrollbar, SemanticTone, Sheet,
+    SheetEdge, SheetMode, SheetPlacement, Text, TextField, TextFieldState,
 };
 use gpui_material_symbols::Symbol;
 use wingman_core::{SightDetails, SightGeometry, SightRecord, SightScope};
 
 use crate::components::detail_meta::{
-    DetailMetaCallbacks, DetailMetaState, localized_sight_canvas_labels, render_detail_footer,
-    render_detail_header_bar, render_detail_preview_pane, render_detail_tags_and_source,
+    DetailMetaCallbacks, DetailMetaState, localized_sight_canvas_labels,
+    render_compact_mode_switcher, render_detail_footer, render_detail_header_bar,
+    render_detail_preview_pane, render_detail_tags_and_source,
 };
 use crate::components::sight_canvas::{
     SIGHT_CANVAS_HEIGHT_PX, SightCanvasContent, SightCanvasProps, SightCanvasState,
@@ -57,23 +57,6 @@ pub enum SightPreviewMode {
     Reticle,
 }
 
-impl SightPreviewMode {
-    fn as_id(self) -> &'static str {
-        match self {
-            Self::Preview => "preview",
-            Self::Reticle => "reticle",
-        }
-    }
-
-    fn from_id(id: &str) -> Option<Self> {
-        match id {
-            "preview" => Some(Self::Preview),
-            "reticle" => Some(Self::Reticle),
-            _ => None,
-        }
-    }
-}
-
 /// Active Sight Detail inspection/edit session owned locally by `ManageView`.
 #[derive(Debug, Clone)]
 pub struct SightDetailSession {
@@ -93,6 +76,9 @@ pub struct SightDetailSession {
     pub geometry: Option<SightGeometry>,
     /// `true` while [`SightGeometry`] is being parsed on a background thread.
     pub geometry_loading: bool,
+    /// `true` only after an uncached parse exceeds the `180ms` debounce threshold, suppressing
+    /// `"Loading..."` flicker on normal ~2–10ms local `.blk` parses.
+    pub show_loading_indicator: bool,
     /// Optional concise parse error message when the selected `.blk` cannot be rendered.
     pub geometry_error: Option<SharedString>,
     /// Authoritative on-disk layout, supported target directories, and `matchExpClass` state.
@@ -172,6 +158,7 @@ impl SightDetailSession {
             canvas_state: SightCanvasState::default(),
             geometry: None,
             geometry_loading: true,
+            show_loading_indicator: false,
             geometry_error: None,
             details,
             applied_targets,
@@ -193,11 +180,19 @@ impl SightDetailSession {
     }
 
     /// Returns the active [`SightCanvasContent`] for both the docked canvas and Reticle Lightbox.
+    ///
+    /// Keeps previously rendered [`SightGeometry`] visible during `.blk` switches
+    /// (stale-while-revalidate) and suppresses the loading indicator during the first `180ms`
+    /// (`SightCanvasContent::Pending`) so fast parses never flash `"Loading..."`.
     pub fn canvas_content(&self) -> SightCanvasContent<'_> {
-        if self.geometry_loading {
-            SightCanvasContent::Loading
-        } else if let Some(geom) = self.geometry.as_ref() {
+        if let Some(geom) = self.geometry.as_ref() {
             SightCanvasContent::Ready(geom)
+        } else if self.geometry_loading {
+            if self.show_loading_indicator {
+                SightCanvasContent::Loading
+            } else {
+                SightCanvasContent::Pending
+            }
         } else {
             SightCanvasContent::Error(self.geometry_error.clone().unwrap_or_else(|| {
                 rust_i18n::t!("detail_ux.sight_canvas_empty")
@@ -352,35 +347,20 @@ fn render_body(
         && draft_name != sess.display_name;
     let on_rename = Rc::clone(&callbacks.on_rename);
 
-    let on_mode_change = Rc::clone(&callbacks.on_preview_mode_change);
-    let preview_switcher = ButtonGroup::connected(
+    let on_select_preview = Rc::clone(&callbacks.on_preview_mode_change);
+    let on_select_reticle = Rc::clone(&callbacks.on_preview_mode_change);
+    let preview_switcher = render_compact_mode_switcher(
         "sight-detail-preview-mode",
+        "sight-detail-preview-tab-preview",
         rust_i18n::t!("detail_ux.sight_tab_preview").into_owned(),
-        [
-            ButtonGroupItem::new(
-                SightPreviewMode::Preview.as_id(),
-                rust_i18n::t!("detail_ux.sight_tab_preview").into_owned(),
-            ),
-            ButtonGroupItem::new(
-                SightPreviewMode::Reticle.as_id(),
-                rust_i18n::t!("detail_ux.sight_tab_reticle").into_owned(),
-            ),
-        ],
-    )
-    .size(ControlSize::ExtraSmall)
-    .width(ButtonGroupWidth::FitContent)
-    .sliding_indicator(true)
-    .selection(
-        ButtonGroupSelection::SingleRequired,
-        [SharedString::from(sess.preview_mode.as_id())],
-    )
-    .on_change(move |selection, window, cx| {
-        if let Some(first) = selection.into_iter().next()
-            && let Some(next) = SightPreviewMode::from_id(first.as_ref())
-        {
-            on_mode_change(next, window, cx);
-        }
-    });
+        "sight-detail-preview-tab-reticle",
+        rust_i18n::t!("detail_ux.sight_tab_reticle").into_owned(),
+        sess.preview_mode == SightPreviewMode::Reticle,
+        Rc::new(move |window, cx| on_select_preview(SightPreviewMode::Preview, window, cx)),
+        Rc::new(move |window, cx| on_select_reticle(SightPreviewMode::Reticle, window, cx)),
+        window,
+        cx,
+    );
 
     let active_preview_el = match sess.preview_mode {
         SightPreviewMode::Preview => render_detail_preview_pane(
@@ -423,16 +403,7 @@ fn render_body(
             window,
             cx,
         ))
-        .child(
-            div().w_full().flex().items_center().justify_start().child(
-                div()
-                    .flex_none()
-                    .p(px(3.))
-                    .rounded_full()
-                    .bg(role_color(ColorRole::SurfaceContainerHigh, window, cx))
-                    .child(preview_switcher),
-            ),
-        )
+        .child(preview_switcher)
         .child(active_preview_el);
 
     // Header summary + inline rename card

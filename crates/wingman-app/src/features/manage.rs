@@ -6,7 +6,7 @@
 //!   and a compact single-column draggable priority list for Sounds.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
@@ -31,8 +31,8 @@ use gpui_material::{
 use gpui_material_symbols::Symbol;
 use wingman_core::{
     AppSnapshot, HangarRecord, HangarViewItem, LocPackDiffPreview, MissionRecord, MissionViewItem,
-    ModKind, SightRecord, SightScope, SightViewItem, SkinViewItem, SoundDomainTag, SoundViewItem,
-    classify_bank_domain,
+    ModKind, SightGeometry, SightRecord, SightScope, SightViewItem, SkinViewItem, SoundDomainTag,
+    SoundViewItem, classify_bank_domain,
 };
 
 use crate::components::detail_meta::{
@@ -106,6 +106,10 @@ pub const SOUND_ROW_PITCH_PX: f32 = SOUND_ROW_HEIGHT_PX + SOUND_ROW_GAP_PX;
 const SOUND_SLIDE_DURATION: Duration = Duration::from_millis(200);
 /// Fallback floating drag card width when row bounds have not yet been measured.
 const SOUND_DRAG_PREVIEW_FALLBACK_WIDTH_PX: f32 = 640.0;
+/// Maximum parsed [`SightGeometry`] entries retained in memory for 0ms repeat opens & `.blk` hops.
+const MAX_SIGHT_GEOMETRY_CACHE_ENTRIES: usize = 32;
+/// Debounce delay before displaying a loading indicator on slow `.blk` parses (`180ms`).
+const SIGHT_LOADING_DEBOUNCE: Duration = Duration::from_millis(180);
 /// Small forgiving vertical margin below the last enabled sound row before the disabled section
 /// begins rejecting drags (`4px`, well above the divider and first disabled row).
 const SOUND_ENABLED_DROP_MARGIN_PX: f32 = 4.0;
@@ -479,6 +483,10 @@ pub struct ManageView {
     lightbox_scroll: ScrollHandle,
     /// Monotonic request generation ID discarding stale async Sight inspect/geometry responses.
     sight_geometry_req_gen: u64,
+    /// Lightweight FIFO-capped in-memory cache of parsed `(sight_id, blk_rel_path) -> SightGeometry`
+    /// so re-opening sights and stepping `.blk` files renders instantaneously at 0ms.
+    sight_geometry_cache: HashMap<(String, String), SightGeometry>,
+    sight_geometry_cache_order: VecDeque<(String, String)>,
     /// Deferred flag set by `set_category` (which has no `&mut Window`) so any open detail
     /// `SideSheet` and Lightbox are closed cleanly on the next render frame.
     close_sheets_pending: bool,
@@ -646,6 +654,8 @@ impl ManageView {
             lightbox_focus: cx.focus_handle(),
             lightbox_scroll: ScrollHandle::new(),
             sight_geometry_req_gen: 0,
+            sight_geometry_cache: HashMap::new(),
+            sight_geometry_cache_order: VecDeque::new(),
             close_sheets_pending: false,
             sight_detail_sheet,
             sight_detail_scroll: ScrollHandle::new(),
@@ -830,6 +840,72 @@ impl ManageView {
         }
     }
 
+    fn get_cached_sight_geometry(
+        &self,
+        sight_id: &str,
+        blk_rel_path: Option<&str>,
+    ) -> Option<SightGeometry> {
+        let blk = blk_rel_path?;
+        self.sight_geometry_cache
+            .get(&(sight_id.to_owned(), blk.to_owned()))
+            .cloned()
+    }
+
+    fn cache_sight_geometry(
+        &mut self,
+        sight_id: String,
+        blk_rel_path: String,
+        geom: SightGeometry,
+    ) {
+        let key = (sight_id, blk_rel_path);
+        if self.sight_geometry_cache.contains_key(&key) {
+            self.sight_geometry_cache_order.retain(|k| k != &key);
+        } else if self.sight_geometry_cache.len() >= MAX_SIGHT_GEOMETRY_CACHE_ENTRIES
+            && let Some(oldest) = self.sight_geometry_cache_order.pop_front()
+        {
+            self.sight_geometry_cache.remove(&oldest);
+        }
+        self.sight_geometry_cache.insert(key.clone(), geom);
+        self.sight_geometry_cache_order.push_back(key);
+    }
+
+    fn prune_sight_geometry_cache(&mut self, valid_sight_ids: &BTreeSet<&str>) {
+        if self.sight_geometry_cache.is_empty() {
+            return;
+        }
+        self.sight_geometry_cache
+            .retain(|(sid, _), _| valid_sight_ids.contains(sid.as_str()));
+        self.sight_geometry_cache_order
+            .retain(|(sid, _)| valid_sight_ids.contains(sid.as_str()));
+    }
+
+    fn arm_sight_loading_debounce(
+        &self,
+        sight_id: String,
+        req_gen: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn_in(window, async move |weak, cx| {
+            cx.background_executor().timer(SIGHT_LOADING_DEBOUNCE).await;
+            let _ = weak.update(cx, |view, cx| {
+                if view.sight_geometry_req_gen != req_gen {
+                    return;
+                }
+                if let Some(sess) = view.sight_detail_session.as_mut()
+                    && sess.sight_id == sight_id
+                    && sess.geometry_loading
+                    && sess.geometry.is_none()
+                    && !sess.show_loading_indicator
+                {
+                    sess.show_loading_indicator = true;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     fn load_sight_geometry_async(
         &mut self,
         sight_id: String,
@@ -839,6 +915,14 @@ impl ManageView {
     ) {
         self.sight_geometry_req_gen = self.sight_geometry_req_gen.wrapping_add(1);
         let req_gen = self.sight_geometry_req_gen;
+        let has_prev_geom = self
+            .sight_detail_session
+            .as_ref()
+            .is_some_and(|s| s.geometry.is_some());
+        if !has_prev_geom {
+            self.arm_sight_loading_debounce(sight_id.clone(), req_gen, window, cx);
+        }
+
         let core = self.store.read(cx).core_handle();
         let sight_id_for_match = sight_id.clone();
         cx.spawn_in(window, async move |weak, cx| {
@@ -853,12 +937,16 @@ impl ManageView {
                 if view.sight_geometry_req_gen != req_gen {
                     return;
                 }
+                let mut cached_entry = None;
                 if let Some(sess) = view.sight_detail_session.as_mut()
                     && sess.sight_id == sight_id_for_match
                 {
                     sess.geometry_loading = false;
+                    sess.show_loading_indicator = false;
                     match res {
-                        Ok((_, geom)) => {
+                        Ok((resolved_blk, geom)) => {
+                            cached_entry =
+                                Some((sight_id_for_match.clone(), resolved_blk, geom.clone()));
                             sess.geometry = Some(geom);
                             sess.geometry_error = None;
                         }
@@ -873,6 +961,9 @@ impl ManageView {
                     }
                     cx.notify();
                 }
+                if let Some((sid, blk, geom)) = cached_entry {
+                    view.cache_sight_geometry(sid, blk, geom);
+                }
             });
         })
         .detach();
@@ -884,21 +975,39 @@ impl ManageView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let reload = if let Some(sess) = self.sight_detail_session.as_mut() {
+        let mut cache_hit = None;
+        let mut reload = None;
+        if let Some(sess) = self.sight_detail_session.as_ref()
+            && sess.canvas_state.selected_blk_idx != next_state.selected_blk_idx
+        {
+            let blk_path = sess.blk_files.get(next_state.selected_blk_idx).cloned();
+            if let Some(geom) = self.get_cached_sight_geometry(&sess.sight_id, blk_path.as_deref())
+            {
+                cache_hit = Some(geom);
+            } else {
+                reload = Some((sess.sight_id.clone(), blk_path));
+            }
+        }
+
+        if let Some(sess) = self.sight_detail_session.as_mut() {
             let blk_changed = sess.canvas_state.selected_blk_idx != next_state.selected_blk_idx;
             sess.canvas_state = next_state;
             if blk_changed {
-                sess.geometry_loading = true;
-                sess.geometry = None;
-                sess.geometry_error = None;
-                let blk_path = sess.blk_files.get(next_state.selected_blk_idx).cloned();
-                Some((sess.sight_id.clone(), blk_path))
-            } else {
-                None
+                if let Some(geom) = cache_hit {
+                    self.sight_geometry_req_gen = self.sight_geometry_req_gen.wrapping_add(1);
+                    sess.geometry = Some(geom);
+                    sess.geometry_loading = false;
+                    sess.show_loading_indicator = false;
+                    sess.geometry_error = None;
+                } else {
+                    // Stale-while-revalidate: keep previous `sess.geometry` visible until the new
+                    // `.blk` finishes parsing so rapid switching has zero loading/blank flash.
+                    sess.geometry_loading = true;
+                    sess.show_loading_indicator = false;
+                    sess.geometry_error = None;
+                }
             }
-        } else {
-            None
-        };
+        }
         cx.notify();
 
         if let Some((sight_id, blk_path)) = reload {
@@ -1872,10 +1981,17 @@ impl ManageView {
         // zero synchronous I/O latency; run inspect + .blk geometry parsing off the UI thread.
         self.close_all_detail_sheets(window, cx);
         self.reset_detail_meta_inputs(window, cx);
-        let session = SightDetailSession::from_record_optimistic(&record);
+        let mut session = SightDetailSession::from_record_optimistic(&record);
         let init_name = session.display_name.clone();
         let fallback_blk = session.blk_files.first().cloned();
         let sight_id = session.sight_id.clone();
+        let cached_initial = self.get_cached_sight_geometry(&sight_id, fallback_blk.as_deref());
+        let has_cached = cached_initial.is_some();
+        if let Some(geom) = cached_initial {
+            session.geometry = Some(geom);
+            session.geometry_loading = false;
+            session.show_loading_indicator = false;
+        }
         self.detail_rename_input.update(cx, |input, cx| {
             input.set_value(init_name, window, cx);
         });
@@ -1888,6 +2004,9 @@ impl ManageView {
 
         self.sight_geometry_req_gen = self.sight_geometry_req_gen.wrapping_add(1);
         let req_gen = self.sight_geometry_req_gen;
+        if !has_cached {
+            self.arm_sight_loading_debounce(sight_id.clone(), req_gen, window, cx);
+        }
         let core = self.store.read(cx).core_handle();
         let sight_id_for_match = sight_id.clone();
         cx.notify();
@@ -1897,6 +2016,9 @@ impl ManageView {
                 .background_executor()
                 .spawn(async move {
                     let details_res = inspect_sight_on_core(&core, &sight_id);
+                    if has_cached {
+                        return (details_res, None);
+                    }
                     let first_blk = details_res
                         .as_ref()
                         .ok()
@@ -1904,7 +2026,7 @@ impl ManageView {
                         .or(fallback_blk);
                     let geom_res =
                         load_sight_geometry_on_core(&core, &sight_id, first_blk.as_deref());
-                    (details_res, geom_res)
+                    (details_res, Some(geom_res))
                 })
                 .await;
 
@@ -1912,28 +2034,37 @@ impl ManageView {
                 if view.sight_geometry_req_gen != req_gen {
                     return;
                 }
+                let mut cached_entry = None;
                 if let Some(sess) = view.sight_detail_session.as_mut()
                     && sess.sight_id == sight_id_for_match
                 {
                     if let Ok(details) = details_res {
                         sess.apply_inspected_details(details);
                     }
-                    sess.geometry_loading = false;
-                    match geom_res {
-                        Ok((_, geom)) => {
-                            sess.geometry = Some(geom);
-                            sess.geometry_error = None;
-                        }
-                        Err(_) => {
-                            sess.geometry = None;
-                            sess.geometry_error = Some(
-                                rust_i18n::t!("detail_ux.sight_canvas_empty")
-                                    .into_owned()
-                                    .into(),
-                            );
+                    if let Some(geom_res) = geom_res {
+                        sess.geometry_loading = false;
+                        sess.show_loading_indicator = false;
+                        match geom_res {
+                            Ok((resolved_blk, geom)) => {
+                                cached_entry =
+                                    Some((sight_id_for_match.clone(), resolved_blk, geom.clone()));
+                                sess.geometry = Some(geom);
+                                sess.geometry_error = None;
+                            }
+                            Err(_) => {
+                                sess.geometry = None;
+                                sess.geometry_error = Some(
+                                    rust_i18n::t!("detail_ux.sight_canvas_empty")
+                                        .into_owned()
+                                        .into(),
+                                );
+                            }
                         }
                     }
                     cx.notify();
+                }
+                if let Some((sid, blk, geom)) = cached_entry {
+                    view.cache_sight_geometry(sid, blk, geom);
                 }
             });
         })
@@ -5093,6 +5224,7 @@ impl Render for ManageView {
                     .iter()
                     .map(|i| i.record.id.as_str())
                     .collect();
+                self.prune_sight_geometry_cache(&valid_ids);
                 self.selected_ids
                     .retain(|id| valid_ids.contains(id.as_str()));
                 any_selected_delete_locked = game_running
