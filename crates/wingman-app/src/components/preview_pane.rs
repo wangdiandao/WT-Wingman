@@ -1,13 +1,15 @@
-//! Adaptive SideSheet preview image component, full-window Lightbox modal, and clipboard image
-//! extraction helper.
+//! Unified `4:5` portrait SideSheet preview image component, full-window Lightbox modal, and
+//! clipboard image extraction helper.
 //!
-//! Designed for WT-Wingman's `450px` SideSheets (`410px` inner content width) and WT Live's real
-//! aspect-ratio distribution:
-//! - **Landscape** (`width / height >= 1.35`, or unknown dimensions): fixed `231px` height (`16:9`)
-//!   with [`ObjectFit::Cover`].
-//! - **Square / portrait** (`width / height < 1.35`): height-capped at `280px` with
-//!   [`ObjectFit::Contain`] centered over a subtle `SurfaceContainerHighest` backing so tall
-//!   `9:16` covers and stitched collages never crop and never push primary controls below the fold.
+//! Designed for WT-Wingman's `424px` SideSheets (`384px` inner content width) and WT Live's
+//! vertical poster culture, matching Manage's `4:5` (`280×350px`) portrait grid cards:
+//! - **Uniform `4:5` portrait frame**: every populated preview uses a strictly uniform `480px`
+//!   height (`384 × 480px` = exact `4:5`) with zero height jumping across items.
+//! - **Portrait & square covers** (`width / height <= 1.15`, or unknown dimensions): rendered
+//!   full-bleed edge-to-edge with [`ObjectFit::Cover`].
+//! - **Landscape covers** (`width / height > 1.15`, e.g. `16:9` screenshots): rendered with
+//!   [`ObjectFit::Contain`] centered over a subtle `SurfaceContainerHighest` backing so vehicles
+//!   and scenes are never cropped left/right.
 //! - **Zero-clutter empty state**: when no cover exists and `allow_edit` is `true`, renders a
 //!   compact single-row action strip (`40px`) instead of an empty placeholder box; when
 //!   `allow_edit` is `false`, renders nothing.
@@ -32,16 +34,13 @@ use gpui_material_symbols::Symbol;
 use crate::icons::symbol_icon;
 use crate::theme::role_color;
 
-/// Aspect-ratio threshold (`width / height`) separating landscape framing from square/portrait
-/// framing.
-pub const PREVIEW_LANDSCAPE_RATIO_THRESHOLD: f32 = 1.35;
+/// Aspect-ratio threshold (`width / height`) separating portrait/square poster framing (`<= 1.15`,
+/// full-bleed `Cover`) from landscape screenshot framing (`> 1.15`, `Contain` on subtle backing).
+pub const PREVIEW_LANDSCAPE_RATIO_THRESHOLD: f32 = 1.15;
 
-/// Fixed frame height in pixels (`16:9` at `410px` content width) used for landscape covers and
-/// covers with unknown dimensions.
-pub const PREVIEW_LANDSCAPE_HEIGHT_PX: f32 = 231.0;
-
-/// Maximum frame height in pixels used for square and portrait covers (`width / height < 1.35`).
-pub const PREVIEW_PORTRAIT_MAX_HEIGHT_PX: f32 = 280.0;
+/// Strictly uniform `4:5` portrait frame height in pixels (`384 × 480px` inside a `424px`
+/// SideSheet with `20px` horizontal padding) applied to every populated SideSheet preview.
+pub const PREVIEW_FRAME_HEIGHT_PX: f32 = 480.0;
 
 /// Corner radius in pixels applied to the preview image frame.
 pub const PREVIEW_CORNER_RADIUS_PX: f32 = 14.0;
@@ -87,12 +86,14 @@ impl PreviewSource {
     }
 }
 
-/// Adaptive fit mode selected for a preview image frame.
+/// Adaptive fit mode selected for a `4:5` portrait preview image frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreviewObjectFit {
-    /// Fill the frame edge-to-edge (`16:9` landscape or unknown dimensions).
+    /// Fill the `4:5` frame edge-to-edge (portrait & square posters, `width / height <= 1.15`,
+    /// or unknown dimensions).
     Cover,
-    /// Fit the entire image inside the frame without cropping (square or portrait covers).
+    /// Fit the entire landscape image (`width / height > 1.15`) inside the `4:5` frame without
+    /// cropping left/right.
     Contain,
 }
 
@@ -107,39 +108,37 @@ impl PreviewObjectFit {
     }
 }
 
-/// Resolved container height and fit mode for a preview image frame.
+/// Resolved container height and fit mode for a `4:5` portrait preview image frame.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PreviewFrameLayout {
-    /// Frame height in logical pixels (`231.0` for landscape/unknown, `280.0` for square/portrait).
+    /// Uniform SideSheet frame height in logical pixels (`480.0`, exact `4:5` at `384px` width).
     pub height_px: f32,
-    /// Image object-fit strategy ([`PreviewObjectFit::Cover`] for landscape,
-    /// [`PreviewObjectFit::Contain`] for square/portrait).
+    /// Image object-fit strategy ([`PreviewObjectFit::Cover`] for portrait/square `<= 1.15`,
+    /// [`PreviewObjectFit::Contain`] for landscape `> 1.15`).
     pub object_fit: PreviewObjectFit,
-    /// `true` when landscape framing (`width / height >= 1.35` or unknown dimensions) was chosen.
+    /// `true` when landscape `Contain` framing (`width / height > 1.15`) was chosen.
     pub is_landscape: bool,
 }
 
-/// Computes the adaptive preview frame height and [`PreviewObjectFit`] from optional pixel
-/// dimensions.
+/// Computes the uniform `4:5` SideSheet frame height (`480px`) and smart [`PreviewObjectFit`] from
+/// optional pixel dimensions.
 #[must_use]
 pub fn resolve_preview_layout(dimensions: Option<[u32; 2]>) -> PreviewFrameLayout {
     let is_landscape = match dimensions {
-        Some([w, h]) if w > 0 && h > 0 => {
-            (w as f32 / h as f32) >= PREVIEW_LANDSCAPE_RATIO_THRESHOLD
-        }
-        _ => true,
+        Some([w, h]) if w > 0 && h > 0 => (w as f32 / h as f32) > PREVIEW_LANDSCAPE_RATIO_THRESHOLD,
+        _ => false,
     };
 
     if is_landscape {
         PreviewFrameLayout {
-            height_px: PREVIEW_LANDSCAPE_HEIGHT_PX,
-            object_fit: PreviewObjectFit::Cover,
+            height_px: PREVIEW_FRAME_HEIGHT_PX,
+            object_fit: PreviewObjectFit::Contain,
             is_landscape: true,
         }
     } else {
         PreviewFrameLayout {
-            height_px: PREVIEW_PORTRAIT_MAX_HEIGHT_PX,
-            object_fit: PreviewObjectFit::Contain,
+            height_px: PREVIEW_FRAME_HEIGHT_PX,
+            object_fit: PreviewObjectFit::Cover,
             is_landscape: false,
         }
     }
@@ -877,41 +876,43 @@ mod tests {
     ];
 
     #[test]
-    fn resolve_preview_layout_switches_at_1_35_threshold() {
-        // Landscape (>= 1.35) -> 231px Cover
+    fn resolve_preview_layout_uses_uniform_4_5_frame_and_1_15_fit_threshold() {
+        // Landscape (> 1.15) -> uniform 480px Contain
         let widescreen = resolve_preview_layout(Some([1920, 1080]));
-        assert_eq!(widescreen.height_px, PREVIEW_LANDSCAPE_HEIGHT_PX);
-        assert_eq!(widescreen.object_fit, PreviewObjectFit::Cover);
+        assert_eq!(widescreen.height_px, PREVIEW_FRAME_HEIGHT_PX);
+        assert_eq!(widescreen.object_fit, PreviewObjectFit::Contain);
         assert!(widescreen.is_landscape);
 
-        let exact_threshold = resolve_preview_layout(Some([1350, 1000]));
-        assert_eq!(exact_threshold.height_px, PREVIEW_LANDSCAPE_HEIGHT_PX);
-        assert_eq!(exact_threshold.object_fit, PreviewObjectFit::Cover);
-        assert!(exact_threshold.is_landscape);
-
-        // Unknown / zero dimensions -> default landscape 231px Cover
-        let unknown = resolve_preview_layout(None);
-        assert_eq!(unknown.height_px, PREVIEW_LANDSCAPE_HEIGHT_PX);
-        assert_eq!(unknown.object_fit, PreviewObjectFit::Cover);
-        let zero = resolve_preview_layout(Some([0, 100]));
-        assert_eq!(zero.height_px, PREVIEW_LANDSCAPE_HEIGHT_PX);
-        assert_eq!(zero.object_fit, PreviewObjectFit::Cover);
-
-        // Square and portrait (< 1.35) -> 280px Contain
         let four_three = resolve_preview_layout(Some([1200, 900]));
-        assert_eq!(four_three.height_px, PREVIEW_PORTRAIT_MAX_HEIGHT_PX);
+        assert_eq!(four_three.height_px, PREVIEW_FRAME_HEIGHT_PX);
         assert_eq!(four_three.object_fit, PreviewObjectFit::Contain);
-        assert!(!four_three.is_landscape);
+        assert!(four_three.is_landscape);
+
+        // Portrait & square (<= 1.15) -> uniform 480px Cover
+        let exact_threshold = resolve_preview_layout(Some([1150, 1000]));
+        assert_eq!(exact_threshold.height_px, PREVIEW_FRAME_HEIGHT_PX);
+        assert_eq!(exact_threshold.object_fit, PreviewObjectFit::Cover);
+        assert!(!exact_threshold.is_landscape);
 
         let square = resolve_preview_layout(Some([1000, 1000]));
-        assert_eq!(square.height_px, PREVIEW_PORTRAIT_MAX_HEIGHT_PX);
-        assert_eq!(square.object_fit, PreviewObjectFit::Contain);
+        assert_eq!(square.height_px, PREVIEW_FRAME_HEIGHT_PX);
+        assert_eq!(square.object_fit, PreviewObjectFit::Cover);
         assert!(!square.is_landscape);
 
         let portrait = resolve_preview_layout(Some([1080, 1920]));
-        assert_eq!(portrait.height_px, PREVIEW_PORTRAIT_MAX_HEIGHT_PX);
-        assert_eq!(portrait.object_fit, PreviewObjectFit::Contain);
+        assert_eq!(portrait.height_px, PREVIEW_FRAME_HEIGHT_PX);
+        assert_eq!(portrait.object_fit, PreviewObjectFit::Cover);
         assert!(!portrait.is_landscape);
+
+        // Unknown / zero dimensions -> uniform 480px Cover
+        let unknown = resolve_preview_layout(None);
+        assert_eq!(unknown.height_px, PREVIEW_FRAME_HEIGHT_PX);
+        assert_eq!(unknown.object_fit, PreviewObjectFit::Cover);
+        assert!(!unknown.is_landscape);
+
+        let zero = resolve_preview_layout(Some([0, 100]));
+        assert_eq!(zero.height_px, PREVIEW_FRAME_HEIGHT_PX);
+        assert_eq!(zero.object_fit, PreviewObjectFit::Cover);
     }
 
     #[test]
@@ -1090,7 +1091,7 @@ mod tests {
         .unwrap();
         assert!(picked.get(), "clicking Add cover must fire on_pick_file");
 
-        // 3. Populated portrait image renders 280px frame, hides mutate buttons when locked,
+        // 3. Populated portrait image renders uniform 480px (4:5) frame, hides mutate buttons when locked,
         //    still exposes zoom/lightbox button and opens/closes Lightbox.
         let lb_flag = Rc::clone(&lightbox_opened);
         let (pop_handle, _) = cx.open_material_window(WindowOptions::default(), |_, cx| {
@@ -1127,9 +1128,8 @@ mod tests {
             window.render_frame(cx);
             let frame = window.find("pop-locked-frame");
             assert!(
-                (f32::from(frame.bounds().size.height) - PREVIEW_PORTRAIT_MAX_HEIGHT_PX).abs()
-                    < 1.5,
-                "portrait frame height should cap at 280px, got {:?}",
+                (f32::from(frame.bounds().size.height) - PREVIEW_FRAME_HEIGHT_PX).abs() < 1.5,
+                "SideSheet preview frame height should be uniform 480px (4:5), got {:?}",
                 frame.bounds().size.height
             );
             assert!(

@@ -5666,6 +5666,12 @@ fn import_sheet_renders_preview_sight_canvas_toggle_and_replaces_existing_mod(
         window.render_frame(cx);
         assert!(host.read(cx).lightbox_opened);
 
+        // Scroll sheet down past the 480px 4:5 portrait preview so replacement rows are in view
+        host.read(cx)
+            .scroll
+            .set_offset(gpui::point(px(0.), px(-360.)));
+        window.render_frame(cx);
+
         // 2. Existing match replacement section renders & updates replace_existing_id + CTA label
         assert!(window.try_find("import-existing-matches-section").is_some());
         assert!(window.try_find("import-replace-none").is_some());
@@ -5824,8 +5830,27 @@ fn manage_vertical_cards_favorite_sight_stacked_lightbox_and_optimistic_sound_sw
             "Card favorite star click must persist favorite = true"
         );
 
-        // Clicking whole card opens Skin Detail Sheet, and NO DDS resolution/format pill exists
-        window.click(SharedString::from(format!("skin-card-{skin_id}-body")), cx);
+        // Clicking whole card (accessible Role::Button trigger) opens Skin Detail Sheet, and NO DDS resolution/format pill exists
+        let card_bounds = window
+            .find(SharedString::from(format!("skin-card-{skin_id}")))
+            .bounds();
+        assert!(
+            card_bounds.size.height > card_bounds.size.width,
+            "WT Live portrait poster card must be taller than wide; got {:?}",
+            card_bounds.size
+        );
+        assert!(
+            f32::from(card_bounds.size.height) >= 460.0,
+            "WT Live 4:5 portrait poster card height should be ~462px; got {:?}",
+            card_bounds.size.height
+        );
+        assert!(
+            window
+                .try_find(SharedString::from(format!("skin-card-{skin_id}-open")))
+                .is_some(),
+            "Vertical skin card must expose accessible Role::Button open trigger"
+        );
+        window.click(SharedString::from(format!("skin-card-{skin_id}-open")), cx);
         window.render_frame(cx);
     })
     .unwrap();
@@ -5866,7 +5891,13 @@ fn manage_vertical_cards_favorite_sight_stacked_lightbox_and_optimistic_sound_sw
                 .record
                 .favorite
         );
-        window.click(SharedString::from(format!("sound-row-body-{sound_id}")), cx);
+        assert!(
+            window
+                .try_find(SharedString::from(format!("sound-row-open-{sound_id}")))
+                .is_some(),
+            "Sound row must expose accessible Role::Button open trigger"
+        );
+        window.click(SharedString::from(format!("sound-row-open-{sound_id}")), cx);
         window.render_frame(cx);
         assert!(window.try_find("wingman-sound-detail-sheet").is_some());
         window.click("sound-bank-switch-aircraft_gui.bank", cx);

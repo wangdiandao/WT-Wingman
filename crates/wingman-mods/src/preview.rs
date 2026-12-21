@@ -19,11 +19,13 @@ pub const MAX_PREVIEW_INPUT_DIM: u32 = 16_384;
 /// Maximum pixel allocation budget during image decoding (512 MiB).
 const MAX_PREVIEW_DECODE_ALLOC_BYTES: u64 = 512 * 1024 * 1024;
 
-/// Maximum long-edge dimension (in pixels) for stored SideSheet preview images.
-pub const MAX_PREVIEW_LONG_EDGE: u32 = 1280;
+/// Maximum long-edge dimension (in pixels) for stored SideSheet & Lightbox preview images
+/// (`1600px` ensures razor-sharp `384×480px` 2× HiDPI SideSheets and Lightbox zoom).
+pub const MAX_PREVIEW_LONG_EDGE: u32 = 1600;
 
-/// Maximum long-edge dimension (in pixels) for lightweight list card thumbnails.
-pub const MAX_THUMB_LONG_EDGE: u32 = 240;
+/// Maximum long-edge dimension (in pixels) for list card thumbnails (`640px` ensures crisp
+/// `280–345×350px` 4:5 portrait poster cards on 1.5×–2× HiDPI displays).
+pub const MAX_THUMB_LONG_EDGE: u32 = 640;
 
 /// Maximum bundled preview size read during archive sniffing (16 MiB).
 pub const MAX_SNIFF_PREVIEW_BYTES: usize = 16 * 1024 * 1024;
@@ -78,8 +80,8 @@ pub fn thumb_rel_path(rel_path: &str) -> String {
     }
 }
 
-/// Decodes, downscales (`max(w, h) <= 1280px`), encodes (WebP with PNG fallback), and atomically
-/// saves both the main preview and a `<= 240px` list thumbnail under `previews_dir`.
+/// Decodes, downscales (`max(w, h) <= 1600px`), encodes (WebP with PNG fallback), and atomically
+/// saves both the main preview and a `<= 640px` list thumbnail under `previews_dir`.
 ///
 /// Enforces strict byte-size (`32 MiB`) and pixel-dimension (`16384x16384`) caps to prevent OOM.
 pub fn save_preview_from_bytes(
@@ -700,11 +702,11 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let previews_dir = dir.path().join("previews");
 
-        // Landscape 2560x1440 -> resized to 1280x720 + thumb 240x135
+        // Landscape 2560x1440 -> resized to 1600x900 + thumb 640x360
         let png = make_png_bytes(2560, 1440);
         let saved =
             save_preview_from_bytes(&previews_dir, ModKind::Skin, "skin-j35", &png).unwrap();
-        assert_eq!(saved.dimensions, [1280, 720]);
+        assert_eq!(saved.dimensions, [1600, 900]);
         assert_eq!(saved.rel_path, "skins/skin-j35.webp");
 
         let main_file = previews_dir.join(&saved.rel_path);
@@ -713,15 +715,18 @@ mod tests {
         assert!(thumb_file.is_file());
 
         let thumb_img = image::open(&thumb_file).unwrap();
-        assert_eq!(thumb_img.width(), 240);
-        assert_eq!(thumb_img.height(), 135);
+        assert_eq!(thumb_img.width(), 640);
+        assert_eq!(thumb_img.height(), 360);
 
-        // Portrait 800x1600 -> resized to 640x1280
-        let portrait_png = make_png_bytes(800, 1600);
+        // Portrait 1000x2000 -> resized to 800x1600 + thumb 320x640
+        let portrait_png = make_png_bytes(1000, 2000);
         let saved_portrait =
             save_preview_from_bytes(&previews_dir, ModKind::Skin, "skin-j35", &portrait_png)
                 .unwrap();
-        assert_eq!(saved_portrait.dimensions, [640, 1280]);
+        assert_eq!(saved_portrait.dimensions, [800, 1600]);
+        let thumb_portrait = image::open(&thumb_file).unwrap();
+        assert_eq!(thumb_portrait.width(), 320);
+        assert_eq!(thumb_portrait.height(), 640);
 
         // Remove cleans both main and thumb
         remove_preview(&previews_dir, &saved_portrait.rel_path);

@@ -81,13 +81,23 @@ use crate::store::{
 };
 use crate::theme::{role_color, warning_dot_color};
 
-/// Inner height of every vertical grid card (`28px` title + `172px` preview + `20px` info + `32px`
-/// footer + `3 × 10px` gaps = `282px` inner + `28px` padding + `2px` border = `312px` total).
-const GRID_CARD_INNER_HEIGHT_PX: f32 = 282.0;
-/// Fixed uniform preview frame height inside every vertical grid card (`172px`, ~16:9 at 3-col).
-const GRID_CARD_PREVIEW_HEIGHT_PX: f32 = 172.0;
-/// Minimum viewport width in pixels to render 3-column vertical card grids (2-column below this).
-const GRID_THREE_COL_MIN_WIDTH_PX: f32 = 900.0;
+/// Header row height inside every WT Live-style `4:5` vertical poster card (`40px`).
+const GRID_CARD_HEADER_HEIGHT_PX: f32 = 40.0;
+/// Fixed uniform full-bleed `4:5` vertical preview frame height inside every poster card (`350px`,
+/// `280 × 350px` at default desktop 3-column width).
+const GRID_CARD_PREVIEW_HEIGHT_PX: f32 = 350.0;
+/// Single-line vehicle / `.blk` info row height directly below the preview frame (`28px`).
+const GRID_CARD_INFO_HEIGHT_PX: f32 = 28.0;
+/// Bottom footer action bar height with subtle top divider (`44px`).
+const GRID_CARD_FOOTER_HEIGHT_PX: f32 = 44.0;
+/// Total inner height of every vertical poster grid card (`40 + 350 + 28 + 44 = 462px`).
+const GRID_CARD_INNER_HEIGHT_PX: f32 = GRID_CARD_HEADER_HEIGHT_PX
+    + GRID_CARD_PREVIEW_HEIGHT_PX
+    + GRID_CARD_INFO_HEIGHT_PX
+    + GRID_CARD_FOOTER_HEIGHT_PX;
+/// Minimum window viewport width in pixels to render 3-column poster card grids (`~780px+` content
+/// width with sidebar expanded; falls back to 2 columns below this).
+const GRID_THREE_COL_MIN_WIDTH_PX: f32 = 960.0;
 /// Total height of every compact 1-per-row sound list item and lifted drag placeholder (`64px`).
 const SOUND_ROW_HEIGHT_PX: f32 = 64.0;
 /// Inner height of every sound `Card::elevated` (`62px` inner + `2px` card border = `64px` total).
@@ -3291,16 +3301,22 @@ impl ManageView {
         Some(row.into_any_element())
     }
 
-    /// Shared WT Live-style unified vertical grid card ensuring 100% identical fixed height
+    /// Shared WT Live-style `4:5` portrait poster grid card ensuring 100% identical fixed height
+    /// (`462px` inner, `280 × 350px` full-bleed `4:5` preview at default 3-column desktop widths)
     /// across Skins, Sights, Hangars, and Missions:
-    /// 1. Top row: optional compact multi-select checkbox + single-line title + quick Favorite Star
-    /// 2. Middle preview frame (`172px`, always reserved): adaptive cover/contain image or calm
-    ///    category icon + `"No preview"` placeholder
-    /// 3. Single-line info row (vehicles / scope / primary `.blk`)
-    /// 4. Bottom bar: size pill on left; Reveal, Delete, and Switch/Radio on right
+    /// 1. Top header (`40px`, `px(12.)`): optional compact multi-select checkbox + single-line title
+    ///    + quick Favorite Star toggle
+    /// 2. Full-bleed edge-to-edge `4:5` vertical preview frame (`350px`, always reserved):
+    ///    portrait/square (`w/h <= 1.15`) uses `ObjectFit::Cover`, landscape (`w/h > 1.15`) uses
+    ///    `ObjectFit::Contain` on subtle `SurfaceContainerHighest` backing, or calm category icon +
+    ///    `"No preview"`
+    /// 3. Single-line info row (`28px`, `px(12.)`): localized vehicles / scope / primary `.blk`
+    /// 4. Footer bar (`44px`, `px(12.)`, subtle top divider): size pill on left; Reveal, Delete, and
+    ///    Switch/Radio on right
     ///
-    /// Clicking anywhere on the card body (outside top/bottom interactive buttons) opens the
-    /// scoped Detail `SideSheet` (or toggles multi-selection when in multi-select mode / `Ctrl+Click`).
+    /// Clicking anywhere on the card body (and invoking the `Role::Button` preview trigger via
+    /// keyboard or UIA) opens the scoped Detail `SideSheet` (or toggles multi-selection when in
+    /// multi-select mode / `Ctrl+Click`).
     #[allow(clippy::too_many_arguments)]
     fn render_grid_card(
         &self,
@@ -3338,6 +3354,7 @@ impl ManageView {
         let show_checkbox = selectable && self.multi_select_mode;
         let star_color = warning_dot_color(window, cx);
         let muted_icon = role_color(ColorRole::OnSurfaceVariant, window, cx).opacity(0.62);
+        let footer_divider = role_color(ColorRole::OutlineVariant, window, cx).opacity(0.45);
 
         let badge_row = div()
             .flex()
@@ -3410,7 +3427,9 @@ impl ManageView {
 
         let top_row = div()
             .w_full()
-            .h(px(28.))
+            .h(px(GRID_CARD_HEADER_HEIGHT_PX))
+            .px(px(12.))
+            .py(px(6.))
             .flex_shrink_0()
             .flex()
             .items_center()
@@ -3471,33 +3490,67 @@ impl ManageView {
             )
             .child(fav_button);
 
-        let preview_frame = div()
+        let open_a11y = match kind {
+            ModKind::Skin => {
+                rust_i18n::t!("manage.skin_details_btn_label", name = title).into_owned()
+            }
+            ModKind::Sight => {
+                rust_i18n::t!("manage.sight_details_btn_label", name = title).into_owned()
+            }
+            ModKind::Hangar => {
+                rust_i18n::t!("manage.hangar_details_btn_label", name = title).into_owned()
+            }
+            ModKind::Mission => {
+                rust_i18n::t!("manage.mission_details_btn_label", name = title).into_owned()
+            }
+            ModKind::Sound => {
+                rust_i18n::t!("manage.sound_details_btn_label", name = title).into_owned()
+            }
+            ModKind::Localization => title.clone(),
+        };
+        let weak_sel_open = weak_sel.clone();
+        let mod_id_open = mod_id_click.clone();
+        let on_open_click = on_card_click.clone();
+        let preview_frame = gpui_base::Button::new(SharedString::from(format!("{card_id}-open")))
+            .role(Role::Button)
+            .accessibility_label(open_a11y)
             .w_full()
             .h(px(GRID_CARD_PREVIEW_HEIGHT_PX))
             .flex_shrink_0()
-            .rounded(px(10.))
             .overflow_hidden()
             .bg(role_color(ColorRole::SurfaceContainerHighest, window, cx))
             .flex()
             .items_center()
             .justify_center()
-            .child(match thumb_path {
-                Some(path) => {
-                    let layout = resolve_preview_layout(preview_dimensions);
-                    img(path)
-                        .size_full()
-                        .object_fit(layout.object_fit.to_gpui())
-                        .into_any_element()
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(move |event, window, cx| {
+                if selectable && (in_multi_select || event.modifiers().control) {
+                    let _ = weak_sel_open.update(cx, |view, cx| {
+                        view.toggle_card_selection(mod_id_open.clone(), true, cx);
+                    });
+                } else if let Some(cb) = &on_open_click {
+                    cb(window, cx);
                 }
+            })
+            .child(match thumb_path {
+                Some(path) => img(path)
+                    .size_full()
+                    .object_fit(
+                        resolve_preview_layout(preview_dimensions)
+                            .object_fit
+                            .to_gpui(),
+                    )
+                    .into_any_element(),
                 None => div()
                     .flex()
                     .flex_col()
                     .items_center()
                     .justify_center()
-                    .gap(px(6.))
+                    .gap(px(8.))
                     .child(
                         symbol_icon(placeholder_symbol)
-                            .size(px(28.))
+                            .size(px(32.))
                             .color_override(muted_icon),
                     )
                     .child(
@@ -3509,7 +3562,8 @@ impl ManageView {
 
         let info_row = div()
             .w_full()
-            .h(px(20.))
+            .h(px(GRID_CARD_INFO_HEIGHT_PX))
+            .px(px(12.))
             .flex_shrink_0()
             .flex()
             .items_center()
@@ -3527,8 +3581,11 @@ impl ManageView {
 
         let bottom_row = div()
             .w_full()
-            .h(px(32.))
+            .h(px(GRID_CARD_FOOTER_HEIGHT_PX))
+            .px(px(12.))
             .flex_shrink_0()
+            .border_t_1()
+            .border_color(footer_divider)
             .flex()
             .items_center()
             .justify_between()
@@ -3549,8 +3606,7 @@ impl ManageView {
             .h(px(GRID_CARD_INNER_HEIGHT_PX))
             .flex()
             .flex_col()
-            .justify_between()
-            .gap(px(8.))
+            .gap(px(0.))
             .min_w_0()
             .overflow_hidden()
             .cursor_pointer()
@@ -3571,7 +3627,7 @@ impl ManageView {
 
         Card::elevated(card_id)
             .shape(CornerRole::Large.shape())
-            .content_padding(LogicalEdges::all(14.))
+            .content_padding(LogicalEdges::all(0.))
             .gap(px(0.))
             .colors(CardColors {
                 container: Some(card_bg),
@@ -3581,9 +3637,9 @@ impl ManageView {
             .into_any_element()
     }
 
-    /// Skins Card: WT Live-style vertical card with title + favorite star, reserved `172px`
-    /// preview frame, localized vehicles info line, and size + reveal/delete/switch footer.
-    /// Clicking anywhere on the card opens the docked Skin Detail `SideSheet`.
+    /// Skins Card: WT Live-style `4:5` portrait poster card with title + favorite star, full-bleed
+    /// `350px` vertical preview frame, localized vehicles info line, and size + reveal/delete/switch
+    /// footer. Clicking anywhere on the card opens the docked Skin Detail `SideSheet`.
     fn render_skin_card(
         &self,
         item: &SkinViewItem,
@@ -3876,6 +3932,69 @@ impl ManageView {
 
         let weak_row = cx.entity().downgrade();
         let item_for_row = item.clone();
+        let sound_open_a11y =
+            rust_i18n::t!("manage.sound_details_btn_label", name = rec.display_name).into_owned();
+        let row_open_btn =
+            gpui_base::Button::new(SharedString::from(format!("sound-row-open-{}", rec.id)))
+                .role(Role::Button)
+                .accessibility_label(sound_open_a11y)
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .overflow_hidden()
+                .when(!can_drag, |btn| btn.cursor_pointer())
+                .on_click(move |_, window, cx| {
+                    let _ = weak_row.update(cx, |view, cx| {
+                        if view.drag_sound_id.is_none() {
+                            view.open_sound_detail(&item_for_row, window, cx);
+                        }
+                    });
+                })
+                .when_some(sound_thumb, |row, thumb| row.child(thumb))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .justify_center()
+                        .gap(px(3.))
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .min_w_0()
+                                .when(has_conflict, |r| {
+                                    r.child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "sound-conflict-dot-{}",
+                                                rec.id
+                                            )))
+                                            .size(px(7.))
+                                            .rounded_full()
+                                            .bg(warn_dot)
+                                            .flex_shrink_0()
+                                            .test_support(),
+                                    )
+                                })
+                                .child(
+                                    div().flex_1().min_w_0().child(
+                                        Text::title_small(rec.display_name.clone())
+                                            .color(title_role)
+                                            .truncate_to_container(),
+                                    ),
+                                ),
+                        )
+                        .child(meta_row),
+                );
+
         let row_content = div()
             .id(SharedString::from(format!("sound-row-body-{}", rec.id)))
             .group(row_group)
@@ -3887,55 +4006,7 @@ impl ManageView {
             .min_w_0()
             .overflow_hidden()
             .test_support()
-            .when(!can_drag, |d| d.cursor_pointer())
-            .on_click(move |_, window, cx| {
-                let _ = weak_row.update(cx, |view, cx| {
-                    if view.drag_sound_id.is_none() {
-                        view.open_sound_detail(&item_for_row, window, cx);
-                    }
-                });
-            })
-            .when_some(sound_thumb, |row, thumb| row.child(thumb))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .justify_center()
-                    .gap(px(3.))
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .min_w_0()
-                            .when(has_conflict, |r| {
-                                r.child(
-                                    div()
-                                        .id(SharedString::from(format!(
-                                            "sound-conflict-dot-{}",
-                                            rec.id
-                                        )))
-                                        .size(px(7.))
-                                        .rounded_full()
-                                        .bg(warn_dot)
-                                        .flex_shrink_0()
-                                        .test_support(),
-                                )
-                            })
-                            .child(
-                                div().flex_1().min_w_0().child(
-                                    Text::title_small(rec.display_name.clone())
-                                        .color(title_role)
-                                        .truncate_to_container(),
-                                ),
-                            ),
-                    )
-                    .child(meta_row),
-            )
+            .child(row_open_btn)
             .child(controls);
 
         let card = Card::elevated(SharedString::from(format!("sound-row-{}", rec.id)))
@@ -4017,9 +4088,9 @@ impl ManageView {
         wrapper.child(row_body).into_any_element()
     }
 
-    /// Sights Card: WT Live-style vertical card with title + favorite star, reserved `172px`
-    /// preview frame, localized vehicles/scope info line (fallback single `.blk`), and size +
-    /// reveal/delete/switch footer. Clicking anywhere on the card opens Sight Detail `SideSheet`.
+    /// Sights Card: WT Live-style `4:5` portrait poster card with title + favorite star, full-bleed
+    /// `350px` vertical preview frame, localized vehicles/scope info line (fallback single `.blk`),
+    /// and size + reveal/delete/switch footer. Clicking anywhere on the card opens Sight Detail `SideSheet`.
     fn render_sight_card(
         &self,
         item: &SightViewItem,
@@ -4101,9 +4172,9 @@ impl ManageView {
         )
     }
 
-    /// Hangars Card: WT Live-style vertical card with title + favorite star, reserved `172px`
-    /// preview frame, entry `.blk` filename, and size + reveal/delete/radio footer. Clicking
-    /// anywhere on the card opens the Hangar Detail `SideSheet`.
+    /// Hangars Card: WT Live-style `4:5` portrait poster card with title + favorite star, full-bleed
+    /// `350px` vertical preview frame, entry `.blk` filename, and size + reveal/delete/radio footer.
+    /// Clicking anywhere on the card opens the Hangar Detail `SideSheet`.
     fn render_hangar_card(
         &self,
         item: &HangarViewItem,
@@ -4184,9 +4255,9 @@ impl ManageView {
         )
     }
 
-    /// Missions Card: WT Live-style vertical card with title + favorite star, reserved `172px`
-    /// preview frame, primary `.blk` filename, and size + reveal/delete/switch footer. Clicking
-    /// anywhere on the card opens the Mission Detail `SideSheet`.
+    /// Missions Card: WT Live-style `4:5` portrait poster card with title + favorite star, full-bleed
+    /// `350px` vertical preview frame, primary `.blk` filename, and size + reveal/delete/switch
+    /// footer. Clicking anywhere on the card opens the Mission Detail `SideSheet`.
     fn render_mission_card(
         &self,
         item: &MissionViewItem,
