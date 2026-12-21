@@ -1174,6 +1174,7 @@ fn localized_sight_canvas_labels() -> SightCanvasLabels {
         next_blk: rust_i18n::t!("import_playset.sight_next_blk")
             .into_owned()
             .into(),
+        ..SightCanvasLabels::default()
     }
 }
 

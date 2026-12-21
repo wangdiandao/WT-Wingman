@@ -70,7 +70,8 @@ pub fn localized_preview_labels() -> PreviewPaneLabels {
     }
 }
 
-/// Builds localized labels for [`crate::components::sight_canvas::render_sight_canvas`].
+/// Builds localized labels for [`crate::components::sight_canvas::render_sight_canvas`] and
+/// [`crate::components::sight_canvas::render_sight_lightbox`].
 pub fn localized_sight_canvas_labels() -> SightCanvasLabels {
     SightCanvasLabels {
         switch_to_night: rust_i18n::t!("detail_ux.sight_canvas_night")
@@ -86,6 +87,15 @@ pub fn localized_sight_canvas_labels() -> SightCanvasLabels {
             .into_owned()
             .into(),
         next_blk: rust_i18n::t!("detail_ux.sight_canvas_next_blk")
+            .into_owned()
+            .into(),
+        open_lightbox: rust_i18n::t!("detail_ux.sight_canvas_open_lightbox")
+            .into_owned()
+            .into(),
+        close_lightbox: rust_i18n::t!("detail_ux.sight_canvas_close_lightbox")
+            .into_owned()
+            .into(),
+        loading: rust_i18n::t!("detail_ux.sight_canvas_loading")
             .into_owned()
             .into(),
     }

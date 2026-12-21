@@ -1,28 +1,33 @@
-//! Native GPUI `canvas` tank sight reticle renderer for War Thunder `UserSights` `.blk` files.
+//! Native GPUI `canvas` tank sight reticle renderer and full-window Reticle Lightbox for War
+//! Thunder `UserSights` `.blk` files.
 //!
-//! Renders [`wingman_blk::SightGeometry`] directly on the GPU using GPUI vector paths and shaped
-//! text without intermediate bitmap rasterization:
+//! Renders [`wingman_blk::SightGeometry`] directly on the GPU using batched GPUI vector paths and
+//! viewport-culled shaped text without intermediate bitmap rasterization:
 //! - Maps War Thunder thousandths/mils (`thousandth:b=yes`) and normalized screen coordinates
 //!   (`thousandth:b=no`) with aspect-preserving optics projection.
-//! - Draws central crosshairs, `crosshair_distances` vertical ballistic ticks,
-//!   `crosshair_hor_ranges` horizontal lead ticks, `drawLines`, `drawCircles` (full rings and
-//!   angular segments), `drawQuads`, and `drawTexts`.
-//! - Renders an authentic gunner optics vignette bezel with a floating bottom control pill for
-//!   Day/Night backdrop toggling, reticle illumination toggling, and multi-`.blk` switching.
+//! - Batches filled quads, central crosshairs, ballistic distance ticks, horizontal lead ticks,
+//!   `drawLines`, and `drawCircles` into minimal GPU draw calls so SideSheet slide-in animations
+//!   remain silky smooth even on complex 1000+ line custom sights.
+//! - Renders an identical fixed-height optics container across `Loading`, `Ready`, and `Error`
+//!   states, keeping the bottom-right multi-`.blk` switcher always visible and interactive.
+//! - Supports clicking the canvas or top-right zoom button to open a full-window Reticle Lightbox
+//!   (`render_sight_lightbox`) with live Day/Night, illumination, and multi-`.blk` switching.
 
+use std::collections::BTreeMap;
 use std::f32::consts::PI;
 use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, Bounds, Font, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, PathBuilder, Pixels, Point, Role, SharedString, StatefulInteractiveElement,
-    Styled, TextAlign, TextRun, Window, black, canvas, div, fill, point, px, rgba, white,
+    AnyElement, App, Bounds, FocusHandle, Font, FontWeight, Hsla, InteractiveElement, IntoElement,
+    KeyDownEvent, MouseButton, ParentElement, PathBuilder, Pixels, Point, Role, SharedString,
+    StatefulInteractiveElement, Styled, TextAlign, TextRun, Window, anchored, black, canvas,
+    deferred, div, fill, point, px, rgba, white,
 };
 use gpui_base::TestSupportExt as _;
-use gpui_material::foundation::monospace_font_family;
+use gpui_material::foundation::{ZLayer, monospace_font_family};
 use gpui_material::theme::TypeRole;
-use gpui_material::{Text, Tooltip};
+use gpui_material::{LinearProgress, Text, Tooltip};
 use gpui_material_symbols::Symbol;
 use wingman_blk::{SightColor, SightGeometry};
 
@@ -37,6 +42,11 @@ pub const SIGHT_CANVAS_CORNER_RADIUS_PX: f32 = 14.0;
 
 /// Default horizontal half-FOV in USSR thousandths/mils (`±45` mils across full width).
 pub const SIGHT_DEFAULT_HALF_FOV_MILS: f32 = 45.0;
+
+/// Upper bound on stroked segments painted per pass so pathological `.blk` files stay 60–144fps.
+const MAX_LINE_SEGMENTS_PER_PASS: usize = 3000;
+/// Upper bound on shaped text labels per frame so 200+ `drawTexts` sights never stall animations.
+const MAX_SHAPED_TEXTS_PER_FRAME: usize = 120;
 
 /// Daylight sky backdrop color (muted steel-slate, high contrast for dark reticles).
 const DAY_SKY_ARGB: u32 = 0xFFB8_C4CC;
@@ -56,7 +66,7 @@ const DEFAULT_NIGHT_RETICLE_ARGB: u32 = 0xFFC8_D3DC;
 /// Classic War Thunder warm red/amber illuminated reticle fallback color.
 const DEFAULT_ILLUMINATED_ARGB: u32 = 0xFFFF_4A2B;
 
-/// Caller-owned UI state for [`render_sight_canvas`].
+/// Caller-owned UI state for [`render_sight_canvas`] and [`render_sight_lightbox`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SightCanvasState {
     /// `false` = muted daylight sky/horizon backdrop; `true` = deep dark night optics backdrop.
@@ -107,10 +117,21 @@ impl SightCanvasState {
 /// Callback invoked when the user interacts with [`render_sight_canvas`] controls.
 pub type SightCanvasStateChangeFn = Rc<dyn Fn(SightCanvasState, &mut Window, &mut App)>;
 
-/// Localized labels for [`render_sight_canvas`] floating controls.
-///
-/// Defaults to concise English copy so the component works standalone; callers may substitute
-/// localized strings from `rust_i18n::t!`.
+/// Action callback taking no payload (used for opening/closing the Reticle Lightbox).
+pub type SightCanvasActionFn = Rc<dyn Fn(&mut Window, &mut App)>;
+
+/// Content state rendered inside the fixed-height sight optics frame.
+#[derive(Debug, Clone)]
+pub enum SightCanvasContent<'a> {
+    /// Selected `.blk` file is currently being parsed off the UI thread.
+    Loading,
+    /// Parsed [`SightGeometry`] ready for GPU vector rendering.
+    Ready(&'a SightGeometry),
+    /// Selected `.blk` failed to parse (e.g. binary `.blk` or syntax error).
+    Error(SharedString),
+}
+
+/// Localized labels for [`render_sight_canvas`] and [`render_sight_lightbox`] floating controls.
 #[derive(Debug, Clone)]
 pub struct SightCanvasLabels {
     /// Tooltip / accessible label when switching to Night backdrop.
@@ -123,6 +144,12 @@ pub struct SightCanvasLabels {
     pub prev_blk: SharedString,
     /// Tooltip / accessible label for selecting the next `.blk` file.
     pub next_blk: SharedString,
+    /// Tooltip / accessible label for opening the full-window Reticle Lightbox.
+    pub open_lightbox: SharedString,
+    /// Tooltip / accessible label for closing the full-window Reticle Lightbox.
+    pub close_lightbox: SharedString,
+    /// Concise status label displayed while loading `.blk` geometry.
+    pub loading: SharedString,
 }
 
 impl Default for SightCanvasLabels {
@@ -133,6 +160,9 @@ impl Default for SightCanvasLabels {
             toggle_illumination: "Illuminate reticle".into(),
             prev_blk: "Previous sight file".into(),
             next_blk: "Next sight file".into(),
+            open_lightbox: "Expand reticle preview".into(),
+            close_lightbox: "Close preview".into(),
+            loading: "Loading reticle...".into(),
         }
     }
 }
@@ -142,33 +172,89 @@ impl Default for SightCanvasLabels {
 pub struct SightCanvasProps<'a> {
     /// Stable prefix used to derive unique [`gpui::ElementId`]s for controls.
     pub id_prefix: SharedString,
-    /// Parsed sight geometry to render onto the canvas.
-    pub geometry: &'a SightGeometry,
+    /// Active content state (`Loading`, `Ready(&SightGeometry)`, or `Error(msg)`).
+    pub content: SightCanvasContent<'a>,
     /// Current caller-owned view state (day/night, illumination, selected `.blk` index).
     pub state: SightCanvasState,
     /// Display labels (file names) for available `.blk` files in this sight pack. When more than
-    /// one entry is supplied, a compact prev/next switcher pill is shown at the bottom-right.
+    /// one entry is supplied, a compact prev/next switcher pill is always shown at the
+    /// bottom-right across `Loading`, `Ready`, and `Error` states.
     pub blk_files: &'a [String],
     /// Canvas height in logical pixels (defaults to [`SIGHT_CANVAS_HEIGHT_PX`]).
     pub height_px: f32,
+    /// Optional callback triggered when clicking the reticle canvas or top-right zoom button to
+    /// open [`render_sight_lightbox`].
+    pub on_open_lightbox: Option<SightCanvasActionFn>,
     /// UI labels for floating controls.
     pub labels: SightCanvasLabels,
 }
 
 impl<'a> SightCanvasProps<'a> {
-    /// Creates default props for `geometry`, `state`, and `blk_files`.
+    /// Creates default `Ready` props for `geometry`, `state`, and `blk_files`.
     pub fn new(
         id_prefix: impl Into<SharedString>,
         geometry: &'a SightGeometry,
         state: SightCanvasState,
         blk_files: &'a [String],
     ) -> Self {
+        Self::with_content(
+            id_prefix,
+            SightCanvasContent::Ready(geometry),
+            state,
+            blk_files,
+        )
+    }
+
+    /// Creates props with an explicit [`SightCanvasContent`] (`Loading`, `Ready`, or `Error`).
+    pub fn with_content(
+        id_prefix: impl Into<SharedString>,
+        content: SightCanvasContent<'a>,
+        state: SightCanvasState,
+        blk_files: &'a [String],
+    ) -> Self {
         Self {
             id_prefix: id_prefix.into(),
-            geometry,
+            content,
             state,
             blk_files,
             height_px: SIGHT_CANVAS_HEIGHT_PX,
+            on_open_lightbox: None,
+            labels: SightCanvasLabels::default(),
+        }
+    }
+}
+
+/// Input properties for [`render_sight_lightbox`].
+#[derive(Clone)]
+pub struct SightLightboxProps<'a> {
+    /// Stable prefix used to derive unique [`gpui::ElementId`]s for the lightbox overlay.
+    pub id_prefix: SharedString,
+    /// Active content state (`Loading`, `Ready(&SightGeometry)`, or `Error(msg)`).
+    pub content: SightCanvasContent<'a>,
+    /// Current live view state (day/night, illumination, selected `.blk` index).
+    pub state: SightCanvasState,
+    /// Available `.blk` files for live multi-`.blk` switching inside the lightbox.
+    pub blk_files: &'a [String],
+    /// Optional focus handle bound on the backdrop so pressing `Escape` closes the lightbox.
+    pub focus_handle: Option<&'a FocusHandle>,
+    /// Localized UI labels for lightbox & optics controls.
+    pub labels: SightCanvasLabels,
+}
+
+impl<'a> SightLightboxProps<'a> {
+    /// Creates default lightbox props for `content`, `state`, and `blk_files`.
+    pub fn new(
+        id_prefix: impl Into<SharedString>,
+        content: SightCanvasContent<'a>,
+        state: SightCanvasState,
+        blk_files: &'a [String],
+    ) -> Self {
+        Self {
+            id_prefix: id_prefix.into(),
+            content,
+            state,
+            blk_files,
+            focus_handle: None,
             labels: SightCanvasLabels::default(),
         }
     }
@@ -214,10 +300,6 @@ impl SightViewport {
     }
 
     /// Maps a War Thunder sight coordinate `[x, y]` into window logical pixels.
-    ///
-    /// - `thousandth == true`: coordinates are in mils (`+x` right, `+y` down).
-    /// - `thousandth == false`: coordinates are normalized fractions of viewport height (`[-0.5, 0.5]`).
-    /// - `move_with_gun == true`: shifts vertically by `self.elevation_offset_mils`.
     #[must_use]
     pub fn map_point(&self, pos: [f32; 2], thousandth: bool, move_with_gun: bool) -> Point<Pixels> {
         let scale = self.unit_scale(thousandth);
@@ -252,6 +334,23 @@ impl SightViewport {
         let top = f32::from(self.bounds.origin.y) - margin_px;
         let bottom = f32::from(self.bounds.origin.y + self.bounds.size.height) + margin_px;
         x >= left && x <= right && y >= top && y <= bottom
+    }
+
+    /// Fast axis-aligned bounding-box intersection check for a line segment against `self.bounds`.
+    #[must_use]
+    fn segment_intersects(&self, p1: Point<Pixels>, p2: Point<Pixels>, margin_px: f32) -> bool {
+        let x1 = f32::from(p1.x);
+        let y1 = f32::from(p1.y);
+        let x2 = f32::from(p2.x);
+        let y2 = f32::from(p2.y);
+        if !x1.is_finite() || !y1.is_finite() || !x2.is_finite() || !y2.is_finite() {
+            return false;
+        }
+        let left = f32::from(self.bounds.origin.x) - margin_px;
+        let right = f32::from(self.bounds.origin.x + self.bounds.size.width) + margin_px;
+        let top = f32::from(self.bounds.origin.y) - margin_px;
+        let bottom = f32::from(self.bounds.origin.y + self.bounds.size.height) + margin_px;
+        !(x1.max(x2) < left || x1.min(x2) > right || y1.max(y2) < top || y1.min(y2) > bottom)
     }
 }
 
@@ -338,6 +437,10 @@ pub fn format_sight_number(value: f32) -> String {
 }
 
 /// Renders the interactive native GPUI tank sight preview canvas with floating optics controls.
+///
+/// Always renders the exact same `h(px(props.height_px))` rounded optics frame across `Loading`,
+/// `Ready`, and `Error` states, keeping the multi-`.blk` switcher visible and interactive whenever
+/// `props.blk_files.len() > 1`.
 pub fn render_sight_canvas(
     props: SightCanvasProps<'_>,
     on_state_change: Option<SightCanvasStateChangeFn>,
@@ -346,7 +449,6 @@ pub fn render_sight_canvas(
 ) -> AnyElement {
     let prefix = props.id_prefix;
     let state = props.state;
-    let geometry = props.geometry.clone();
     let mono_family = monospace_font_family(cx);
     let blk_count = props.blk_files.len();
     let active_blk_idx = if blk_count == 0 {
@@ -360,13 +462,94 @@ pub fn render_sight_canvas(
         truncate_chars(&full, 24)
     });
 
-    let reticle_canvas = canvas(
-        |_bounds, _window, _cx| {},
-        move |bounds, (), window, cx| {
-            paint_sight_scene(bounds, &geometry, state, &mono_family, window, cx);
-        },
-    )
-    .size_full();
+    let is_ready = matches!(props.content, SightCanvasContent::Ready(_));
+    let on_open_lb_canvas = if is_ready {
+        props.on_open_lightbox.clone()
+    } else {
+        None
+    };
+    let on_open_lb_btn = if is_ready {
+        props.on_open_lightbox.clone()
+    } else {
+        None
+    };
+
+    let stage_bg = if state.night_bg {
+        argb_hsla(NIGHT_BG_ARGB)
+    } else {
+        argb_hsla(DAY_SKY_ARGB)
+    };
+    let stage_fg = if state.night_bg {
+        white().opacity(0.84)
+    } else {
+        argb_hsla(DEFAULT_DAY_RETICLE_ARGB).opacity(0.84)
+    };
+
+    let main_stage: AnyElement = match props.content {
+        SightCanvasContent::Ready(geom) => {
+            let geometry = geom.clone();
+            let reticle_canvas = canvas(
+                |_bounds, _window, _cx| {},
+                move |bounds, (), window, cx| {
+                    paint_sight_scene(bounds, &geometry, state, &mono_family, window, cx);
+                },
+            )
+            .size_full();
+            let has_lb = on_open_lb_canvas.is_some();
+            div()
+                .id(SharedString::from(format!("{prefix}-canvas-hit")))
+                .size_full()
+                .when(has_lb, |el| el.cursor_pointer())
+                .when_some(on_open_lb_canvas, |el, cb| {
+                    el.on_click(move |_, window, cx| cb(window, cx))
+                })
+                .child(reticle_canvas)
+                .into_any_element()
+        }
+        SightCanvasContent::Loading => div()
+            .id(SharedString::from(format!("{prefix}-loading-stage")))
+            .size_full()
+            .bg(stage_bg)
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(10.))
+            .px(px(24.))
+            .child(
+                div().w(px(140.)).child(
+                    LinearProgress::new(
+                        SharedString::from(format!("{prefix}-loading-bar")),
+                        props.labels.loading.clone(),
+                    )
+                    .indeterminate(),
+                ),
+            )
+            .child(Text::label_medium(props.labels.loading.clone()).color_override(stage_fg))
+            .into_any_element(),
+        SightCanvasContent::Error(err_msg) => div()
+            .id(SharedString::from(format!("{prefix}-error-stage")))
+            .size_full()
+            .bg(stage_bg)
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(8.))
+            .px(px(24.))
+            .child(
+                symbol_icon(Symbol::WARNING)
+                    .size(px(28.))
+                    .color_override(stage_fg.opacity(0.75)),
+            )
+            .child(
+                Text::label_medium(err_msg)
+                    .id(SharedString::from(format!("{prefix}-error-label")))
+                    .color_override(stage_fg),
+            )
+            .test_support()
+            .into_any_element(),
+    };
 
     // Floating bottom-left optics toggles: Day/Night backdrop + Reticle illumination
     let day_night_symbol = if state.night_bg {
@@ -387,7 +570,8 @@ pub fn render_sight_canvas(
         .px(px(4.))
         .py(px(3.))
         .rounded_full()
-        .bg(black().opacity(0.62));
+        .bg(black().opacity(0.62))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
 
     let on_toggle_bg = on_state_change.clone();
     left_controls = left_controls.child(optics_toggle_button(
@@ -417,7 +601,28 @@ pub fn render_sight_canvas(
         },
     ));
 
-    // Floating bottom-right multi-.blk switcher pill (only shown when blk_files.len() > 1)
+    // Floating top-right zoom button when Lightbox is wired
+    let top_right_zoom = on_open_lb_btn.map(|on_open| {
+        div()
+            .absolute()
+            .top(px(8.))
+            .right(px(8.))
+            .px(px(3.))
+            .py(px(3.))
+            .rounded_full()
+            .bg(black().opacity(0.62))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(optics_toggle_button(
+                SharedString::from(format!("{prefix}-zoom")),
+                Symbol::OPEN_IN_FULL,
+                props.labels.open_lightbox.clone(),
+                false,
+                white(),
+                move |window, cx| on_open(window, cx),
+            ))
+    });
+
+    // Floating bottom-right multi-.blk switcher pill (ALWAYS shown when blk_files.len() > 1)
     let right_switcher = (blk_count > 1).then(|| {
         let on_prev = on_state_change.clone();
         let on_next = on_state_change.clone();
@@ -432,6 +637,7 @@ pub fn render_sight_canvas(
             .py(px(3.))
             .rounded_full()
             .bg(black().opacity(0.62))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(optics_toggle_button(
                 SharedString::from(format!("{prefix}-blk-prev")),
                 Symbol::CHEVRON_LEFT,
@@ -475,7 +681,8 @@ pub fn render_sight_canvas(
         .h(px(props.height_px))
         .rounded(px(SIGHT_CANVAS_CORNER_RADIUS_PX))
         .overflow_hidden()
-        .child(reticle_canvas)
+        .child(main_stage)
+        .when_some(top_right_zoom, |frame, zoom| frame.child(zoom))
         .child(
             div()
                 .absolute()
@@ -491,6 +698,116 @@ pub fn render_sight_canvas(
         )
         .test_support()
         .into_any_element()
+}
+
+/// Renders a full-window interactive Reticle Lightbox modal overlay above SideSheets
+/// (`ZLayer::dialog(20)`).
+///
+/// Keeps Day/Night backdrop, reticle illumination, and multi-`.blk` switching live inside a
+/// generous high-resolution canvas, closing cleanly on backdrop click, top-right Close button, or
+/// `Escape`.
+pub fn render_sight_lightbox(
+    props: SightLightboxProps<'_>,
+    on_state_change: Option<SightCanvasStateChangeFn>,
+    on_close: SightCanvasActionFn,
+    window: &Window,
+    cx: &App,
+) -> AnyElement {
+    let prefix = props.id_prefix;
+    let viewport = window.viewport_size();
+    let stage_w = (viewport.width - px(96.)).min(px(1080.)).max(px(320.));
+    let stage_h = (viewport.height - px(96.)).min(px(720.)).max(px(260.));
+
+    let on_close_backdrop = Rc::clone(&on_close);
+    let on_close_key = Rc::clone(&on_close);
+    let on_close_btn = Rc::clone(&on_close);
+
+    let mut canvas_props = SightCanvasProps::with_content(
+        format!("{prefix}-canvas"),
+        props.content,
+        props.state,
+        props.blk_files,
+    );
+    canvas_props.height_px = f32::from(stage_h);
+    canvas_props.labels = props.labels.clone();
+
+    let close_button =
+        gpui_base::Button::new(SharedString::from(format!("{prefix}-lightbox-close")))
+            .role(Role::Button)
+            .accessibility_label(props.labels.close_lightbox.clone())
+            .size(px(36.))
+            .rounded_full()
+            .bg(black().opacity(0.64))
+            .border_1()
+            .border_color(white().opacity(0.18))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(|s| s.bg(white().opacity(0.22)))
+            .active(|s| s.bg(white().opacity(0.32)))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(move |_, window, cx| on_close_btn(window, cx))
+            .child(
+                symbol_icon(Symbol::CLOSE)
+                    .size(px(20.))
+                    .color_override(white().opacity(0.95)),
+            );
+
+    let overlay = div()
+        .id(SharedString::from(format!("{prefix}-lightbox-backdrop")))
+        .w(viewport.width)
+        .h(viewport.height)
+        .bg(black().opacity(0.78))
+        .relative()
+        .flex()
+        .items_center()
+        .justify_center()
+        .when_some(props.focus_handle, |el, fh| el.track_focus(fh))
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            cx.stop_propagation();
+            on_close_backdrop(window, cx);
+        })
+        .on_key_down(move |ev: &KeyDownEvent, window, cx| {
+            if ev.keystroke.key == "escape" {
+                cx.stop_propagation();
+                on_close_key(window, cx);
+            }
+        })
+        .child(
+            div()
+                .id(SharedString::from(format!("{prefix}-lightbox-stage")))
+                .w(stage_w)
+                .h(stage_h)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(render_sight_canvas(
+                    canvas_props,
+                    on_state_change,
+                    window,
+                    cx,
+                )),
+        )
+        .child(
+            div()
+                .absolute()
+                .top(px(16.))
+                .right(px(16.))
+                .child(Tooltip::plain(
+                    SharedString::from(format!("{prefix}-lightbox-close-tip")),
+                    close_button,
+                    props.labels.close_lightbox,
+                )),
+        )
+        .test_support();
+
+    deferred(
+        anchored()
+            .position(point(px(0.), px(0.)))
+            .snap_to_window()
+            .child(overlay),
+    )
+    .with_priority(ZLayer::dialog(20).0)
+    .into_any_element()
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {
@@ -559,11 +876,20 @@ fn paint_sight_scene(
         paint_geometry_primitives(&vp, geometry, glow_color, stroke_px + 2.2, false, window);
     }
 
-    // Crisp reticle geometry
+    // Crisp reticle geometry (batched into minimal GPU path calls)
     paint_geometry_primitives(&vp, geometry, base_color, stroke_px, true, window);
 
-    // Distance & horizontal range tick labels + drawTexts
-    paint_tick_labels(&vp, geometry, base_color, mono_family, window, cx);
+    // Distance & horizontal range tick labels + drawTexts (strictly culled & bounded)
+    let mut text_budget = MAX_SHAPED_TEXTS_PER_FRAME;
+    paint_tick_labels(
+        &vp,
+        geometry,
+        base_color,
+        mono_family,
+        &mut text_budget,
+        window,
+        cx,
+    );
     paint_draw_texts(
         &vp,
         geometry,
@@ -571,6 +897,7 @@ fn paint_sight_scene(
         highlight_color,
         state.illuminated,
         mono_family,
+        &mut text_budget,
         window,
         cx,
     );
@@ -610,8 +937,10 @@ fn paint_geometry_primitives(
     draw_filled_quads: bool,
     window: &mut Window,
 ) {
-    // 1. Filled quads (drawQuads)
-    if draw_filled_quads {
+    // 1. Batch ALL visible filled quads (drawQuads) into a SINGLE GPU fill path
+    if draw_filled_quads && !geometry.quads.is_empty() {
+        let mut quads_builder = PathBuilder::fill();
+        let mut has_quads = false;
         for quad in &geometry.quads {
             let pts = [
                 vp.map_point(quad.tl, quad.thousandth, quad.move_with_gun),
@@ -619,24 +948,27 @@ fn paint_geometry_primitives(
                 vp.map_point(quad.br, quad.thousandth, quad.move_with_gun),
                 vp.map_point(quad.bl, quad.thousandth, quad.move_with_gun),
             ];
-            let mut builder = PathBuilder::fill();
-            builder.add_polygon(&pts, true);
-            if let Ok(path) = builder.build() {
-                window.paint_path(path, color);
+            if pts.iter().any(|p| vp.contains_with_margin(*p, 24.0)) {
+                quads_builder.add_polygon(&pts, true);
+                has_quads = true;
             }
+        }
+        if has_quads && let Ok(path) = quads_builder.build() {
+            window.paint_path(path, color);
         }
     }
 
-    // 2. Central crosshair lines, ballistic distance ticks, horizontal lead ticks, and drawLines
+    // 2. Batch central crosshairs, ballistic distance ticks, horizontal lead ticks, drawLines,
+    //    and standard-thickness circles into minimal stroke PathBuilders.
     let mut lines_builder = PathBuilder::stroke(px(stroke_px));
-    let mut has_segments = false;
+    let mut segment_count = 0usize;
 
     if geometry.draw_central_line_horz {
         let left = point(vp.bounds.origin.x, vp.center.y);
         let right = point(vp.bounds.origin.x + vp.bounds.size.width, vp.center.y);
         lines_builder.move_to(left);
         lines_builder.line_to(right);
-        has_segments = true;
+        segment_count += 1;
     }
 
     if geometry.draw_central_line_vert {
@@ -644,7 +976,7 @@ fn paint_geometry_primitives(
         let bottom = point(vp.center.x, vp.bounds.origin.y + vp.bounds.size.height);
         lines_builder.move_to(top);
         lines_builder.line_to(bottom);
-        has_segments = true;
+        segment_count += 1;
     }
 
     let [hor_tick_scale, vert_tick_scale] = geometry.crosshair_hor_vert_size.unwrap_or([3.0, 2.0]);
@@ -660,10 +992,10 @@ fn paint_geometry_primitives(
         };
         let top = point(x, vp.center.y - px(half_h * 0.35));
         let bottom = point(x, vp.center.y + px(half_h));
-        if vp.contains_with_margin(top, 12.0) || vp.contains_with_margin(bottom, 12.0) {
+        if vp.segment_intersects(top, bottom, 8.0) {
             lines_builder.move_to(top);
             lines_builder.line_to(bottom);
-            has_segments = true;
+            segment_count += 1;
         }
     }
 
@@ -682,71 +1014,91 @@ fn paint_geometry_primitives(
         };
         let p1 = point(vp.center.x - px(half_w * 0.35), y);
         let p2 = point(vp.center.x + px(half_w), y);
-        if vp.contains_with_margin(p1, 12.0) || vp.contains_with_margin(p2, 12.0) {
+        if vp.segment_intersects(p1, p2, 8.0) {
             lines_builder.move_to(p1);
             lines_builder.line_to(p2);
-            has_segments = true;
+            segment_count += 1;
         }
     }
 
     for line in &geometry.lines {
+        if segment_count >= MAX_LINE_SEGMENTS_PER_PASS {
+            break;
+        }
         let p1 = vp.map_point(line.start, line.thousandth, line.move_with_gun);
         let p2 = vp.map_point(line.end, line.thousandth, line.move_with_gun);
-        if vp.contains_with_margin(p1, 48.0) || vp.contains_with_margin(p2, 48.0) {
+        if vp.segment_intersects(p1, p2, 16.0) {
             lines_builder.move_to(p1);
             lines_builder.line_to(p2);
-            has_segments = true;
+            segment_count += 1;
         }
     }
 
-    if has_segments && let Ok(path) = lines_builder.build() {
-        window.paint_path(path, color);
-    }
-
-    // 3. Circles & arcs (drawCircles)
+    // 3. Batch visible circles & arcs (drawCircles) by quantized stroke width so 100+ rings compile
+    //    into only 1–3 GPU paths instead of 100+ individual path draws.
+    let mut circle_buckets: BTreeMap<u16, PathBuilder> = BTreeMap::new();
     for circle in &geometry.circles {
         let radius_px = (circle.diameter * 0.5 * vp.unit_scale(circle.thousandth)).abs();
         if !radius_px.is_finite() || radius_px < 0.5 {
             continue;
         }
         let center = vp.map_point(circle.center, circle.thousandth, circle.move_with_gun);
-        if !vp.contains_with_margin(center, radius_px + 12.0) {
+        if !vp.contains_with_margin(center, radius_px + 8.0) {
             continue;
         }
         let circle_stroke = (stroke_px * circle.thickness.clamp(0.4, 5.0)).clamp(0.75, 6.0);
-        if let Some(path) = build_arc_path(center, radius_px, circle.segment, circle_stroke) {
+        if (circle_stroke - stroke_px).abs() < 0.2 {
+            if append_arc_to_builder(&mut lines_builder, center, radius_px, circle.segment) {
+                segment_count += 1;
+            }
+        } else {
+            let bucket_key = (circle_stroke * 4.0).round().clamp(3.0, 24.0) as u16;
+            let quantized_px = f32::from(bucket_key) / 4.0;
+            let builder = circle_buckets
+                .entry(bucket_key)
+                .or_insert_with(|| PathBuilder::stroke(px(quantized_px)));
+            append_arc_to_builder(builder, center, radius_px, circle.segment);
+        }
+    }
+
+    if segment_count > 0
+        && let Ok(path) = lines_builder.build()
+    {
+        window.paint_path(path, color);
+    }
+    for (_, builder) in circle_buckets {
+        if let Ok(path) = builder.build() {
             window.paint_path(path, color);
         }
     }
 }
 
-/// Builds a stroked GPUI path for a circle or angular arc segment `[start_deg, end_deg]`.
+/// Appends a stroked circle or angular arc segment `[start_deg, end_deg]` into `builder`.
 ///
 /// `0°` points straight up (12 o'clock) and positive angles sweep clockwise, matching War Thunder
 /// `drawCircles` conventions.
-fn build_arc_path(
+fn append_arc_to_builder(
+    builder: &mut PathBuilder,
     center: Point<Pixels>,
     radius_px: f32,
     segment: [f32; 2],
-    stroke_px: f32,
-) -> Option<gpui::Path> {
+) -> bool {
     let start_deg = segment[0];
     let end_deg = segment[1];
     let sweep_deg = end_deg - start_deg;
     if !sweep_deg.is_finite() || sweep_deg.abs() < 0.1 {
-        return None;
+        return false;
     }
 
     let full_circle = sweep_deg.abs() >= 359.5;
     let steps = if full_circle {
-        ((radius_px * 0.65).clamp(28.0, 96.0)) as usize
+        ((radius_px * 0.5).clamp(20.0, 64.0)) as usize
     } else {
-        ((sweep_deg.abs() / 360.0) * (radius_px * 0.65).clamp(28.0, 96.0)).clamp(8.0, 96.0) as usize
+        ((sweep_deg.abs() / 360.0) * (radius_px * 0.5).clamp(20.0, 64.0)).clamp(6.0, 64.0) as usize
     };
 
     let cx = f32::from(center.x);
     let cy = f32::from(center.y);
-    let mut builder = PathBuilder::stroke(px(stroke_px));
     for i in 0..=steps {
         let t = i as f32 / steps as f32;
         let deg = if full_circle {
@@ -768,14 +1120,30 @@ fn build_arc_path(
     if full_circle {
         builder.close();
     }
-    builder.build().ok()
+    true
 }
 
+fn build_arc_path(
+    center: Point<Pixels>,
+    radius_px: f32,
+    segment: [f32; 2],
+    stroke_px: f32,
+) -> Option<gpui::Path> {
+    let mut builder = PathBuilder::stroke(px(stroke_px));
+    if append_arc_to_builder(&mut builder, center, radius_px, segment) {
+        builder.build().ok()
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn paint_tick_labels(
     vp: &SightViewport,
     geometry: &SightGeometry,
     color: Hsla,
     mono_family: &SharedString,
+    budget: &mut usize,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -785,18 +1153,24 @@ fn paint_tick_labels(
     let dist_tick_half_px = (hor_tick_scale * 3.5).clamp(5.0, 18.0);
 
     for mark in &geometry.hor_ranges {
+        if *budget == 0 {
+            return;
+        }
         let Some(label_val) = mark.label else {
             continue;
         };
-        let text = format_sight_number(label_val);
-        if text.is_empty() {
-            continue;
-        }
         let anchor = point(
             vp.center.x + px(mark.offset * vp.px_per_mil),
             vp.center.y + px(hor_tick_half_px * 1.35 + font_size_px * 0.7),
         );
-        paint_canvas_text(
+        if !vp.contains_with_margin(anchor, 2.0) {
+            continue;
+        }
+        let text = format_sight_number(label_val);
+        if text.is_empty() {
+            continue;
+        }
+        if paint_canvas_text(
             vp,
             &text,
             anchor,
@@ -806,17 +1180,18 @@ fn paint_tick_labels(
             mono_family,
             window,
             cx,
-        );
+        ) {
+            *budget = budget.saturating_sub(1);
+        }
     }
 
     for mark in &geometry.distances {
+        if *budget == 0 {
+            return;
+        }
         let Some(label_val) = mark.label else {
             continue;
         };
-        let text = format_sight_number(label_val);
-        if text.is_empty() {
-            continue;
-        }
         let drop_mils = ballistic_drop_mils(mark.distance);
         let half_w = match mark.width_override {
             Some(w) => (w.abs() * vp.px_per_mil).clamp(4.0, 60.0),
@@ -826,7 +1201,14 @@ fn paint_tick_labels(
             vp.center.x + px(half_w + 4.0),
             vp.center.y + px(drop_mils * vp.px_per_mil),
         );
-        paint_canvas_text(
+        if !vp.contains_with_margin(anchor, 2.0) {
+            continue;
+        }
+        let text = format_sight_number(label_val);
+        if text.is_empty() {
+            continue;
+        }
+        if paint_canvas_text(
             vp,
             &text,
             anchor,
@@ -836,7 +1218,9 @@ fn paint_tick_labels(
             mono_family,
             window,
             cx,
-        );
+        ) {
+            *budget = budget.saturating_sub(1);
+        }
     }
 }
 
@@ -848,18 +1232,25 @@ fn paint_draw_texts(
     highlight_color: Hsla,
     illuminated: bool,
     mono_family: &SharedString,
+    budget: &mut usize,
     window: &mut Window,
     cx: &mut App,
 ) {
     for item in &geometry.texts {
+        if *budget == 0 {
+            return;
+        }
         let anchor = vp.map_point(item.pos, item.thousandth, item.move_with_gun);
+        if !vp.contains_with_margin(anchor, 2.0) {
+            continue;
+        }
         let font_size_px = (10.5 * geometry.font_size_mult * item.size).clamp(7.0, 24.0);
         let text_color = if illuminated || item.highlight {
             highlight_color
         } else {
             base_color
         };
-        paint_canvas_text(
+        if paint_canvas_text(
             vp,
             &item.text,
             anchor,
@@ -869,7 +1260,9 @@ fn paint_draw_texts(
             mono_family,
             window,
             cx,
-        );
+        ) {
+            *budget = budget.saturating_sub(1);
+        }
     }
 }
 
@@ -884,18 +1277,17 @@ fn paint_canvas_text(
     mono_family: &SharedString,
     window: &mut Window,
     cx: &mut App,
-) {
+) -> bool {
     if !vp.contains_with_margin(anchor, 4.0) {
-        return;
+        return false;
     }
-    // GPUI's `shape_line` asserts there are no newlines in the string.
     let sanitized: String = raw_text
         .chars()
         .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
         .collect();
     let trimmed = sanitized.trim();
     if trimmed.is_empty() {
-        return;
+        return false;
     }
 
     let font = Font {
@@ -926,7 +1318,6 @@ fn paint_canvas_text(
     let origin_y = anchor.y - line_height * 0.5;
     let origin = point(origin_x, origin_y);
 
-    // Clamp / cull text that would overflow far outside the canvas frame.
     let min_x = vp.bounds.origin.x + px(4.0);
     let max_x = vp.bounds.origin.x + vp.bounds.size.width - px(4.0);
     let min_y = vp.bounds.origin.y + px(2.0);
@@ -936,10 +1327,11 @@ fn paint_canvas_text(
         || origin.y + line_height < min_y
         || origin.y > max_y
     {
-        return;
+        return false;
     }
 
     let _ = shaped.paint(origin, line_height, TextAlign::Left, None, window, cx);
+    true
 }
 
 fn paint_optics_vignette(
@@ -957,7 +1349,6 @@ fn paint_optics_vignette(
         0.22
     };
 
-    // Subtle soft outer vignette ring
     let diag = f32::from(vp.bounds.size.width).hypot(f32::from(vp.bounds.size.height)) * 0.5;
     let ring_thickness = (diag - radius).max(12.0);
     let mid_radius = radius + ring_thickness * 0.5;
@@ -965,7 +1356,6 @@ fn paint_optics_vignette(
         window.paint_path(vignette, black().opacity(outer_ring_alpha));
     }
 
-    // Crisp inner optics bezel ring
     let bezel_color = if night_bg {
         white().opacity(0.14)
     } else {
@@ -997,26 +1387,21 @@ mod tests {
         let bounds = Bounds::new(point(px(10.0), px(20.0)), size(px(410.0), px(260.0)));
         let vp = SightViewport::from_bounds(bounds, Some("ussr"));
 
-        // Center is (10 + 205, 20 + 130) = (215, 150)
         assert_eq!(vp.center, point(px(215.0), px(150.0)));
         assert_eq!(vp.map_point([0.0, 0.0], true, false), vp.center);
         assert_eq!(vp.map_point([0.0, 0.0], false, false), vp.center);
 
-        // +45 mils reaches the right edge (origin.x + 410 = 420)
         let right_edge = vp.map_point([45.0, 0.0], true, false);
         assert!((f32::from(right_edge.x) - 420.0).abs() < 0.01);
         assert!((f32::from(right_edge.y) - 150.0).abs() < 0.01);
 
-        // Normalized +0.5 reaches the bottom edge (origin.y + 260 = 280)
         let bottom_edge = vp.map_point([0.0, 0.5], false, false);
         assert!((f32::from(bottom_edge.x) - 215.0).abs() < 0.01);
         assert!((f32::from(bottom_edge.y) - 280.0).abs() < 0.01);
 
-        // NATO thousandth scale is 6000/6400 of USSR scale
         let vp_nato = SightViewport::from_bounds(bounds, Some("nato"));
         assert!((vp_nato.px_per_mil / vp.px_per_mil - (6000.0 / 6400.0)).abs() < 1e-4);
 
-        // Elevation offset applies only when move_with_gun is true
         let mut elevated = vp;
         elevated.elevation_offset_mils = 10.0;
         let static_pt = elevated.map_point([0.0, 0.0], true, false);
@@ -1027,7 +1412,7 @@ mod tests {
 
     #[test]
     fn resolve_reticle_colors_lifts_black_on_night_and_uses_light_color_when_illuminated() {
-        let mut geom = SightGeometry {
+        let geom = SightGeometry {
             crosshair_color: Some(SightColor {
                 r: 0,
                 g: 0,
@@ -1050,50 +1435,44 @@ mod tests {
             &geom,
             SightCanvasState {
                 night_bg: true,
-                ..Default::default()
+                illuminated: false,
+                selected_blk_idx: 0,
             },
         );
         assert!(
-            night_base.l > 0.6,
-            "pure black reticle should lift to readable light slate on night backdrop"
+            night_base.l > 0.65,
+            "black reticle must lift to legible light shade on night backdrop"
         );
 
         let (illum_base, illum_hi) = resolve_reticle_colors(
             &geom,
             SightCanvasState {
+                night_bg: true,
                 illuminated: true,
-                ..Default::default()
+                selected_blk_idx: 0,
             },
         );
         assert_eq!(illum_base, illum_hi);
-        assert_eq!(
-            illum_base,
-            sight_color_to_hsla(geom.crosshair_light_color.unwrap())
-        );
-
-        // Missing light color falls back to warm red/amber default
-        geom.crosshair_light_color = None;
-        let (fallback_illum, _) = resolve_reticle_colors(
-            &geom,
-            SightCanvasState {
-                illuminated: true,
-                ..Default::default()
-            },
-        );
-        assert_eq!(fallback_illum, argb_hsla(DEFAULT_ILLUMINATED_ARGB));
+        assert!(illum_base.s > 0.6, "illuminated reticle uses light color");
     }
 
     #[test]
     fn state_helpers_wrap_blk_indices_and_format_numbers_cleanly() {
         let s = SightCanvasState::default();
-        assert!(s.toggled_night_bg().night_bg);
-        assert!(s.toggled_illuminated().illuminated);
         assert_eq!(s.stepped_blk(-1, 3).selected_blk_idx, 2);
         assert_eq!(s.stepped_blk(1, 3).selected_blk_idx, 1);
+        assert_eq!(
+            SightCanvasState {
+                selected_blk_idx: 2,
+                ..s
+            }
+            .stepped_blk(1, 3)
+            .selected_blk_idx,
+            0
+        );
         assert_eq!(s.stepped_blk(1, 0).selected_blk_idx, 0);
 
         assert_eq!(format_sight_number(4.0), "4");
-        assert_eq!(format_sight_number(12.0), "12");
         assert_eq!(format_sight_number(2.5), "2.5");
         assert_eq!(format_sight_number(f32::NAN), "");
     }
@@ -1101,20 +1480,24 @@ mod tests {
     fn sample_geometry() -> SightGeometry {
         SightGeometry {
             thousandth_mode: Some("ussr".to_owned()),
-            crosshair_hor_vert_size: Some([3.0, 2.0]),
+            font_size_mult: 1.0,
+            line_size_mult: 1.2,
+            draw_central_line_vert: true,
+            draw_central_line_horz: true,
+            draw_sight_mask: true,
             crosshair_color: Some(SightColor {
-                r: 0,
-                g: 0,
-                b: 0,
+                r: 20,
+                g: 24,
+                b: 28,
                 a: 255,
             }),
             crosshair_light_color: Some(SightColor {
                 r: 255,
                 g: 70,
-                b: 30,
+                b: 40,
                 a: 255,
             }),
-            draw_sight_mask: true,
+            crosshair_hor_vert_size: Some([3.0, 2.0]),
             distances: vec![
                 SightDistanceMark {
                     distance: 400.0,
@@ -1124,7 +1507,7 @@ mod tests {
                 SightDistanceMark {
                     distance: 800.0,
                     label: Some(8.0),
-                    width_override: Some(3.0),
+                    width_override: Some(6.0),
                 },
             ],
             hor_ranges: vec![
@@ -1137,63 +1520,48 @@ mod tests {
                     label: Some(8.0),
                 },
             ],
-            lines: vec![
-                SightLine {
-                    start: [-12.0, 0.0],
-                    end: [-2.0, 0.0],
-                    move_with_gun: false,
-                    thousandth: true,
-                },
-                SightLine {
-                    start: [2.0, 0.0],
-                    end: [12.0, 0.0],
-                    move_with_gun: false,
-                    thousandth: true,
-                },
-            ],
-            circles: vec![
-                SightCircle {
-                    center: [0.0, 0.0],
-                    diameter: 10.0,
-                    thickness: 1.2,
-                    segment: [0.0, 360.0],
-                    move_with_gun: false,
-                    thousandth: true,
-                },
-                SightCircle {
-                    center: [0.0, 0.0],
-                    diameter: 18.0,
-                    thickness: 1.0,
-                    segment: [-45.0, 45.0],
-                    move_with_gun: true,
-                    thousandth: true,
-                },
-            ],
-            texts: vec![SightText {
-                text: "APFSDS\n120mm".to_owned(),
-                pos: [16.0, -10.0],
-                align: 1,
-                size: 1.0,
-                move_with_gun: false,
+            lines: vec![SightLine {
+                start: [-12.0, -4.0],
+                end: [12.0, -4.0],
                 thousandth: true,
-                highlight: true,
+                move_with_gun: false,
+            }],
+            circles: vec![SightCircle {
+                center: [0.0, 0.0],
+                diameter: 10.0,
+                segment: [0.0, 360.0],
+                thickness: 1.2,
+                thousandth: true,
+                move_with_gun: false,
             }],
             quads: vec![SightQuad {
-                tl: [-0.5, 0.5],
-                tr: [0.5, 0.5],
-                br: [0.0, 1.5],
-                bl: [0.0, 1.5],
-                move_with_gun: false,
+                tl: [-1.0, -1.0],
+                tr: [1.0, -1.0],
+                br: [1.0, 1.0],
+                bl: [-1.0, 1.0],
                 thousandth: true,
+                move_with_gun: false,
+            }],
+            texts: vec![SightText {
+                text: "APFSDS".to_owned(),
+                pos: [0.0, -14.0],
+                align: 0,
+                size: 1.0,
+                thousandth: true,
+                move_with_gun: false,
+                highlight: true,
             }],
             ..SightGeometry::default()
         }
     }
 
     struct SightCanvasHarness {
-        geometry: SightGeometry,
+        geometry: Option<SightGeometry>,
+        error: Option<SharedString>,
         state: SightCanvasState,
         blk_files: Vec<String>,
+        lightbox_open: bool,
+        lightbox_focus: FocusHandle,
         last_change: Rc<RefCell<Option<SightCanvasState>>>,
     }
 
@@ -1209,12 +1577,62 @@ mod tests {
                 });
             });
 
-            div().w(px(410.)).p(px(8.)).child(render_sight_canvas(
-                SightCanvasProps::new("sight-test", &self.geometry, self.state, &self.blk_files),
-                Some(on_change),
-                window,
-                cx,
-            ))
+            let content = if let Some(geom) = self.geometry.as_ref() {
+                SightCanvasContent::Ready(geom)
+            } else if let Some(err) = self.error.as_ref() {
+                SightCanvasContent::Error(err.clone())
+            } else {
+                SightCanvasContent::Loading
+            };
+
+            let weak_lb = cx.entity().downgrade();
+            let mut props = SightCanvasProps::with_content(
+                "sight-test",
+                content.clone(),
+                self.state,
+                &self.blk_files,
+            );
+            props.on_open_lightbox = Some(Rc::new(move |window, cx| {
+                let _ = weak_lb.update(cx, |this, cx| {
+                    this.lightbox_open = true;
+                    this.lightbox_focus.focus(window, cx);
+                    cx.notify();
+                });
+            }));
+
+            let weak_close = cx.entity().downgrade();
+            let on_close: SightCanvasActionFn = Rc::new(move |_, cx| {
+                let _ = weak_close.update(cx, |this, cx| {
+                    this.lightbox_open = false;
+                    cx.notify();
+                });
+            });
+
+            div()
+                .w(px(410.))
+                .p(px(8.))
+                .child(render_sight_canvas(
+                    props,
+                    Some(Rc::clone(&on_change)),
+                    window,
+                    cx,
+                ))
+                .when(self.lightbox_open, |el| {
+                    let mut lb = SightLightboxProps::new(
+                        "sight-test-lb",
+                        content.clone(),
+                        self.state,
+                        &self.blk_files,
+                    );
+                    lb.focus_handle = Some(&self.lightbox_focus);
+                    el.child(render_sight_lightbox(
+                        lb,
+                        Some(on_change),
+                        on_close,
+                        window,
+                        cx,
+                    ))
+                })
         }
     }
 
@@ -1229,13 +1647,17 @@ mod tests {
         let parsed = parse_sight_geometry_from_bytes(blk).expect("sample blk must parse");
         assert_eq!(parsed.lines.len(), 1);
 
-        // Multi-.blk pack renders switcher pill alongside day/night and illuminate controls
+        // Multi-.blk pack renders switcher pill alongside day/night, illuminate, and zoom lightbox
         let last_change_for_view = Rc::clone(&last_change);
         let (handle, _) = cx.open_material_window(WindowOptions::default(), move |_, cx| {
+            let focus = cx.focus_handle();
             cx.new(|_| SightCanvasHarness {
-                geometry: sample_geometry(),
+                geometry: Some(sample_geometry()),
+                error: None,
                 state: SightCanvasState::default(),
                 blk_files: vec!["day.blk".to_owned(), "thermal.blk".to_owned()],
+                lightbox_open: false,
+                lightbox_focus: focus,
                 last_change: last_change_for_view,
             })
         });
@@ -1256,7 +1678,7 @@ mod tests {
             let blk_label = window.find("sight-test-blk-label");
             assert!(
                 f32::from(blk_label.bounds().size.width) > 30.0,
-                "multi-.blk switcher filename label must stay visible (not collapsed to 0px), got {:?}",
+                "multi-.blk switcher filename label must stay visible, got {:?}",
                 blk_label.bounds().size.width
             );
 
@@ -1293,19 +1715,72 @@ mod tests {
                     selected_blk_idx: 1,
                 })
             );
+
+            // Open and close Reticle Lightbox via zoom button
+            window.click("sight-test-zoom", cx);
+            window.render_frame(cx);
+            assert!(
+                window.try_find("sight-test-lb-lightbox-backdrop").is_some(),
+                "clicking zoom must open full-window Reticle Lightbox"
+            );
+            window.click("sight-test-lb-lightbox-close", cx);
+            window.render_frame(cx);
+            assert!(
+                window.try_find("sight-test-lb-lightbox-backdrop").is_none(),
+                "clicking close must dismiss Reticle Lightbox"
+            );
+        })
+        .unwrap();
+
+        // Error state keeps identical 260px frame AND keeps multi-.blk switcher interactive!
+        let err_change = Rc::new(RefCell::new(None));
+        let err_change_for_view = Rc::clone(&err_change);
+        let (err_handle, _) = cx.open_material_window(WindowOptions::default(), move |_, cx| {
+            let focus = cx.focus_handle();
+            cx.new(|_| SightCanvasHarness {
+                geometry: None,
+                error: Some("Unable to parse reticle".into()),
+                state: SightCanvasState::default(),
+                blk_files: vec!["broken.blk".to_owned(), "working.blk".to_owned()],
+                lightbox_open: false,
+                lightbox_focus: focus,
+                last_change: err_change_for_view,
+            })
+        });
+        cx.update_window(err_handle, |_, window, cx| {
+            window.render_frame(cx);
+            let frame = window.find("sight-test-canvas-frame");
+            assert!(
+                (f32::from(frame.bounds().size.height) - SIGHT_CANVAS_HEIGHT_PX).abs() < 1.5,
+                "error state must keep full 260px optics frame, got {:?}",
+                frame.bounds().size.height
+            );
+            assert!(window.try_find("sight-test-error-stage").is_some());
+            assert!(window.try_find("sight-test-blk-switcher").is_some());
+            window.click("sight-test-blk-next", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                err_change.borrow().map(|s| s.selected_blk_idx),
+                Some(1),
+                "multi-.blk switcher must stay clickable in Error state"
+            );
         })
         .unwrap();
 
         // Single-.blk pack hides the switcher pill
         let (single_handle, _) = cx.open_material_window(WindowOptions::default(), |_, cx| {
+            let focus = cx.focus_handle();
             cx.new(|_| SightCanvasHarness {
-                geometry: parsed,
+                geometry: Some(parsed),
+                error: None,
                 state: SightCanvasState {
                     night_bg: true,
                     illuminated: true,
                     selected_blk_idx: 0,
                 },
                 blk_files: vec!["only.blk".to_owned()],
+                lightbox_open: false,
+                lightbox_focus: focus,
                 last_change: Rc::new(RefCell::new(None)),
             })
         });

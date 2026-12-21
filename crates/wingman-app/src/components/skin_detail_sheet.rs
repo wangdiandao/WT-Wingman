@@ -5,7 +5,7 @@
 //! - Shared prev/next item cycling, favorite star, inline enable toggle, and adaptive preview pane
 //!   (with one-click DDS texture fallback generation)
 //! - Universal display name editor (automatically updates the human-readable `UserSkins/` folder)
-//! - Real DDS resolution & format summary pill (e.g. `8K · BC7`), byte size, and `.tga` count
+//! - Byte size and `.tga` count summary pills
 //! - Clickable localized vehicle pills resolved from local `lang/units.csv` (clicking filters the
 //!   Skins list to that vehicle)
 //! - Missing texture notice & lossless one-click `.tga` ↔ `.dds` extension mismatch repair
@@ -181,7 +181,6 @@ fn render_body(
         && draft_name != sess.display_name;
 
     let on_rename = Rc::clone(&callbacks.on_rename);
-    let dds_summary = sess.details.resolution_format_summary();
 
     let mut content = div()
         .w_full()
@@ -206,7 +205,7 @@ fn render_body(
             cx,
         ));
 
-    // Inline display-name rename row, size/DDS/TGA pills & read-only deployed UserSkins folder name
+    // Inline display-name rename row, size/TGA pills & read-only deployed UserSkins folder name
     content = content.child(
         div()
             .w_full()
@@ -259,16 +258,6 @@ fn render_body(
                         window,
                         cx,
                     ))
-                    .when_some(dds_summary, |row, summary| {
-                        row.child(tonal_pill(
-                            &summary,
-                            ColorRole::SecondaryContainer,
-                            ColorRole::OnSecondaryContainer,
-                            true,
-                            window,
-                            cx,
-                        ))
-                    })
                     .when(sess.details.tga_texture_count > 0, |row| {
                         row.child(tonal_pill(
                             &rust_i18n::t!(

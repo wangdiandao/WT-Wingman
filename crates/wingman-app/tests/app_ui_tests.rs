@@ -3237,27 +3237,21 @@ fn manage_and_home_cards_declutter_sights_loc_hangars_and_missions(cx: &mut Test
                     .is_some(),
                 "Sight card `{sid}` must keep byte size pill"
             );
-            if item.record.blk_files.len() > 1 {
-                assert!(
-                    window
-                        .try_find(SharedString::from(format!("sight-card-{sid}-subtitle")))
-                        .is_none(),
-                    "Multi-.blk sight card `{sid}` must omit `.blk` count subtitle"
-                );
-            }
+            assert!(
+                window
+                    .try_find(SharedString::from(format!("sight-detail-btn-{sid}")))
+                    .is_none(),
+                "Sight card `{sid}` must not render legacy TUNE detail button"
+            );
         }
         for el in window.elements() {
             for txt in [el.label(), el.value()].into_iter().flatten() {
                 assert!(
-                    !txt.contains("全载具")
-                        && !txt.contains("All vehicles")
-                        && !txt.contains("(all_tanks)")
-                        && !txt.contains("ussr_t_80bvm")
-                        && !txt.contains("ussr_t_90m")
+                    !txt.contains("(all_tanks)")
                         && !txt.contains(" .blk")
                         && !txt.contains(" 载具")
                         && !txt.contains(" vehicles"),
-                    "Sights card must not display scope/vehicle pills or `.blk` count; found `{txt}`"
+                    "Sights card must not display redundant `.blk`/vehicle count badges; found `{txt}`"
                 );
             }
         }
@@ -3347,11 +3341,9 @@ fn manage_and_home_cards_declutter_sights_loc_hangars_and_missions(cx: &mut Test
         );
         assert!(
             window
-                .try_find(SharedString::from(format!(
-                    "mission-card-{mission_id}-subtitle"
-                )))
+                .try_find(SharedString::from(format!("mission-detail-btn-{mission_id}")))
                 .is_none(),
-            "Multi-.blk mission card must omit `.blk` count subtitle"
+            "Mission card must not render legacy TUNE detail button"
         );
         for el in window.elements() {
             for txt in [el.label(), el.value()].into_iter().flatten() {
@@ -3542,10 +3534,13 @@ fn sight_detail_sheet_inspects_structured_pack_and_edits_bare_sight(cx: &mut Tes
         window.click((ElementId::from("manage-category-group"), "sights"), cx);
         window.render_frame(cx);
 
-        window.click(
-            SharedString::from(format!("sight-detail-btn-{pack_id}")),
-            cx,
+        assert!(
+            window
+                .try_find(SharedString::from(format!("sight-detail-btn-{pack_id}")))
+                .is_none(),
+            "Sight card must not render legacy TUNE detail button"
         );
+        window.click(SharedString::from(format!("sight-card-{pack_id}-body")), cx);
         window.render_frame(cx);
     })
     .unwrap();
@@ -3608,10 +3603,7 @@ fn sight_detail_sheet_inspects_structured_pack_and_edits_bare_sight(cx: &mut Tes
     //    AND auto-patches `matchExpClass`!
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        window.click(
-            SharedString::from(format!("sight-detail-btn-{bare_id}")),
-            cx,
-        );
+        window.click(SharedString::from(format!("sight-card-{bare_id}-body")), cx);
         window.render_frame(cx);
     })
     .unwrap();
@@ -3783,11 +3775,14 @@ fn manage_search_and_skin_detail_sheet_fix_extensions_and_rename(cx: &mut TestAp
             "F16_Demo should be filtered out by `苏-27`"
         );
 
-        // Open Skin Detail sheet for Su27_Azure
-        window.click(
-            SharedString::from(format!("skin-detail-btn-{skin1_id}")),
-            cx,
+        // Open Skin Detail sheet for Su27_Azure by clicking the whole vertical card
+        assert!(
+            window
+                .try_find(SharedString::from(format!("skin-detail-btn-{skin1_id}")))
+                .is_none(),
+            "Skin card must not render legacy TUNE detail button"
         );
+        window.click(SharedString::from(format!("skin-card-{skin1_id}-body")), cx);
         window.render_frame(cx);
     })
     .unwrap();
@@ -3945,11 +3940,14 @@ fn sound_detail_sheet_per_bank_toggle_effective_map_and_staleness_verify(cx: &mu
         window.click("sound-effective-close", cx);
         window.render_frame(cx);
 
-        // Open Sound Detail sheet for PackAlpha
-        window.click(
-            SharedString::from(format!("sound-detail-btn-{snd1_id}")),
-            cx,
+        // Open Sound Detail sheet for PackAlpha by clicking the row body
+        assert!(
+            window
+                .try_find(SharedString::from(format!("sound-detail-btn-{snd1_id}")))
+                .is_none(),
+            "Sound row must not render legacy TUNE detail button"
         );
+        window.click(SharedString::from(format!("sound-row-body-{snd1_id}")), cx);
         window.render_frame(cx);
         assert!(window.try_find("wingman-sound-detail-sheet").is_some());
         assert!(window.try_find("sound-detail-stale-banner").is_some());
@@ -3996,10 +3994,7 @@ fn sound_detail_sheet_per_bank_toggle_effective_map_and_staleness_verify(cx: &mu
         // Close PackAlpha sheet and inspect DISABLED PackDisabled: must NEVER claim "被 ... 覆盖"!
         window.click("sound-detail-close", cx);
         window.render_frame(cx);
-        window.click(
-            SharedString::from(format!("sound-detail-btn-{snd3_id}")),
-            cx,
-        );
+        window.click(SharedString::from(format!("sound-row-body-{snd3_id}")), cx);
         window.render_frame(cx);
         for el in window.elements() {
             for txt in [el.label(), el.value()].into_iter().flatten() {
@@ -4094,8 +4089,14 @@ fn hangar_mission_detail_sheet_overlaps_and_playset_clone_rename(cx: &mut TestAp
         window.render_frame(cx);
         window.click((ElementId::from("manage-category-group"), "hangars"), cx);
         window.render_frame(cx);
+        assert!(
+            window
+                .try_find(SharedString::from(format!("hangar-detail-btn-{hangar_id}")))
+                .is_none(),
+            "Hangar card must not render legacy TUNE detail button"
+        );
         window.click(
-            SharedString::from(format!("hangar-detail-btn-{hangar_id}")),
+            SharedString::from(format!("hangar-card-{hangar_id}-body")),
             cx,
         );
         window.render_frame(cx);
@@ -5122,7 +5123,7 @@ drawCircles {
         window.click((ElementId::from("manage-category-group"), "sights"), cx);
         window.render_frame(cx);
         window.click(
-            SharedString::from(format!("sight-detail-btn-{sight_id}")),
+            SharedString::from(format!("sight-card-{sight_id}-body")),
             cx,
         );
         window.render_frame(cx);
@@ -5700,6 +5701,266 @@ fn import_sheet_renders_preview_sight_canvas_toggle_and_replaces_existing_mod(
         window.render_frame(cx);
         assert_eq!(host.read(cx).session.replace_existing_id, None);
         assert_eq!(window.find("import-sheet-confirm").label(), Some("导入"));
+    })
+    .unwrap();
+}
+
+#[gpui::test]
+fn manage_vertical_cards_favorite_sight_stacked_lightbox_and_optimistic_sound_switch(
+    cx: &mut TestAppContext,
+) {
+    let _locale_guard = lock_locale();
+    let temp = TempDir::new().unwrap();
+    let wt_dir = temp.path().join("War Thunder");
+    setup_mock_wt_dir(&wt_dir, Some("2.41.0.18"));
+
+    // Skin with DDS texture
+    let skin_dir = temp.path().join("SkinCardDemo");
+    write_file(
+        &skin_dir.join("su_27.blk"),
+        b"name:t=\"user\"\nreplace_tex{\n  from:t=\"su_27_c*\"\n  to:t=\"su_27_c.dds\"\n}\n",
+    );
+    write_file(&skin_dir.join("su_27_c.dds"), b"DDS dummy");
+
+    // Sound mod with 2 .bank files
+    let sound_dir = temp.path().join("SoundCardDemo");
+    write_file(&sound_dir.join("aircraft_gui.bank"), b"BANK1");
+    write_file(&sound_dir.join("tanks_engines.bank"), b"BANK2");
+
+    // Multi-.blk Sight: 01_bad.blk is unparseable garbage, 02_good.blk is valid reticle geometry
+    let sight_dir = temp.path().join("SightCardDemo");
+    write_file(
+        &sight_dir.join("01_bad.blk"),
+        b"\x00\x01\xFF\xFEnot a valid blk file {{{",
+    );
+    write_file(
+        &sight_dir.join("02_good.blk"),
+        b"crosshairHorVertSize:p2=3,2\nthousandth:t=\"ussr\"\ndrawCentralLineVert:b=yes\ndrawCentralLineHorz:b=yes\ncrosshair_distances{ distance:p3=400,4,0 }\n",
+    );
+
+    let paths = DataPaths::from_root(temp.path().join("WT-Wingman-Data"));
+    let initial_store = open_idle_store(paths);
+
+    let (store, skin_id, sound_id, sight_id) = cx.update(|cx| {
+        gpui_material::init(build_theme(WindowAppearance::Light), cx);
+        set_reduce_motion_preference(ReduceMotionPreference::Reduce, cx);
+        apply_locale(AppLocale::ZhCn, cx);
+        let entity = cx.new(|_| initial_store);
+        entity
+            .update(cx, |s, cx| s.set_game_dir(wt_dir.clone(), cx))
+            .unwrap();
+        let ps = entity
+            .update(cx, |s, cx| s.create_playset("UxTest", cx))
+            .unwrap();
+        entity
+            .update(cx, |s, cx| s.switch_playset_sync(Some(ps.id.clone()), cx))
+            .unwrap();
+        entity.update(cx, |s, cx| s.set_manage_playset_id(Some(ps.id), cx));
+
+        let core = entity.read(cx).core_handle();
+        let opts = CommitImportOptions {
+            enable_in_active_playset: true,
+            ..Default::default()
+        };
+        let (r_skin, _) = commit_import_on_core(
+            &core,
+            &sniff_on_core(&core, &skin_dir).unwrap(),
+            vec![],
+            opts.clone(),
+        );
+        let skin_id = r_skin.unwrap().import_report.imported[0].id().to_owned();
+
+        let (r_sound, _) = commit_import_on_core(
+            &core,
+            &sniff_on_core(&core, &sound_dir).unwrap(),
+            vec![],
+            opts.clone(),
+        );
+        let sound_id = r_sound.unwrap().import_report.imported[0].id().to_owned();
+
+        let (r_sight, snap) = commit_import_on_core(
+            &core,
+            &sniff_on_core(&core, &sight_dir).unwrap(),
+            vec![],
+            opts,
+        );
+        let sight_id = r_sight.unwrap().import_report.imported[0].id().to_owned();
+        entity.update(cx, |s, cx| s.apply_snapshot(snap, cx));
+        (entity, skin_id, sound_id, sight_id)
+    });
+
+    let store_for_window = store.clone();
+    let (handle, _) = cx.open_material_window(WindowOptions::default(), move |window, cx| {
+        cx.new(|cx| AppShell::new(store_for_window, window, cx))
+    });
+
+    // 1. Skins: clicking quick favorite star toggles favorite WITHOUT opening SideSheet
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("sidebar-item-manage", cx);
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find(SharedString::from(format!("skin-card-{skin_id}-fav")))
+                .is_some(),
+            "Vertical skin card must render quick favorite star button"
+        );
+        window.click(SharedString::from(format!("skin-card-{skin_id}-fav")), cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("wingman-skin-detail-sheet").is_none(),
+            "Clicking card favorite star must NOT open detail SideSheet"
+        );
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            store.read(cx).manage_snapshot().skins.items[0]
+                .record
+                .favorite,
+            "Card favorite star click must persist favorite = true"
+        );
+
+        // Clicking whole card opens Skin Detail Sheet, and NO DDS resolution/format pill exists
+        window.click(SharedString::from(format!("skin-card-{skin_id}-body")), cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("wingman-skin-detail-sheet").is_some());
+        for el in window.elements() {
+            for txt in [el.label(), el.value()].into_iter().flatten() {
+                assert!(
+                    !txt.contains("DXT") && !txt.contains("BC7"),
+                    "Skin Detail must not render technical DDS format/resolution pill; found `{txt}`"
+                );
+            }
+        }
+        window.click("skin-detail-close", cx);
+        window.render_frame(cx);
+
+        // 2. Sounds: quick favorite star works without opening sheet; whole-row click opens sheet;
+        //    clicking a .bank switch updates optimistically without ever disabling the switch
+        window.click((ElementId::from("manage-category-group"), "sounds"), cx);
+        window.render_frame(cx);
+        window.click(SharedString::from(format!("sound-fav-{sound_id}")), cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("wingman-sound-detail-sheet").is_none(),
+            "Clicking sound row favorite star must NOT open Sound Detail SideSheet"
+        );
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            store.read(cx).manage_snapshot().sounds.items[0]
+                .record
+                .favorite
+        );
+        window.click(SharedString::from(format!("sound-row-body-{sound_id}")), cx);
+        window.render_frame(cx);
+        assert!(window.try_find("wingman-sound-detail-sheet").is_some());
+        window.click("sound-bank-switch-aircraft_gui.bank", cx);
+        window.render_frame(cx);
+        // Immediate next frame (while async write is in flight): switch MUST stay enabled (no grey flicker)
+        assert_ne!(
+            window
+                .find("sound-bank-switch-aircraft_gui.bank")
+                .disabled(),
+            Some(true),
+            "Sound .bank switch must never become disabled while saving"
+        );
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    // 3. Sights: instant optimistic open, stacked Cover + Reticle (no segmented tab),
+    //    graceful error frame with always-visible .blk switcher, and Reticle Lightbox open/close
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("sound-detail-close", cx);
+        window.render_frame(cx);
+        window.click((ElementId::from("manage-category-group"), "sights"), cx);
+        window.render_frame(cx);
+
+        window.click(
+            SharedString::from(format!("sight-card-{sight_id}-body")),
+            cx,
+        );
+        window.render_frame(cx);
+        // Opens immediately before background executor finishes
+        assert!(
+            window.try_find("wingman-sight-detail-sheet").is_some(),
+            "Sight Detail SideSheet must open immediately without waiting on disk I/O"
+        );
+        // Both Cover pane and Reticle frame render stacked vertically (no segmented tab)
+        let cover_bounds = window.find("sight-detail-preview-empty-strip").bounds();
+        let reticle_bounds = window.find("sight-detail-canvas-canvas-frame").bounds();
+        assert!(
+            cover_bounds.origin.y < reticle_bounds.origin.y,
+            "Sight Detail must stack Cover Image pane directly above Reticle Preview"
+        );
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        // 01_bad.blk fails to parse, yet optics frame keeps full 260px height AND .blk switcher stays live!
+        let err_frame = window.find("sight-detail-canvas-canvas-frame").bounds();
+        assert!(
+            (f32::from(err_frame.size.height) - 260.0).abs() <= 2.0,
+            "Unparseable .blk must keep full 260px optics frame; got {:?}",
+            err_frame.size.height
+        );
+        assert!(
+            window.try_find("sight-detail-canvas-blk-next").is_some(),
+            "Multi-.blk switcher must remain visible and clickable even on parse error"
+        );
+        // Switch to 02_good.blk
+        window.click("sight-detail-canvas-blk-next", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("sight-detail-canvas-zoom").is_some(),
+            "Valid reticle must expose zoom button for Reticle Lightbox"
+        );
+        // Open full-window Reticle Lightbox
+        window.click("sight-detail-canvas-zoom", cx);
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find("manage-sight-reticle-lightbox-backdrop")
+                .is_some(),
+            "Clicking reticle zoom button must open full-window Reticle Lightbox"
+        );
+        // Close Lightbox via close button
+        window.click("manage-sight-reticle-lightbox-close", cx);
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find("manage-sight-reticle-lightbox-backdrop")
+                .is_none(),
+            "Closing Reticle Lightbox must dismiss overlay"
+        );
+        assert!(
+            window.try_find("wingman-sight-detail-sheet").is_some(),
+            "Closing Reticle Lightbox must keep Sight Detail SideSheet open"
+        );
     })
     .unwrap();
 }

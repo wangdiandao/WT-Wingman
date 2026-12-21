@@ -42,8 +42,15 @@ pub struct SoundDetailSession {
     pub sound_id: String,
     /// `true` while a rename mutation is in flight.
     pub renaming: bool,
-    /// `true` while a bank/domain toggle or mark-verified mutation is in flight.
+    /// `true` while a mark-verified mutation is in flight.
     pub saving: bool,
+    /// Optimistic per-`.bank` disabled overrides (`bank_lower -> (disabled, op_gen)`) applied
+    /// immediately on click so `.bank` and domain switches animate smoothly without flickering or
+    /// greying out while the background playset mutation completes.
+    pub pending_bank_disabled: HashMap<String, (bool, u64)>,
+    /// Monotonic counter tagging each optimistic `.bank`/domain toggle so stale background
+    /// completions never overwrite a newer click on the same `.bank`.
+    pub bank_op_gen: u64,
 }
 
 /// Action callback taking no payload.
@@ -307,15 +314,20 @@ fn render_sound_detail_body(
             .color(ColorRole::OnSurface),
     );
 
-    let switch_disabled = is_read_only || sess.saving;
-
-    for (group_idx, (domain, banks)) in grouped.into_iter().enumerate() {
-        let domain_label = localized_sound_domain_name(&domain);
-        let all_disabled = banks.iter().all(|bank| {
+    let switch_disabled = is_read_only;
+    let effective_bank_disabled = |bank: &str| -> bool {
+        if let Some(&(pending, _)) = sess.pending_bank_disabled.get(&bank.to_ascii_lowercase()) {
+            pending
+        } else {
             item.disabled_banks
                 .iter()
                 .any(|b| b.eq_ignore_ascii_case(bank))
-        });
+        }
+    };
+
+    for (group_idx, (domain, banks)) in grouped.into_iter().enumerate() {
+        let domain_label = localized_sound_domain_name(&domain);
+        let all_disabled = banks.iter().all(|bank| effective_bank_disabled(bank));
         let domain_enabled = !all_disabled;
         let on_toggle_domain = Rc::clone(&callbacks.on_toggle_domain);
         let domain_for_cb = domain.clone();
@@ -364,10 +376,7 @@ fn render_sound_detail_body(
         );
 
         for bank in banks {
-            let is_disabled = item
-                .disabled_banks
-                .iter()
-                .any(|b| b.eq_ignore_ascii_case(bank));
+            let is_disabled = effective_bank_disabled(bank);
 
             let winner_entry = sounds
                 .effective_banks
