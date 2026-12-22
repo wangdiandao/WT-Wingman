@@ -4591,6 +4591,7 @@ fn loc_diff_review_ui_renders_conflicts_bulk_actions_and_applies_via_button(
         let callbacks = wingman_app::features::localization::LocalizationCallbacks {
             on_import_files: std::rc::Rc::new(|_, _| {}),
             on_import_folder: std::rc::Rc::new(|_, _| {}),
+            on_adopt_loc: std::rc::Rc::new(|_, _| {}),
             on_toast: std::rc::Rc::new(|_, _, _| {}),
         };
         let view = cx.new(|cx| {

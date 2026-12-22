@@ -19,8 +19,8 @@ use gpui_material::{
 };
 use gpui_material_symbols::Symbol;
 use wingman_core::{
-    DuplicateMatchReason, ImportVariant, LocParadigm, ModKind, SightScope, SniffOutcome,
-    SniffResult, SniffWarning, VariantMetadata,
+    DuplicateMatchReason, ExistingModMatch, ImportVariant, LocParadigm, ModKind, SightScope,
+    SniffOutcome, SniffResult, SniffWarning, VariantMetadata,
 };
 
 use crate::components::detail_meta::render_compact_mode_switcher;
@@ -126,15 +126,16 @@ impl ImportSession {
         let mut sight_vehicle_targets = Vec::new();
         let mut auto_add_match_exp_class = false;
         let mut initial_sight_vehicles = String::new();
-        if kind == ModKind::Sight
-            && let Some(VariantMetadata::Sight {
-                suggested_scope,
-                has_usersights_structure,
-                vehicle_targets,
-                missing_match_exp_class,
-                ..
-            }) = variants.first().map(|v| &v.metadata)
-        {
+        if let Some(VariantMetadata::Sight {
+            suggested_scope,
+            has_usersights_structure,
+            vehicle_targets,
+            missing_match_exp_class,
+            ..
+        }) = variants.iter().find_map(|v| match &v.metadata {
+            m @ VariantMetadata::Sight { .. } => Some(m),
+            _ => None,
+        }) {
             sight_has_usersights_structure = *has_usersights_structure;
             sight_missing_match_exp_class = *missing_match_exp_class;
             sight_vehicle_targets = vehicle_targets.clone();
@@ -180,6 +181,48 @@ impl ImportSession {
         })
     }
 
+    /// Returns `true` when `variants` span more than one distinct [`ModKind`].
+    pub fn is_mixed_category(&self) -> bool {
+        let Some(first) = self.variants.first().map(|v| v.kind) else {
+            return false;
+        };
+        self.variants.iter().any(|v| v.kind != first)
+    }
+
+    /// Returns distinct [`ModKind`] categories present across `variants` in canonical UI order.
+    pub fn distinct_kinds(&self) -> Vec<ModKind> {
+        let mut kinds = Vec::new();
+        for kind in CANONICAL_MOD_KINDS {
+            if self.variants.iter().any(|v| v.kind == kind) {
+                kinds.push(kind);
+            }
+        }
+        if kinds.is_empty() {
+            kinds.push(self.kind);
+        }
+        kinds
+    }
+
+    /// Returns `true` when any variant in this session is a [`ModKind::Sight`].
+    pub fn has_sight_variant(&self) -> bool {
+        self.kind == ModKind::Sight || self.variants.iter().any(|v| v.kind == ModKind::Sight)
+    }
+
+    /// Returns existing library matches for the currently selected single variant, falling back
+    /// to `plan.existing_matches` when the variant does not carry per-variant matches.
+    pub fn active_single_variant_matches(&self) -> &[ExistingModMatch] {
+        if self.selected_ids.len() != 1 {
+            return &[];
+        }
+        let selected_id = self.selected_ids.iter().next().map(String::as_str);
+        if let Some(var) = selected_id.and_then(|id| self.variants.iter().find(|v| v.id == id))
+            && !var.existing_matches.is_empty()
+        {
+            return &var.existing_matches;
+        }
+        &self.plan.existing_matches
+    }
+
     /// Toggles or selects a variant ID according to `mutually_exclusive`.
     pub fn toggle_variant(&mut self, id: &str) {
         if self.mutually_exclusive {
@@ -188,9 +231,7 @@ impl ImportSession {
         } else if !self.selected_ids.remove(id) {
             self.selected_ids.insert(id.to_owned());
         }
-        if self.selected_ids.len() != 1 {
-            self.replace_existing_id = None;
-        }
+        self.prune_replace_existing_id();
     }
 
     /// Toggles all variants when `!mutually_exclusive`.
@@ -203,7 +244,18 @@ impl ImportSession {
         } else {
             self.selected_ids = self.variants.iter().map(|v| v.id.clone()).collect();
         }
-        if self.selected_ids.len() != 1 {
+        self.prune_replace_existing_id();
+    }
+
+    fn prune_replace_existing_id(&mut self) {
+        let Some(ref target_id) = self.replace_existing_id else {
+            return;
+        };
+        let still_valid = self
+            .active_single_variant_matches()
+            .iter()
+            .any(|m| m.mod_id == *target_id);
+        if !still_valid {
             self.replace_existing_id = None;
         }
     }
@@ -264,7 +316,7 @@ impl ImportSession {
     /// Computes optional [`SightScope`] override from UI state when importing bare sights.
     /// Returns `None` for structured `UserSights/<target>/` packages whose layout is preserved.
     pub fn resolve_sight_scope_override(&self, custom_vehicles_raw: &str) -> Option<SightScope> {
-        if self.kind != ModKind::Sight || self.sight_has_usersights_structure {
+        if !self.has_sight_variant() || self.sight_has_usersights_structure {
             return None;
         }
         if self.sight_scope_all_tanks {
@@ -286,28 +338,45 @@ impl ImportSession {
 
     /// Returns whether bare sight `.blk` files should automatically receive standard ground
     /// `matchExpClass` entries during import.
-    pub const fn should_auto_add_match_exp_class(&self) -> bool {
-        matches!(self.kind, ModKind::Sight)
+    pub fn should_auto_add_match_exp_class(&self) -> bool {
+        self.has_sight_variant()
             && !self.sight_has_usersights_structure
             && self.sight_scope_all_tanks
             && self.auto_add_match_exp_class
     }
 }
 
+/// Canonical display order for grouping multi-category bundles and scan reports.
+pub const CANONICAL_MOD_KINDS: [ModKind; 6] = [
+    ModKind::Skin,
+    ModKind::Sound,
+    ModKind::Sight,
+    ModKind::Hangar,
+    ModKind::Mission,
+    ModKind::Localization,
+];
+
 /// Returns `true` when a `SniffOutcome::Ready` package should open the confirmation SideSheet
-/// instead of committing silently (multiple variants, security/missing-asset warnings, existing
-/// library matches for update/replace confirmation, or bare sights lacking `matchExpClass`).
+/// instead of committing silently (multiple variants, mixed-category bundles, security/missing-asset
+/// warnings, existing library matches on the plan or any variant, or bare sights lacking
+/// `matchExpClass`).
 pub fn needs_confirmation_sheet(plan: &SniffResult) -> bool {
-    let SniffOutcome::Ready { variants, .. } = &plan.outcome else {
+    let SniffOutcome::Ready { kind, variants, .. } = &plan.outcome else {
         return false;
     };
     if variants.len() > 1 {
+        return true;
+    }
+    if variants.iter().any(|v| v.kind != *kind) {
         return true;
     }
     if !plan.warnings.is_empty() {
         return true;
     }
     if !plan.existing_matches.is_empty() {
+        return true;
+    }
+    if variants.iter().any(|v| !v.existing_matches.is_empty()) {
         return true;
     }
     variants.iter().any(|v| {
@@ -460,7 +529,8 @@ fn render_sheet_body(
     window: &Window,
     cx: &App,
 ) -> impl IntoElement {
-    let kind_label = mod_kind_label(sess.kind);
+    let distinct_kinds = sess.distinct_kinds();
+    let is_mixed = sess.is_mixed_category();
     let all_selected = !sess.variants.is_empty() && sess.selected_ids.len() == sess.variants.len();
 
     let mut content = div().w_full().flex().flex_col().gap(px(14.)).py(px(8.));
@@ -542,20 +612,19 @@ fn render_sheet_body(
                     .color(ColorRole::OnSurface)
                     .wrap(),
             )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .flex_wrap()
-                    .gap(px(8.))
-                    .child(tonal_pill(
-                        &kind_label,
+            .child({
+                let mut pills = div().flex().items_center().flex_wrap().gap(px(8.));
+                for k in &distinct_kinds {
+                    pills = pills.child(tonal_pill(
+                        &mod_kind_label(*k),
                         ColorRole::PrimaryContainer,
                         ColorRole::OnPrimaryContainer,
                         false,
                         window,
                         cx,
-                    ))
+                    ));
+                }
+                pills
                     .child(tonal_pill(
                         &rust_i18n::t!("import.files_count", count = sess.plan.total_files),
                         ColorRole::SurfaceContainerHigh,
@@ -571,8 +640,8 @@ fn render_sheet_body(
                         true,
                         window,
                         cx,
-                    )),
-            ),
+                    ))
+            }),
     );
 
     // Warnings (only real warnings from SniffResult)
@@ -614,91 +683,62 @@ fn render_sheet_body(
     }
     content = content.child(variant_header);
 
-    // Variants
+    // Variants (grouped by ModKind when this package is a mixed-category bundle)
     let mut variants_col = div().w_full().flex().flex_col().gap(px(8.));
-    for variant in &sess.variants {
-        let selected = sess.selected_ids.contains(&variant.id);
-        let row_bg = if selected {
-            role_color(ColorRole::SecondaryContainer, window, cx).opacity(0.55)
-        } else {
-            role_color(ColorRole::SurfaceContainerLow, window, cx)
-        };
-        let border_col = if selected {
-            role_color(ColorRole::Primary, window, cx)
-        } else {
-            role_color(ColorRole::OutlineVariant, window, cx).opacity(0.6)
-        };
-
-        let id_for_row = variant.id.clone();
-        let on_row = Rc::clone(&callbacks.on_toggle_variant);
-        let id_for_ctrl = variant.id.clone();
-        let on_ctrl = Rc::clone(&callbacks.on_toggle_variant);
-
-        let control = if sess.mutually_exclusive {
-            Radio::new(
-                SharedString::from(format!("import-radio-{}", variant.id)),
-                variant.label.clone(),
-            )
-            .show_label(false)
-            .selected(selected)
-            .on_select(move |window, cx| on_ctrl(id_for_ctrl.clone(), window, cx))
-            .into_any_element()
-        } else {
-            Checkbox::new(
-                SharedString::from(format!("import-check-{}", variant.id)),
-                variant.label.clone(),
-                CheckboxState::from(selected),
-            )
-            .show_label(false)
-            .on_change(move |_, window, cx| on_ctrl(id_for_ctrl.clone(), window, cx))
-            .into_any_element()
-        };
-
-        let meta_line = match format_variant_metadata(&variant.metadata, vehicle_names) {
-            Some(summary) => format!("{summary} · {}", format_bytes(variant.byte_size)),
-            None => format_bytes(variant.byte_size),
-        };
-
-        variants_col = variants_col.child(
-            div()
-                .id(SharedString::from(format!("import-var-row-{}", variant.id)))
-                .w_full()
-                .p(px(12.))
-                .rounded(px(12.))
-                .bg(row_bg)
-                .border_1()
-                .border_color(border_col)
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .gap(px(10.))
-                .on_click(move |_, window, cx| on_row(id_for_row.clone(), window, cx))
-                .child(control)
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(px(3.))
-                        .child(
-                            Text::title_small(variant.label.clone())
-                                .color(ColorRole::OnSurface)
-                                .truncate_to_container(),
-                        )
-                        .child(
-                            Text::label_medium(meta_line)
-                                .monospace(true)
-                                .color(ColorRole::OnSurfaceVariant)
-                                .truncate_to_container(),
-                        ),
-                ),
-        );
+    if is_mixed {
+        for group_kind in &distinct_kinds {
+            let group_variants: Vec<&ImportVariant> = sess
+                .variants
+                .iter()
+                .filter(|v| v.kind == *group_kind)
+                .collect();
+            if group_variants.is_empty() {
+                continue;
+            }
+            variants_col = variants_col.child(
+                div()
+                    .w_full()
+                    .pt(px(4.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        Text::label_large(format!(
+                            "{} ({})",
+                            mod_kind_label(*group_kind),
+                            group_variants.len()
+                        ))
+                        .color(ColorRole::OnSurfaceVariant),
+                    ),
+            );
+            for variant in group_variants {
+                variants_col = variants_col.child(render_variant_row(
+                    sess,
+                    variant,
+                    vehicle_names,
+                    callbacks,
+                    window,
+                    cx,
+                ));
+            }
+        }
+    } else {
+        for variant in &sess.variants {
+            variants_col = variants_col.child(render_variant_row(
+                sess,
+                variant,
+                vehicle_names,
+                callbacks,
+                window,
+                cx,
+            ));
+        }
     }
     content = content.child(variants_col);
 
-    // Duplicate / existing library match update & replacement choices (single-variant imports)
-    if !sess.plan.existing_matches.is_empty() && sess.selected_ids.len() == 1 {
+    // Duplicate / existing library match update & replacement choices (single-variant selection)
+    let active_matches = sess.active_single_variant_matches();
+    if !active_matches.is_empty() && sess.selected_ids.len() == 1 {
         let import_new_selected = sess.replace_existing_id.is_none();
         let on_new_row = Rc::clone(&callbacks.on_set_replace_existing);
         let on_new_radio = Rc::clone(&callbacks.on_set_replace_existing);
@@ -768,7 +808,7 @@ fn render_sheet_body(
                     .test_support(),
             );
 
-        for existing in &sess.plan.existing_matches {
+        for existing in active_matches {
             let selected = sess.replace_existing_id.as_deref() == Some(existing.mod_id.as_str());
             let row_bg = if selected {
                 role_color(ColorRole::SecondaryContainer, window, cx).opacity(0.55)
@@ -865,8 +905,8 @@ fn render_sheet_body(
             .child(matches_col.test_support());
     }
 
-    // Sight target scope controls (only for ModKind::Sight)
-    if sess.kind == ModKind::Sight {
+    // Sight target scope controls (only when a Sight variant is present)
+    if sess.has_sight_variant() {
         if sess.sight_has_usersights_structure {
             const MAX_PREVIEW_TARGETS: usize = 8;
             let mut pills = div().w_full().flex().items_center().flex_wrap().gap(px(6.));
@@ -1018,6 +1058,123 @@ fn render_sheet_body(
                 .child(content),
         )
         .child(Scrollbar::vertical("import-sheet-scrollbar", scroll))
+}
+
+fn render_variant_row(
+    sess: &ImportSession,
+    variant: &ImportVariant,
+    vehicle_names: &BTreeMap<String, String>,
+    callbacks: &ImportSheetCallbacks,
+    window: &Window,
+    cx: &App,
+) -> impl IntoElement {
+    let selected = sess.selected_ids.contains(&variant.id);
+    let row_bg = if selected {
+        role_color(ColorRole::SecondaryContainer, window, cx).opacity(0.55)
+    } else {
+        role_color(ColorRole::SurfaceContainerLow, window, cx)
+    };
+    let border_col = if selected {
+        role_color(ColorRole::Primary, window, cx)
+    } else {
+        role_color(ColorRole::OutlineVariant, window, cx).opacity(0.6)
+    };
+
+    let id_for_row = variant.id.clone();
+    let on_row = Rc::clone(&callbacks.on_toggle_variant);
+    let id_for_ctrl = variant.id.clone();
+    let on_ctrl = Rc::clone(&callbacks.on_toggle_variant);
+
+    let control = if sess.mutually_exclusive {
+        Radio::new(
+            SharedString::from(format!("import-radio-{}", variant.id)),
+            variant.label.clone(),
+        )
+        .show_label(false)
+        .selected(selected)
+        .on_select(move |window, cx| on_ctrl(id_for_ctrl.clone(), window, cx))
+        .into_any_element()
+    } else {
+        Checkbox::new(
+            SharedString::from(format!("import-check-{}", variant.id)),
+            variant.label.clone(),
+            CheckboxState::from(selected),
+        )
+        .show_label(false)
+        .on_change(move |_, window, cx| on_ctrl(id_for_ctrl.clone(), window, cx))
+        .into_any_element()
+    };
+
+    let meta_line = match format_variant_metadata(&variant.metadata, vehicle_names) {
+        Some(summary) => format!("{summary} · {}", format_bytes(variant.byte_size)),
+        None => format_bytes(variant.byte_size),
+    };
+
+    let dup_badge = variant.existing_matches.first().map(|m| {
+        let is_identical = matches!(m.reason, DuplicateMatchReason::IdenticalContent);
+        tonal_pill(
+            &format_match_reason(&m.reason),
+            if is_identical {
+                ColorRole::TertiaryContainer
+            } else {
+                ColorRole::SurfaceContainerHigh
+            },
+            if is_identical {
+                ColorRole::OnTertiaryContainer
+            } else {
+                ColorRole::OnSurfaceVariant
+            },
+            matches!(m.reason, DuplicateMatchReason::HighBankOverlap { .. }),
+            window,
+            cx,
+        )
+    });
+
+    div()
+        .id(SharedString::from(format!("import-var-row-{}", variant.id)))
+        .w_full()
+        .p(px(12.))
+        .rounded(px(12.))
+        .bg(row_bg)
+        .border_1()
+        .border_color(border_col)
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .on_click(move |_, window, cx| on_row(id_for_row.clone(), window, cx))
+        .child(control)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(3.))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.))
+                        .child(
+                            div().flex_1().min_w_0().child(
+                                Text::title_small(variant.label.clone())
+                                    .color(ColorRole::OnSurface)
+                                    .truncate_to_container(),
+                            ),
+                        )
+                        .when_some(dup_badge, |row, badge| row.child(badge)),
+                )
+                .child(
+                    Text::label_medium(meta_line)
+                        .monospace(true)
+                        .color(ColorRole::OnSurfaceVariant)
+                        .truncate_to_container(),
+                ),
+        )
+        .test_support()
 }
 
 /// Human-readable localized label for a [`ModKind`].

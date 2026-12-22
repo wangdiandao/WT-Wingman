@@ -74,6 +74,8 @@ pub struct LocalizationCallbacks {
     pub on_import_files: LocActionFn,
     /// Open native folder picker for localization folders.
     pub on_import_folder: LocActionFn,
+    /// Scan `<WT_ROOT>/lang/localization.blk` for third-party overlays and open `AdoptSheet`.
+    pub on_adopt_loc: LocActionFn,
     /// Display a bottom-right floating toast message.
     pub on_toast: LocToastFn,
 }
@@ -1543,8 +1545,10 @@ impl LocalizationView {
         let on_files_primary = Rc::clone(&self.callbacks.on_import_files);
         let on_files_menu = Rc::clone(&self.callbacks.on_import_files);
         let on_folder_menu = Rc::clone(&self.callbacks.on_import_folder);
+        let on_adopt_loc = Rc::clone(&self.callbacks.on_adopt_loc);
+        let has_game_dir = self.store.read(cx).snapshot().overview.game_dir.is_some();
 
-        let import_items = vec![
+        let mut import_items = vec![
             MenuItem::new(
                 "loc-import-files",
                 rust_i18n::t!("manage.import_files").into_owned(),
@@ -1558,6 +1562,17 @@ impl LocalizationView {
             .leading(|| symbol_icon(Symbol::DRIVE_FOLDER_UPLOAD).size(px(18.)))
             .on_activate(move |window, cx| on_folder_menu(window, cx)),
         ];
+        if has_game_dir {
+            import_items.push(MenuItem::divider("loc-import-divider"));
+            import_items.push(
+                MenuItem::new(
+                    "loc-adopt-local",
+                    rust_i18n::t!("manage.adopt_localization").into_owned(),
+                )
+                .leading(|| symbol_icon(Symbol::FOLDER_OPEN).size(px(18.)))
+                .on_activate(move |window, cx| on_adopt_loc(window, cx)),
+            );
+        }
 
         // Language column menu
         let selected_item_style = MenuItemStyle {

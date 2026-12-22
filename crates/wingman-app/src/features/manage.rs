@@ -124,6 +124,9 @@ const SOUND_ENABLED_DROP_MARGIN_PX: f32 = 4.0;
 
 /// Action callback taking no payload.
 pub type ManageActionFn = Rc<dyn Fn(&mut Window, &mut App)>;
+/// Callback to scan local game surface(s) (`Some(kind)` for one category, `None` for all 6)
+/// and open the two-stage `AdoptSheet` confirmation drawer.
+pub type AdoptLocalFn = Rc<dyn Fn(Option<ModKind>, &mut Window, &mut App)>;
 /// Callback to toggle a mod in the active playset (`kind`, `id`, `display_name`, `next_enabled`).
 pub type ToggleModFn = Rc<dyn Fn(ModKind, String, String, bool, &mut Window, &mut App)>;
 /// Callback to reorder an enabled sound mod to `target_index` (`id`, `display_name`, `target_index`).
@@ -350,14 +353,8 @@ pub struct ManageCallbacks {
     pub on_import_files: ManageActionFn,
     /// Open native folder picker (`files: false, directories: true`).
     pub on_import_folder: ManageActionFn,
-    /// Scan `<WT_ROOT>/UserSkins/` and adopt unmanaged skins.
-    pub on_adopt_skins: ManageActionFn,
-    /// Scan effective `UserSights/` and adopt unmanaged sights.
-    pub on_adopt_sights: ManageActionFn,
-    /// Scan `<WT_ROOT>/sound/mod/` and adopt unmanaged `.bank` files.
-    pub on_adopt_sounds: ManageActionFn,
-    /// Scan `<WT_ROOT>/UserMissions/` and adopt unmanaged missions.
-    pub on_adopt_missions: ManageActionFn,
+    /// Scan local game surface(s) (`Some(kind)` or `None` for all 6) and open `AdoptSheet`.
+    pub on_adopt_local: AdoptLocalFn,
     /// Toggle a mod in the active playset (`kind`, `id`, `display_name`, `next_enabled`).
     pub on_toggle_mod: ToggleModFn,
     /// Reorder an enabled sound mod to `target_index` (`id`, `display_name`, `target_index`).
@@ -719,6 +716,10 @@ impl ManageView {
         let loc_callbacks = LocalizationCallbacks {
             on_import_files: Rc::clone(&callbacks.on_import_files),
             on_import_folder: Rc::clone(&callbacks.on_import_folder),
+            on_adopt_loc: {
+                let on_adopt = Rc::clone(&callbacks.on_adopt_local);
+                Rc::new(move |window, cx| on_adopt(Some(ModKind::Localization), window, cx))
+            },
             on_toast: Rc::clone(&callbacks.on_toast),
         };
         let localization = cx.new({
@@ -4153,48 +4154,6 @@ impl ManageView {
         .detach();
     }
 
-    fn adopt_existing_hangars(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (core, manage_playset_id) = {
-            let s = self.store.read(cx);
-            (s.core_handle(), s.manage_playset_id().map(str::to_owned))
-        };
-        let store = self.store.clone();
-        let on_toast = Rc::clone(&self.callbacks.on_toast);
-
-        cx.spawn_in(window, async move |_weak, cx| {
-            let (res, active_snap, manage_snap) = cx
-                .background_executor()
-                .spawn(async move {
-                    lock_and_run_for_manage(&core, manage_playset_id, |c| {
-                        c.adopt_existing_hangars().map_err(Box::new)
-                    })
-                })
-                .await;
-
-            let _ = cx.update(|window, cx| {
-                store.update(cx, |s, cx| s.apply_snapshots(active_snap, manage_snap, cx));
-                match res {
-                    Ok(Some(rec)) => on_toast(
-                        rust_i18n::t!("manage.adopt_hangar_done", name = rec.display_name)
-                            .into_owned()
-                            .into(),
-                        window,
-                        cx,
-                    ),
-                    Ok(None) => on_toast(
-                        rust_i18n::t!("manage.adopt_hangar_none")
-                            .into_owned()
-                            .into(),
-                        window,
-                        cx,
-                    ),
-                    Err(err) => on_toast(format_core_error(&err).into(), window, cx),
-                }
-            });
-        })
-        .detach();
-    }
-
     fn rename_resource_detail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let new_name = self.detail_rename_input.read(cx).value().trim().to_owned();
         if new_name.is_empty() {
@@ -4521,7 +4480,7 @@ impl ManageView {
 
     fn render_filter_bar(
         &self,
-        has_game_dir: bool,
+        can_adopt: bool,
         total_count: usize,
         enabled_count: usize,
         window: &Window,
@@ -4606,50 +4565,55 @@ impl ManageView {
             .on_activate(move |window, cx| on_folder_menu(window, cx)),
         ];
 
-        if has_game_dir {
-            let adopt_entry: Option<(&'static str, String, ManageActionFn)> = match self.category {
-                ManageCategory::Skins => Some((
+        if can_adopt {
+            let (item_id, label, filter_kind) = match self.category {
+                ManageCategory::Skins => (
                     "manage-adopt-skins",
                     rust_i18n::t!("manage.adopt_skins").into_owned(),
-                    Rc::clone(&self.callbacks.on_adopt_skins),
-                )),
-                ManageCategory::Sights => Some((
+                    ModKind::Skin,
+                ),
+                ManageCategory::Sights => (
                     "manage-adopt-sights",
                     rust_i18n::t!("manage.adopt_sights").into_owned(),
-                    Rc::clone(&self.callbacks.on_adopt_sights),
-                )),
-                ManageCategory::Sounds => Some((
+                    ModKind::Sight,
+                ),
+                ManageCategory::Sounds => (
                     "manage-adopt-sounds",
                     rust_i18n::t!("manage.adopt_sounds").into_owned(),
-                    Rc::clone(&self.callbacks.on_adopt_sounds),
-                )),
-                ManageCategory::Missions => Some((
+                    ModKind::Sound,
+                ),
+                ManageCategory::Hangars => (
+                    "manage-adopt-hangars",
+                    rust_i18n::t!("manage.adopt_hangars").into_owned(),
+                    ModKind::Hangar,
+                ),
+                ManageCategory::Missions => (
                     "manage-adopt-missions",
                     rust_i18n::t!("manage.adopt_missions").into_owned(),
-                    Rc::clone(&self.callbacks.on_adopt_missions),
-                )),
-                ManageCategory::Hangars => {
-                    let weak_adopt = cx.entity().downgrade();
-                    Some((
-                        "manage-adopt-hangars",
-                        rust_i18n::t!("manage.adopt_hangars").into_owned(),
-                        Rc::new(move |window, cx| {
-                            let _ = weak_adopt.update(cx, |view, cx| {
-                                view.adopt_existing_hangars(window, cx);
-                            });
-                        }),
-                    ))
-                }
-                ManageCategory::Localization => None,
+                    ModKind::Mission,
+                ),
+                ManageCategory::Localization => (
+                    "manage-adopt-localization",
+                    rust_i18n::t!("manage.adopt_localization").into_owned(),
+                    ModKind::Localization,
+                ),
             };
-            if let Some((item_id, label, on_adopt_menu)) = adopt_entry {
-                import_menu_items.push(MenuItem::divider("manage-import-divider"));
-                import_menu_items.push(
-                    MenuItem::new(item_id, label)
-                        .leading(|| symbol_icon(Symbol::FOLDER_OPEN).size(px(18.)))
-                        .on_activate(move |window, cx| on_adopt_menu(window, cx)),
-                );
-            }
+            let on_adopt_cat = Rc::clone(&self.callbacks.on_adopt_local);
+            let on_adopt_all = Rc::clone(&self.callbacks.on_adopt_local);
+            import_menu_items.push(MenuItem::divider("manage-import-divider"));
+            import_menu_items.push(
+                MenuItem::new(item_id, label)
+                    .leading(|| symbol_icon(Symbol::FOLDER_OPEN).size(px(18.)))
+                    .on_activate(move |window, cx| on_adopt_cat(Some(filter_kind), window, cx)),
+            );
+            import_menu_items.push(
+                MenuItem::new(
+                    "manage-adopt-all",
+                    rust_i18n::t!("manage.adopt_all").into_owned(),
+                )
+                .leading(|| symbol_icon(Symbol::SEARCH).size(px(18.)))
+                .on_activate(move |window, cx| on_adopt_all(None, window, cx)),
+            );
         }
 
         let is_sounds = self.category == ManageCategory::Sounds;
@@ -6377,12 +6341,7 @@ impl ManageView {
             .into_any_element()
     }
 
-    fn render_empty_view(
-        &self,
-        total_in_cat: usize,
-        has_game_dir: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn render_empty_view(&self, total_in_cat: usize, can_adopt: bool) -> AnyElement {
         let empty_title = if total_in_cat == 0 {
             rust_i18n::t!("manage.empty_library").into_owned()
         } else {
@@ -6401,45 +6360,40 @@ impl ManageView {
                 .leading_icon(symbol_icon(Symbol::UPLOAD))
                 .on_activate(move |window, cx| on_import(window, cx)),
             );
-            if has_game_dir {
-                let adopt_btn: Option<(String, ManageActionFn)> = match self.category {
-                    ManageCategory::Skins => Some((
+            if can_adopt {
+                let (label, filter_kind) = match self.category {
+                    ManageCategory::Skins => (
                         rust_i18n::t!("manage.adopt_skins").into_owned(),
-                        Rc::clone(&self.callbacks.on_adopt_skins),
-                    )),
-                    ManageCategory::Sights => Some((
+                        ModKind::Skin,
+                    ),
+                    ManageCategory::Sights => (
                         rust_i18n::t!("manage.adopt_sights").into_owned(),
-                        Rc::clone(&self.callbacks.on_adopt_sights),
-                    )),
-                    ManageCategory::Sounds => Some((
+                        ModKind::Sight,
+                    ),
+                    ManageCategory::Sounds => (
                         rust_i18n::t!("manage.adopt_sounds").into_owned(),
-                        Rc::clone(&self.callbacks.on_adopt_sounds),
-                    )),
-                    ManageCategory::Missions => Some((
+                        ModKind::Sound,
+                    ),
+                    ManageCategory::Hangars => (
+                        rust_i18n::t!("manage.adopt_hangars").into_owned(),
+                        ModKind::Hangar,
+                    ),
+                    ManageCategory::Missions => (
                         rust_i18n::t!("manage.adopt_missions").into_owned(),
-                        Rc::clone(&self.callbacks.on_adopt_missions),
-                    )),
-                    ManageCategory::Hangars => {
-                        let weak_adopt = cx.entity().downgrade();
-                        Some((
-                            rust_i18n::t!("manage.adopt_hangars").into_owned(),
-                            Rc::new(move |window, cx| {
-                                let _ = weak_adopt.update(cx, |view, cx| {
-                                    view.adopt_existing_hangars(window, cx);
-                                });
-                            }),
-                        ))
-                    }
-                    ManageCategory::Localization => None,
+                        ModKind::Mission,
+                    ),
+                    ManageCategory::Localization => (
+                        rust_i18n::t!("manage.adopt_localization").into_owned(),
+                        ModKind::Localization,
+                    ),
                 };
-                if let Some((label, on_adopt)) = adopt_btn {
-                    empty_view = empty_view.secondary_action(
-                        Button::tonal("manage-empty-adopt-btn", label)
-                            .size(ControlSize::Small)
-                            .leading_icon(symbol_icon(Symbol::FOLDER_OPEN))
-                            .on_activate(move |window, cx| on_adopt(window, cx)),
-                    );
-                }
+                let on_adopt = Rc::clone(&self.callbacks.on_adopt_local);
+                empty_view = empty_view.secondary_action(
+                    Button::tonal("manage-empty-adopt-btn", label)
+                        .size(ControlSize::Small)
+                        .leading_icon(symbol_icon(Symbol::FOLDER_OPEN))
+                        .on_activate(move |window, cx| on_adopt(Some(filter_kind), window, cx)),
+                );
             }
         }
         empty_view.into_any_element()
@@ -6527,6 +6481,10 @@ impl Render for ManageView {
         let is_viewing_vanilla = manage_playset_id.is_none();
         let is_read_only = is_viewing_vanilla || is_locked;
         let has_game_dir = ov.game_dir.is_some();
+        let has_user_sights =
+            !ov.discovered_user_sights.is_empty() || ov.active_user_sights_dir.is_some();
+        let can_adopt =
+            has_game_dir || (self.category == ManageCategory::Sights && has_user_sights);
         let game_running = ov.game_running;
         let filter = self.filter;
         let favorites_only = self.favorites_only;
@@ -6801,7 +6759,7 @@ impl Render for ManageView {
                 div()
                     .w_full()
                     .py(px(48.))
-                    .child(self.render_empty_view(total_in_cat, has_game_dir, cx))
+                    .child(self.render_empty_view(total_in_cat, can_adopt))
                     .into_any_element()
             } else {
                 let has_enabled = !enabled_rows.is_empty();
@@ -6909,7 +6867,7 @@ impl Render for ManageView {
                         .flex_col()
                         .gap(px(14.))
                         .child(self.render_filter_bar(
-                            has_game_dir,
+                            can_adopt,
                             total_in_cat,
                             enabled_in_cat,
                             window,
@@ -7069,7 +7027,7 @@ impl Render for ManageView {
                         }
                     })
                     .child(self.render_filter_bar(
-                        has_game_dir,
+                        can_adopt,
                         total_in_cat,
                         enabled_in_cat,
                         window,
@@ -7085,7 +7043,7 @@ impl Render for ManageView {
                     .mx_auto()
                     .px(px(28.))
                     .py(px(48.))
-                    .child(self.render_empty_view(total_in_cat, has_game_dir, cx))
+                    .child(self.render_empty_view(total_in_cat, can_adopt))
                     .into_any_element()
             } else {
                 let snap_for_list = Rc::clone(&snap);

@@ -2610,3 +2610,399 @@ fn hangar_ownership_usermissions_prune_cross_surface_content_and_mission_junctio
         "<WT_ROOT>/UserMissions root directory must never be deleted when pruning Hangar files"
     );
 }
+
+#[test]
+fn two_stage_adopt_scans_all_six_surfaces_and_commits_cleanly() {
+    use wingman_config::{DeployMethod, DeployedEntry, ManagedSurface};
+    use wingman_mods::{
+        AdoptCandidateMetadata, AdoptCommitOptions, AdoptSkipReason, AdoptWarning,
+        commit_adopt_candidates, scan_local_game_surfaces,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let wt_root = tmp.path().join("WT");
+    let uid_a_sights = tmp.path().join("Saves/111111/production/UserSights");
+    let uid_b_sights = tmp.path().join("Saves/222222/production/UserSights");
+    let legacy_sights = wt_root.join("UserSights");
+    fs::create_dir_all(wt_root.join("UserSkins/ManagedSkin")).unwrap();
+    fs::create_dir_all(wt_root.join("UserSkins/WrappedSkin/InnerF16")).unwrap();
+    fs::create_dir_all(wt_root.join("UserSkins/template_us_m1a2")).unwrap();
+    fs::create_dir_all(wt_root.join("sound/mod/nested_bad")).unwrap();
+    fs::create_dir_all(wt_root.join("UserMissions/MultiPack")).unwrap();
+    fs::create_dir_all(wt_root.join("lang/NewZh")).unwrap();
+    fs::create_dir_all(wt_root.join("lang/wt_wingman/ps1")).unwrap();
+    fs::create_dir_all(uid_a_sights.join("all_tanks")).unwrap();
+    fs::create_dir_all(uid_b_sights.join("all_tanks")).unwrap();
+    fs::create_dir_all(uid_b_sights.join("germ_leopard_2a7v/sub")).unwrap();
+    fs::create_dir_all(legacy_sights.join("tank_1")).unwrap();
+    fs::create_dir_all(legacy_sights.join("tank_2")).unwrap();
+    fs::create_dir_all(legacy_sights.join("tank_3")).unwrap();
+
+    // config.blk pointing to active custom hangar
+    fs::write(
+        wt_root.join("config.blk"),
+        "hangarBlk:t=\"island_hangar.blk\"\nsound{\n  enable_mod:b=yes\n}\n",
+    )
+    .unwrap();
+    fs::write(wt_root.join("aces.blk"), "official:b=yes\n").unwrap();
+
+    // 1. Skins: managed, 1-level wrapper (with missing tex), and stock template_* folder
+    fs::write(
+        wt_root.join("UserSkins/ManagedSkin/m1.blk"),
+        "name:t=\"user\"\nreplace_tex{ from:t=\"a*\" to:t=\"a.dds\" }\n",
+    )
+    .unwrap();
+    fs::write(wt_root.join("UserSkins/ManagedSkin/a.dds"), b"DDS").unwrap();
+    fs::write(
+        wt_root.join("UserSkins/WrappedSkin/InnerF16/f_16c.blk"),
+        "name:t=\"user\"\nreplace_tex{ from:t=\"f16_c*\" to:t=\"f16_c.dds\" }\nreplace_tex{ from:t=\"f16_n*\" to:t=\"missing_n.dds\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        wt_root.join("UserSkins/WrappedSkin/InnerF16/f16_c.dds"),
+        b"DDS_F16",
+    )
+    .unwrap();
+    fs::write(
+        wt_root.join("UserSkins/template_us_m1a2/us_m1a2.blk"),
+        "name:t=\"user\"\nreplace_tex{ from:t=\"m1*\" to:t=\"m1.tga\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        wt_root.join("UserSkins/template_us_m1a2/m1.tga"),
+        b"TGA_TEMPLATE",
+    )
+    .unwrap();
+
+    // 2. Sounds: 1 managed bank, 2 domains (Crew + Vws), 1 invalid bank, 1 nested bank
+    fs::write(
+        wt_root.join("sound/mod/managed_crew.bank"),
+        b"RIFF\x10\x00\x00\x00FEV ",
+    )
+    .unwrap();
+    fs::write(
+        wt_root.join("sound/mod/_crew_dialogs_ground_zh.bank"),
+        b"RIFF\x14\x00\x00\x00FEV CREW",
+    )
+    .unwrap();
+    fs::write(
+        wt_root.join("sound/mod/aircraft_vws_zh.bank"),
+        b"RIFF\x14\x00\x00\x00FEV VWS!",
+    )
+    .unwrap();
+    fs::write(wt_root.join("sound/mod/corrupt.bank"), b"NOT_A_BANK").unwrap();
+    fs::write(
+        wt_root.join("sound/mod/nested_bad/misplaced.bank"),
+        b"RIFF\x10\x00\x00\x00FEV ",
+    )
+    .unwrap();
+
+    // 3. Sights:
+    //    - UID A has `all_tanks/shared.blk` managed by ledger (ledger.user_sights_dir = UID A)
+    //    - UID B has IDENTICAL relative path `all_tanks/shared.blk` (unmanaged! cross-UID test!)
+    //      plus a root `loose_root.blk` and nested `germ_leopard_2a7v/sub/nested.blk`
+    //    - Legacy `<WT_ROOT>/UserSights` has 3 vehicle folders -> aggregated into 1 structured pack!
+    let sight_blk = "thousandth:t=\"nato\"\nlineSizeMult:r=1.0\ndrawLines{}\n";
+    fs::write(uid_a_sights.join("all_tanks/shared.blk"), sight_blk).unwrap();
+    fs::write(uid_b_sights.join("all_tanks/shared.blk"), sight_blk).unwrap();
+    fs::write(uid_b_sights.join("loose_root.blk"), sight_blk).unwrap();
+    fs::write(
+        uid_b_sights.join("germ_leopard_2a7v/sub/nested.blk"),
+        sight_blk,
+    )
+    .unwrap();
+    fs::write(legacy_sights.join("tank_1/s1.blk"), sight_blk).unwrap();
+    fs::write(legacy_sights.join("tank_2/s2.blk"), sight_blk).unwrap();
+    fs::write(legacy_sights.join("tank_3/s3.blk"), sight_blk).unwrap();
+
+    // 4. Missions: loose `.blk` + companion `usr_*.csv`, plus multi-`.blk` subfolder
+    fs::write(
+        wt_root.join("UserMissions/polygon_solo.blk"),
+        "mission_settings{ mission{ name:t=\"polygon_solo\" } }\n",
+    )
+    .unwrap();
+    fs::write(
+        wt_root.join("UserMissions/usr_polygon_solo.csv"),
+        "<ID|readonly|noverify>;<English>\nmissions/polygon_solo;Polygon Solo\n",
+    )
+    .unwrap();
+    fs::write(
+        wt_root.join("UserMissions/MultiPack/m1.blk"),
+        "mission_settings{ mission{ name:t=\"m1\" } }\n",
+    )
+    .unwrap();
+    fs::write(
+        wt_root.join("UserMissions/MultiPack/m2.blk"),
+        "mission_settings{ mission{ name:t=\"m2\" } }\n",
+    )
+    .unwrap();
+
+    // 5. Hangars: active `island_hangar.blk` with sibling `island_hangar_m.blk`, plus another hangar
+    fs::write(
+        wt_root.join("island_hangar.blk"),
+        "hangarMission:t=\"island_hangar_m.blk\"\ncameraPlanes:p2=1,1000\n",
+    )
+    .unwrap();
+    fs::write(
+        wt_root.join("island_hangar_m.blk"),
+        "mission_settings{ mission{ name:t=\"hangar_m\" } }\n",
+    )
+    .unwrap();
+    fs::write(
+        wt_root.join("alt_hangar.blk"),
+        "cameraPlanes:p2=1,2000\ndof_near_settings{}\n",
+    )
+    .unwrap();
+
+    // 6. Localization: official + wt_wingman managed + third-party Paradigm A `NewZh`
+    fs::write(
+        wt_root.join("lang/localization.blk"),
+        "locTable{\r\n  file:t=\"%lang/menu.csv\"\r\n  file:t=\"%lang/wt_wingman/ps1/ps1_menu.csv\"\r\n  file:t=\"%lang/NewZh/NewZh_units.csv\"\r\n}\r\n",
+    )
+    .unwrap();
+    fs::write(
+        wt_root.join("lang/wt_wingman/ps1/ps1_menu.csv"),
+        "<ID|readonly|noverify>;<Chinese>\nk;v\n",
+    )
+    .unwrap();
+    fs::write(
+        wt_root.join("lang/NewZh/NewZh_units.csv"),
+        "<ID|readonly|noverify>;<Chinese>\nus_m1a2;艾布拉姆斯\n",
+    )
+    .unwrap();
+
+    // Ledger tracking ManagedSkin, managed_crew.bank, and UID A's `all_tanks/shared.blk`
+    let mut ledger = DeploymentLedger {
+        game_dir: Some(wt_root.clone()),
+        user_sights_dir: Some(uid_a_sights.clone()),
+        managed_blk_entries: vec!["%lang/wt_wingman/ps1/ps1_menu.csv".into()],
+        ..DeploymentLedger::default()
+    };
+    ledger
+        .record_entry(DeployedEntry {
+            relative_path: PathBuf::from("UserSkins/ManagedSkin"),
+            surface: ManagedSurface::UserSkins,
+            mod_id: "skin-managed".into(),
+            method: DeployMethod::Copy,
+            byte_size: 10,
+            deployed_at: 1,
+            is_dir: true,
+            source_path: None,
+            source_mtime_secs: None,
+        })
+        .unwrap();
+    ledger
+        .record_entry(DeployedEntry {
+            relative_path: PathBuf::from("sound/mod/managed_crew.bank"),
+            surface: ManagedSurface::SoundMod,
+            mod_id: "snd-managed".into(),
+            method: DeployMethod::Copy,
+            byte_size: 10,
+            deployed_at: 1,
+            is_dir: false,
+            source_path: None,
+            source_mtime_secs: None,
+        })
+        .unwrap();
+    ledger
+        .record_entry(DeployedEntry {
+            relative_path: PathBuf::from("UserSights/all_tanks/shared.blk"),
+            surface: ManagedSurface::UserSights,
+            mod_id: "sight-managed".into(),
+            method: DeployMethod::Copy,
+            byte_size: 10,
+            deployed_at: 1,
+            is_dir: false,
+            source_path: None,
+            source_mtime_secs: None,
+        })
+        .unwrap();
+
+    let game_paths = GamePaths::new(wt_root.clone());
+    let mut library = ModLibrary::default();
+    let report = scan_local_game_surfaces(
+        Some(&game_paths),
+        &[
+            uid_a_sights.clone(),
+            uid_b_sights.clone(),
+            legacy_sights.clone(),
+            uid_b_sights.clone(), // duplicate input dir must be deduplicated
+        ],
+        &library,
+        &ledger,
+        None,
+    )
+    .unwrap();
+
+    assert_eq!(report.scanned_user_sights_dirs.len(), 3);
+    assert_eq!(
+        report.active_hangar_blk.as_deref(),
+        Some("island_hangar.blk")
+    );
+
+    // Skins: ManagedSkin skipped, WrappedSkin unwrapped with missing texture warning, template_* unchecked
+    let skins = report.candidates_by_kind(ModKind::Skin);
+    assert_eq!(skins.len(), 2);
+    let wrapped = skins
+        .iter()
+        .find(|c| c.display_name == "WrappedSkin")
+        .expect("WrappedSkin detected");
+    assert!(wrapped.selected_by_default);
+    assert!(wrapped.warnings.iter().any(|w| matches!(
+        w,
+        AdoptWarning::MissingSkinTextures { missing } if missing == &vec!["missing_n.dds".to_string()]
+    )));
+    let tpl = skins
+        .iter()
+        .find(|c| c.display_name == "template_us_m1a2")
+        .expect("template skin detected");
+    assert!(!tpl.selected_by_default);
+    assert!(tpl.warnings.contains(&AdoptWarning::TemplateSkinFolder));
+
+    // Sounds: grouped into Crew + VWS (never "sound/mod (Adopted)"), invalid & nested warnings emitted
+    let sounds = report.candidates_by_kind(ModKind::Sound);
+    assert_eq!(sounds.len(), 2);
+    assert!(
+        sounds
+            .iter()
+            .all(|c| c.display_name != "sound/mod (Adopted)")
+    );
+    assert!(sounds.iter().any(|c| matches!(
+        &c.metadata,
+        AdoptCandidateMetadata::Sound { domain_tags, .. } if domain_tags.contains(&SoundDomainTag::Crew)
+    )));
+    assert!(sounds.iter().any(|c| matches!(
+        &c.metadata,
+        AdoptCandidateMetadata::Sound { domain_tags, .. } if domain_tags.contains(&SoundDomainTag::Vws)
+    )));
+    assert!(sounds.iter().any(|c| c.warnings.iter().any(|w| matches!(
+        w,
+        AdoptWarning::InvalidBankFiles { files } if files.contains(&"corrupt.bank".to_string())
+    ))));
+    assert!(sounds.iter().any(|c| c.warnings.iter().any(|w| matches!(
+        w,
+        AdoptWarning::NestedSoundBankFiles { files } if files.iter().any(|f| f.ends_with("misplaced.bank"))
+    ))));
+
+    // Sights: UID A's `shared.blk` skipped by ledger; UID B's `shared.blk`, `loose_root.blk`, and
+    // nested `germ_leopard_2a7v/sub/nested.blk` ALL detected; legacy 3-vehicle root aggregated into 1 pack!
+    let sights = report.candidates_by_kind(ModKind::Sight);
+    assert_eq!(
+        sights.len(),
+        4,
+        "expected 3 from UID B + 1 aggregated legacy pack, got {sights:?}"
+    );
+    assert!(sights.iter().any(|c| c.display_name == "shared"
+        && c.source_path == uid_b_sights.join("all_tanks/shared.blk")));
+    assert!(sights.iter().any(|c| c.display_name == "loose_root"));
+    assert!(sights.iter().any(|c| matches!(
+        &c.metadata,
+        AdoptCandidateMetadata::Sight { blk_files, has_usersights_structure: true, .. }
+            if blk_files.iter().any(|b| b == "germ_leopard_2a7v/sub/nested.blk")
+    )));
+    let agg = sights
+        .iter()
+        .find(|c| {
+            matches!(
+                &c.metadata,
+                AdoptCandidateMetadata::Sight {
+                    is_aggregated_pack: true,
+                    ..
+                }
+            )
+        })
+        .expect("3-vehicle legacy UserSights aggregated into 1 pack");
+    if let AdoptCandidateMetadata::Sight {
+        vehicle_targets,
+        blk_files,
+        ..
+    } = &agg.metadata
+    {
+        assert_eq!(vehicle_targets.len(), 3);
+        assert_eq!(blk_files.len(), 3);
+    }
+
+    // Missions: loose `.blk` bound with companion `usr_polygon_solo.csv` + MultiPack subfolder
+    let missions = report.candidates_by_kind(ModKind::Mission);
+    assert_eq!(missions.len(), 2);
+    let solo = missions
+        .iter()
+        .find(|c| c.display_name == "polygon_solo")
+        .expect("solo mission");
+    assert!(matches!(
+        &solo.metadata,
+        AdoptCandidateMetadata::Mission { companion_csvs, .. }
+            if companion_csvs == &vec!["usr_polygon_solo.csv".to_string()]
+    ));
+    let multi = missions
+        .iter()
+        .find(|c| c.display_name == "MultiPack")
+        .expect("MultiPack mission");
+    assert!(matches!(
+        &multi.metadata,
+        AdoptCandidateMetadata::Mission { mission_blks, .. } if mission_blks.len() == 2
+    ));
+
+    // Hangars: active `island_hangar` first with sibling `island_hangar_m.blk`, official `aces.blk` skipped
+    let hangars = report.candidates_by_kind(ModKind::Hangar);
+    assert_eq!(hangars.len(), 2);
+    assert_eq!(hangars[0].display_name, "island_hangar");
+    assert!(matches!(
+        &hangars[0].metadata,
+        AdoptCandidateMetadata::Hangar {
+            is_active_in_config: true,
+            mission_blk: Some(m),
+            ..
+        } if m == "island_hangar_m.blk"
+    ));
+    assert!(report.skipped.iter().any(|s| {
+        s.reason == AdoptSkipReason::OfficialGameFile && s.path == wt_root.join("aces.blk")
+    }));
+
+    // Localization: third-party `NewZh` detected, `wt_wingman/` skipped
+    let locs = report.candidates_by_kind(ModKind::Localization);
+    assert_eq!(locs.len(), 1);
+    assert_eq!(locs[0].display_name, "NewZh");
+
+    // Stage 2: Commit default-selected candidates -> copies into library/ without mutating <WT_ROOT>
+    let data_paths = DataPaths::from_root(tmp.path().join("Data"));
+    let default_ids = report.default_selected_ids();
+    let commit = commit_adopt_candidates(
+        &report,
+        &default_ids,
+        &data_paths,
+        &mut library,
+        &AdoptCommitOptions {
+            current_game_version: Some("2.43.0.10".into()),
+            auto_add_match_exp_class: false,
+        },
+    )
+    .unwrap();
+    assert!(commit.failed.is_empty());
+    assert_eq!(library.skins.len(), 1);
+    assert_eq!(library.sounds.len(), 2);
+    assert_eq!(library.sights.len(), 4);
+    assert_eq!(library.missions.len(), 2);
+    assert_eq!(library.hangars.len(), 2);
+    assert_eq!(commit.loc_candidates.len(), 1);
+    assert_eq!(commit.loc_candidates[0].display_name, "NewZh");
+
+    // Re-scanning after commit detects library duplicates and marks them `selected_by_default = false`!
+    let rescan = scan_local_game_surfaces(
+        Some(&game_paths),
+        &[uid_a_sights, uid_b_sights, legacy_sights],
+        &library,
+        &ledger,
+        None,
+    )
+    .unwrap();
+    for c in &rescan.candidates {
+        if c.kind != ModKind::Localization {
+            assert!(
+                !c.selected_by_default,
+                "already-adopted candidate {:?} ({:?}) must default to unchecked on rescan",
+                c.display_name, c.existing_matches
+            );
+        }
+    }
+}

@@ -35,14 +35,15 @@ use wingman_loc::{
     validate_loc_entry,
 };
 use wingman_mods::{
-    ExtractBudget, ExtractedLocPackForDiff, ExtractedSource, HangarDetails, ImportOptions,
-    ImportReport, ImportVariant, ImportedMod, MissionDetails, ModKind, ReconcileOptions,
-    ReconcileReport, SavedPreview, SightDetails, SightPatchReport, SkinDetails, SkinFixReport,
-    SkinOrphanCleanReport, SniffOutcome, SniffResult, SniffWarning, SurfaceMask,
-    classify_bank_domain, classify_bank_locales,
+    AdoptCommitOptions, AdoptCommitReport, ExtractBudget, ExtractedLocPackForDiff, ExtractedSource,
+    HangarDetails, ImportOptions, ImportReport, ImportVariant, ImportedMod, LocalScanReport,
+    MissionDetails, ModKind, ReconcileOptions, ReconcileReport, SavedPreview, SightDetails,
+    SightPatchReport, SkinDetails, SkinFixReport, SkinOrphanCleanReport, SniffOutcome, SniffResult,
+    SniffWarning, SurfaceMask, classify_bank_domain, classify_bank_locales,
     clean_skin_orphan_textures as mods_clean_skin_orphan_textures, clone_skin_blk_for_vehicle,
-    compute_sight_conflicts, compute_skin_dds_summary, compute_sound_conflicts,
-    expand_paired_bank_names, extract_loc_pack_for_diff, extract_loc_pack_for_diff_from_extracted,
+    commit_adopt_candidates as mods_commit_adopt_candidates, compute_sight_conflicts,
+    compute_skin_dds_summary, compute_sound_conflicts, expand_paired_bank_names,
+    extract_loc_pack_for_diff, extract_loc_pack_for_diff_from_extracted,
     fix_skin_extension_mismatches, generate_skin_dds_preview as mods_generate_skin_dds_preview,
     has_masterbank, import_from_extracted, import_from_path, inspect_game_fmod_version,
     inspect_hangar_record, inspect_mission_record, inspect_sight_record, inspect_skin_record,
@@ -51,8 +52,8 @@ use wingman_mods::{
     patch_sight_dir_match_exp_class, populate_existing_matches, reconcile_playset, remove_preview,
     save_preview_from_bytes, save_preview_from_path, scan_and_adopt_hangar,
     scan_and_adopt_sound_mods, scan_and_adopt_user_missions, scan_and_adopt_user_sights,
-    scan_and_adopt_user_skins, sniff_path, sniff_path_staged as mods_sniff_path_staged,
-    thumb_rel_path, unique_skin_deploy_folder_name,
+    scan_and_adopt_user_skins, scan_local_game_surfaces, sniff_path,
+    sniff_path_staged as mods_sniff_path_staged, thumb_rel_path, unique_skin_deploy_folder_name,
 };
 use wingman_sys::{ProcessChecker, SystemProcessChecker, open_path, reveal_in_file_explorer};
 
@@ -277,6 +278,7 @@ pub struct WingmanCore<P: ProcessChecker = SystemProcessChecker> {
     loc_workspace_cache: HashMap<String, Arc<LocWorkspace>>,
     loc_workspace_bytes: HashMap<String, u64>,
     staged_imports: VecDeque<StagedImportEntry>,
+    cached_local_scan: Option<LocalScanReport>,
     revision: u64,
     snapshot: AppSnapshot,
 }
@@ -365,6 +367,7 @@ impl<P: ProcessChecker> WingmanCore<P> {
             loc_workspace_cache: HashMap::new(),
             loc_workspace_bytes: HashMap::new(),
             staged_imports: VecDeque::new(),
+            cached_local_scan: None,
             revision: 0,
             snapshot: placeholder_snapshot,
         };
@@ -1002,6 +1005,136 @@ impl<P: ProcessChecker> WingmanCore<P> {
         Ok(reports)
     }
 
+    /// Stage 1 of the unified two-stage local adoption pipeline: performs a strictly read-only
+    /// scan across all 6 official War Thunder customization surfaces (or a single category when
+    /// `filter_kind` is `Some`), caching the resulting [`LocalScanReport`] for a subsequent
+    /// [`Self::commit_adopt_candidates`] call.
+    pub fn scan_local_surfaces(
+        &mut self,
+        filter_kind: Option<ModKind>,
+    ) -> Result<LocalScanReport, CoreError> {
+        let game_paths = self.store.local.game_dir.clone().map(GamePaths::new);
+
+        if self.discovered_user_sights.is_empty() {
+            self.discovered_user_sights =
+                discover_user_sights_dirs(self.store.local.game_dir.as_deref());
+        }
+
+        let mut sights_dirs: Vec<PathBuf> = Vec::new();
+        if let Some(override_dir) = &self.override_user_sights_dir {
+            sights_dirs.push(override_dir.clone());
+        }
+        for loc in &self.discovered_user_sights {
+            sights_dirs.push(loc.path.clone());
+        }
+        if let Some(gp) = &game_paths {
+            sights_dirs.push(gp.user_sights_dir());
+        }
+
+        let report = scan_local_game_surfaces(
+            game_paths.as_ref(),
+            &sights_dirs,
+            &self.store.library,
+            &self.store.ledger,
+            filter_kind,
+        )?;
+        self.cached_local_scan = Some(report.clone());
+        Ok(report)
+    }
+
+    /// Stage 2 of the unified two-stage local adoption pipeline: commits user-selected candidates
+    /// from the latest cached [`LocalScanReport`] into the managed library, persisting
+    /// `library.json` (and `settings.toml` when enabling in a playset) ONLY if at least one mod
+    /// was actually adopted, and performing scoped reconciliation when enabled in the active
+    /// playset.
+    pub fn commit_adopt_candidates(
+        &mut self,
+        selected_ids: Vec<String>,
+        enable_in_playset_id: Option<String>,
+    ) -> Result<AdoptCommitReport, CoreError> {
+        let scan_report = self.cached_local_scan.clone().ok_or_else(|| {
+            wingman_mods::ModsError::InvalidImport(
+                "no cached local scan report; call scan_local_surfaces first".to_owned(),
+            )
+        })?;
+
+        if let Some(pid) = enable_in_playset_id.as_deref() {
+            if self.store.syncable.get_playset(pid).is_none() {
+                return Err(wingman_config::ConfigError::PlaysetNotFound(pid.to_owned()).into());
+            }
+            if self.store.syncable.active_playset_id.as_deref() == Some(pid)
+                && !selected_ids.is_empty()
+            {
+                let has_non_loc_selected = scan_report.candidates.iter().any(|c| {
+                    c.kind != ModKind::Localization && selected_ids.iter().any(|id| id == &c.id)
+                });
+                if has_non_loc_selected {
+                    self.ensure_game_not_running()?;
+                }
+            }
+        }
+
+        let lib_paths = self.library_data_paths();
+        let options = AdoptCommitOptions {
+            current_game_version: self.cached_game_version.clone(),
+            auto_add_match_exp_class: false,
+        };
+        let mut commit_report = mods_commit_adopt_candidates(
+            &scan_report,
+            &selected_ids,
+            &lib_paths,
+            &mut self.store.library,
+            &options,
+        )?;
+
+        if !commit_report.adopted.is_empty() {
+            let mut dirty_domains = DomainMask::OVERVIEW;
+            let mut affected_surfaces = SurfaceMask::NONE;
+
+            for item in &commit_report.adopted {
+                dirty_domains |= DomainMask::from_mod_kind(item.kind());
+                affected_surfaces |= mod_kind_to_surface_mask(item.kind());
+                if let ImportedMod::Skin(rec) = item {
+                    self.update_preview_cache_entry(rec.preview_image.as_deref());
+                }
+            }
+
+            self.store.save_library()?;
+
+            if let Some(pid) = enable_in_playset_id {
+                if let Some(ps) = self.store.syncable.get_playset_mut(&pid) {
+                    for item in &commit_report.adopted {
+                        ps.toggle_mod(item.kind(), item.id(), true);
+                    }
+                }
+                self.store.save_settings()?;
+                commit_report.enabled_in_playset_id = Some(pid.clone());
+
+                let is_active =
+                    self.store.syncable.active_playset_id.as_deref() == Some(pid.as_str());
+                if is_active && self.store.local.game_dir.is_some() && !affected_surfaces.is_empty()
+                {
+                    let reconcile = self.reconcile_active_playset_scoped_with_domains(
+                        affected_surfaces,
+                        None,
+                        dirty_domains,
+                    )?;
+                    commit_report.reconcile_report = Some(reconcile);
+                } else {
+                    self.rebuild_snapshot_domains(dirty_domains);
+                }
+            } else {
+                self.rebuild_snapshot_domains(dirty_domains);
+            }
+        }
+
+        if !commit_report.adopted.is_empty() || !commit_report.loc_candidates.is_empty() {
+            self.cached_local_scan = None;
+        }
+
+        Ok(commit_report)
+    }
+
     /// Scans `<WT_ROOT>/UserSkins/` for pre-existing player skins not yet managed by WT-Wingman
     /// and adopts clean copies into the managed library without deleting anything in `<WT_ROOT>`.
     pub fn adopt_existing_user_skins(&mut self) -> Result<Vec<SkinRecord>, CoreError> {
@@ -1019,11 +1152,13 @@ impl<P: ProcessChecker> WingmanCore<P> {
             &mut self.store.library,
             &self.store.ledger,
         )?;
-        for rec in &adopted {
-            self.update_preview_cache_entry(rec.preview_image.as_deref());
+        if !adopted.is_empty() {
+            for rec in &adopted {
+                self.update_preview_cache_entry(rec.preview_image.as_deref());
+            }
+            self.store.save_library()?;
+            self.rebuild_snapshot_domains(DomainMask::SKINS | DomainMask::OVERVIEW);
         }
-        self.store.save_library()?;
-        self.rebuild_snapshot_domains(DomainMask::SKINS | DomainMask::OVERVIEW);
         Ok(adopted)
     }
 
@@ -1047,11 +1182,13 @@ impl<P: ProcessChecker> WingmanCore<P> {
             &mut self.store.library,
             &self.store.ledger,
         )?;
-        for rec in &adopted {
-            self.update_preview_cache_entry(rec.preview_image.as_deref());
+        if !adopted.is_empty() {
+            for rec in &adopted {
+                self.update_preview_cache_entry(rec.preview_image.as_deref());
+            }
+            self.store.save_library()?;
+            self.rebuild_snapshot_domains(DomainMask::SIGHTS | DomainMask::OVERVIEW);
         }
-        self.store.save_library()?;
-        self.rebuild_snapshot_domains(DomainMask::SIGHTS | DomainMask::OVERVIEW);
         Ok(adopted)
     }
 
@@ -1073,11 +1210,13 @@ impl<P: ProcessChecker> WingmanCore<P> {
             &self.store.ledger,
             self.cached_game_version.clone(),
         )?;
-        for rec in &adopted {
-            self.update_preview_cache_entry(rec.preview_image.as_deref());
+        if !adopted.is_empty() {
+            for rec in &adopted {
+                self.update_preview_cache_entry(rec.preview_image.as_deref());
+            }
+            self.store.save_library()?;
+            self.rebuild_snapshot_domains(DomainMask::SOUNDS | DomainMask::OVERVIEW);
         }
-        self.store.save_library()?;
-        self.rebuild_snapshot_domains(DomainMask::SOUNDS | DomainMask::OVERVIEW);
         Ok(adopted)
     }
 
@@ -1098,11 +1237,13 @@ impl<P: ProcessChecker> WingmanCore<P> {
             &mut self.store.library,
             &self.store.ledger,
         )?;
-        for rec in &adopted {
-            self.update_preview_cache_entry(rec.preview_image.as_deref());
+        if !adopted.is_empty() {
+            for rec in &adopted {
+                self.update_preview_cache_entry(rec.preview_image.as_deref());
+            }
+            self.store.save_library()?;
+            self.rebuild_snapshot_domains(DomainMask::MISSIONS | DomainMask::OVERVIEW);
         }
-        self.store.save_library()?;
-        self.rebuild_snapshot_domains(DomainMask::MISSIONS | DomainMask::OVERVIEW);
         Ok(adopted)
     }
 

@@ -1987,7 +1987,7 @@ fn collect_files_for_fingerprint(
     }
 }
 
-fn hash_manifest_entries(mut entries: Vec<(String, u64, &Path)>) -> String {
+pub(crate) fn hash_manifest_entries(mut entries: Vec<(String, u64, &Path)>) -> String {
     entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     // Dual 64-bit FNV-1a over sorted (path, size, sampled leading bytes) for zero-dependency
     // deterministic 128-bit content fingerprinting.
