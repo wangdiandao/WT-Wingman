@@ -310,6 +310,10 @@ pub struct LocalMachineConfig {
     pub window_geometry: Option<WindowGeometry>,
     #[serde(default)]
     pub ui_density: UiDensity,
+    /// Optional explicit `UserSights` deployment directory override (e.g. selecting a specific
+    /// account UID under `Saves/<UID>/production/UserSights`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_sights_dir_override: Option<PathBuf>,
 }
 
 impl Default for LocalMachineConfig {
@@ -328,6 +332,7 @@ impl LocalMachineConfig {
             backup_dir: backup_dir.into(),
             window_geometry: None,
             ui_density: UiDensity::default(),
+            user_sights_dir_override: None,
         }
     }
 

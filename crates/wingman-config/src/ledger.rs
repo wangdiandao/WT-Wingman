@@ -105,6 +105,12 @@ pub struct DeploymentLedger {
     /// rebuilds when unrelated state (such as favorites) changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loc_overrides_fingerprint: Option<String>,
+    /// Whether WT-Wingman currently owns the `hangarBlk` entry in `<WT_ROOT>/config.blk`.
+    ///
+    /// When `false`, WT-Wingman never strips a pre-existing player-configured `hangarBlk`
+    /// when reconciling with no active custom hangar or after an aborted hangar deploy.
+    #[serde(default)]
+    pub hangar_blk_managed: bool,
 }
 
 impl Default for DeploymentLedger {
@@ -119,6 +125,7 @@ impl Default for DeploymentLedger {
             managed_loc_mod_ids: Vec::new(),
             managed_loc_fingerprints: Vec::new(),
             loc_overrides_fingerprint: None,
+            hangar_blk_managed: false,
         }
     }
 }
@@ -225,6 +232,7 @@ impl DeploymentLedger {
         self.managed_loc_mod_ids.clear();
         self.managed_loc_fingerprints.clear();
         self.loc_overrides_fingerprint = None;
+        self.hangar_blk_managed = false;
         self.active_playset_id = None;
     }
 }

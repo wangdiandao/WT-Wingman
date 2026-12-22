@@ -2004,3 +2004,117 @@ fn direct_csv_workspace_fuzzy_search_diff_apply_and_zero_game_pollution() {
             .contains("wt_wingman")
     );
 }
+
+#[test]
+fn user_sights_override_persists_and_mixed_kind_replace_checks_selected_variant_kind() {
+    let tmp = TempDir::new().unwrap();
+    let wt_root = tmp.path().join("WT");
+    fs::create_dir_all(&wt_root).unwrap();
+    fs::write(wt_root.join("config.blk"), "sound{\n  enable_mod:b=no\n}\n").unwrap();
+
+    let custom_sights = tmp.path().join("Saves/77777777/production/UserSights");
+    fs::create_dir_all(&custom_sights).unwrap();
+
+    let data_paths = DataPaths::from_root(tmp.path().join("WT-Wingman-Data"));
+    let proc_checker = ToggleProcessChecker::default();
+
+    // 1. Set explicit UserSights override -> persists across WingmanCore reopen.
+    {
+        let mut core =
+            WingmanCore::open_with_process_checker(data_paths.clone(), proc_checker.clone())
+                .unwrap();
+        core.set_game_dir(wt_root.clone()).unwrap();
+        core.set_user_sights_dir(Some(custom_sights.clone()));
+        assert_eq!(
+            core.snapshot().overview.active_user_sights_dir.as_deref(),
+            Some(custom_sights.as_path())
+        );
+    }
+
+    let mut core =
+        WingmanCore::open_with_process_checker(data_paths, proc_checker.clone()).unwrap();
+    assert_eq!(
+        core.snapshot().overview.active_user_sights_dir.as_deref(),
+        Some(custom_sights.as_path()),
+        "user_sights_dir_override must persist across restarts"
+    );
+
+    // 2. Import and enable a Skin mod in the active playset.
+    let ps = core.create_playset("Skins").unwrap();
+    core.switch_playset(Some(ps.id)).unwrap();
+
+    let skin_zip = tmp.path().join("f16_v1.zip");
+    make_synthetic_zip(
+        &skin_zip,
+        &[
+            (
+                "f_16c.blk",
+                b"name:t=\"user\"\nreplace_tex{\n  from:t=\"f_16c_c*\"\n  to:t=\"f_16c_c.dds\"\n}\n",
+            ),
+            ("f_16c_c.dds", b"DDS_V1"),
+        ],
+    );
+    let sniff_v1 = core.sniff_path(&skin_zip).unwrap();
+    let skin_id = core
+        .commit_import(
+            &sniff_v1,
+            vec![],
+            CommitImportOptions {
+                enable_in_active_playset: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .import_report
+        .imported[0]
+        .id()
+        .to_string();
+
+    // 3. Build a mixed-kind bundle (Sound + Skin) where primary_kind is Sound, select ONLY the Skin
+    // variant with `replace_existing_id = Some(skin_id)` while aces.exe is running -> MUST be blocked!
+    let mixed_zip = tmp.path().join("mixed_skin_sound.zip");
+    make_synthetic_zip(
+        &mixed_zip,
+        &[
+            (
+                "skin_folder/f_16c.blk",
+                b"name:t=\"user\"\nreplace_tex{\n  from:t=\"f_16c_c*\"\n  to:t=\"f_16c_c.dds\"\n}\n",
+            ),
+            ("skin_folder/f_16c_c.dds", b"DDS_V2"),
+            ("sound_folder/_crew_dialogs_ground_zh.bank", b"BANK_V2"),
+        ],
+    );
+    let mixed_sniff = core.sniff_path(&mixed_zip).unwrap();
+    let skin_variant_id = match &mixed_sniff.outcome {
+        SniffOutcome::Ready { kind, variants, .. } => {
+            assert_eq!(*kind, ModKind::Sound, "primary kind should be Sound");
+            variants
+                .iter()
+                .find(|v| v.kind == ModKind::Skin)
+                .expect("skin variant present")
+                .id
+                .clone()
+        }
+        other => panic!("expected Ready mixed bundle, got {other:?}"),
+    };
+
+    proc_checker.set_running(&["aces.exe"]);
+    let err = core
+        .commit_import(
+            &mixed_sniff,
+            vec![skin_variant_id],
+            CommitImportOptions {
+                replace_existing_id: Some(skin_id),
+                ..Default::default()
+            },
+        )
+        .expect_err("replacing an active Skin mod via a Sound-primary mixed bundle must be blocked when aces.exe is running");
+    assert!(
+        err.to_string().contains("aces.exe")
+            || matches!(
+                err,
+                wingman_core::CoreError::Mods(wingman_mods::ModsError::GameRunning { .. })
+            ),
+        "unexpected error: {err:?}"
+    );
+}
