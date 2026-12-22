@@ -101,3 +101,10 @@ jobs:
       - name: Run workspace tests
         if: steps.changes.outputs.rust == 'true'
         run: cargo test --locked --workspace --all-features
+
+      - name: Check third-party license notices
+        if: steps.changes.outputs.rust == 'true'
+        shell: pwsh
+        run: |
+          python scripts/third-party-licenses.py --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

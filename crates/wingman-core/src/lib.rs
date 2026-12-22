@@ -6,6 +6,7 @@
 pub mod coordinator;
 pub mod error;
 pub mod snapshot;
+pub mod updater;
 
 pub use coordinator::{
     CommitImportOptions, CommitImportReport, LocCellDetail, LocPackDiffPreview, WingmanCore,
@@ -15,6 +16,15 @@ pub use snapshot::{
     AppSnapshot, HangarItem, HangarViewItem, HangarsSlice, LocFileSummary, LocSlice, LocViewItem,
     MissionItem, MissionViewItem, MissionsSlice, OverviewSlice, PlaysetSummary, SettingsSlice,
     SightViewItem, SightsSlice, SkinViewItem, SkinsSlice, SoundViewItem, SoundsSlice,
+};
+pub use updater::{
+    DEFAULT_GITHUB_RELEASES_PAGE, DEFAULT_GITHUB_RELEASES_URL, DEFAULT_GITHUB_REPO_SLUG,
+    DEFAULT_GITHUB_REPO_URL, GitHubReleaseAsset, GitHubUpdateChecker, HttpUpdateDownloader,
+    MAX_INSTALLER_DOWNLOAD_BYTES, RecordingUpdateInstaller, StaticUpdateChecker, UpdateAsset,
+    UpdateCheckResult, UpdateChecker, UpdateDownloadProgressFn, UpdateDownloader, UpdateInstaller,
+    UpdateProgress, UpdateRuntimeState, UpdateStage, WindowsNsisInstaller, is_newer_semver,
+    normalize_sha256_hex, normalize_version_tag, parse_sha256_manifest, sanitize_asset_file_name,
+    select_windows_nsis_asset, strip_v_prefix, validate_download_url,
 };
 
 // Re-export key domain types so UI layers only need to depend on `wingman-core`.
@@ -28,7 +38,8 @@ pub use wingman_config::{
     DEFAULT_THEME_SEED, DataPaths, DeployStrategy, DiagnosticsInfo, HangarRecord, Language,
     LocModRecord, LocParadigm, MissionRecord, Playset, SightRecord, SightScope, SkinRecord,
     SoundDomainTag, SoundModRecord, StoreNotice, ThemeMode, UiDensity, VANILLA_DISPLAY_NAME_EN,
-    VANILLA_DISPLAY_NAME_ZH, WindowGeometry, normalize_mod_tags, normalize_source_url,
+    VANILLA_DISPLAY_NAME_ZH, WindowGeometry, is_portable_install, normalize_mod_tags,
+    normalize_source_url,
 };
 pub use wingman_game::{ConfigBlkStatus, DetectedInstallation, LaunchTarget, UserSightsLocation};
 pub use wingman_loc::{

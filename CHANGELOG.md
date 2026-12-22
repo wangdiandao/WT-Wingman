@@ -4,6 +4,14 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 ## Unreleased
 
+## 0.1.0 - 2026-12-22
+
+### System & Packaging
+
+- Added the locked Windows NSIS 3.x (MUI2) bilingual installer (`packaging/windows/nsis/wt-wingman.nsi`), reproducible portable `.zip` packaging (`scripts/build-nsis-installer.ps1`), automated `THIRD-PARTY-LICENSES.txt` notice generation (`scripts/third-party-licenses.py`), and the `Release Windows` GitHub Actions workflow (`.github/workflows/release-windows.yml`) producing SHA-256 checksum manifests (`*.sha256` and `SHA256SUMS.txt`).
+- Added an in-app GitHub Releases updater (`wingman-core::updater`) with SemVer comparison, streaming HTTPS (`rustls`) installer download with `Range` resume, mandatory SHA-256 checksum verification, silent NSIS in-place upgrade (`/S /WT_WINGMAN_LAUNCH=1`) with graceful app handoff, portable-mode fallback to GitHub Releases, and automatic read-only `Program Files` fallback to `%LOCALAPPDATA%\WT-Wingman\data`.
+- Added the **About (`关于`)** section under **General (`通用`)** in Settings featuring the WT-Wingman brand emblem, version badge, live update status pill, manual check button, automatic startup update-check switch, GitHub repository link, and a Material 3 Update Dialog with release notes, download progress, skip-version persistence, and localized error feedback.
+
 ### Performance
 
 - Added zero-copy cross-volume NTFS directory junctions (Skins, exclusive structured Sights, content-free Missions) and unprivileged cross-volume file symlinks, staged single-extraction imports with multi-file batch commit and cached Localization Diff Review, surface-scoped incremental playset reconciliation (`SurfaceMask`) with dirty-CSV-only `lang/` compilation and in-memory `LocWorkspace` reuse, $O(N)$ byte-slice parallel CSV parsing and diff application, domain-dirty incremental `AppSnapshot` caching with lock-free UI snapshot application and process polling, and `uniform_list` virtualized Manage grids with optimistic switches.
@@ -64,6 +72,8 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 - Initialized the Rust / GPUI / `gpui-material` desktop UI prototype (`wingman-app`) with a collapsible 3-item sidebar (`Home`, `Manage`, `Settings`), a connected Material 3 pill `ButtonGroup` category switcher on `Manage` (`Skins`, `Sounds`, `Sights`, `Localization`), minimalist file-metadata Cards, dynamic sound `.bank` conflict detection & priority reordering, Vanilla Mode / loadout toggles, and live `zh-CN` / `en-US` language switching backed by mock data.
 - Fixed collapsible sidebar icon alignment with the title bar toggle button across expanded and collapsed states, restored Material 3 Expressive button ripple/press morph animations on sidebar navigation items, and removed the hover tooltip overlay on the title bar sidebar toggle button.
 - Fixed sound `.bank` conflict badges alternating order and flickering on re-render by computing pack conflicts in deterministic sorted order (`BTreeMap`).
+
+**Full Changelog**: https://github.com/wangdiandao/WT-Wingman/commits/v0.1.0
 
 <!--
 Group user-visible entries under:

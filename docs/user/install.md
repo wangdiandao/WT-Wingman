@@ -2,9 +2,7 @@
 
 English | [中文](install.zh.md)
 
-> **Note**: WT-Wingman is currently in its initial specification stage. Prebuilt packages will be published on [GitHub Releases](https://github.com/wangdiandao/WT-Wingman/releases) starting with `0.1.0`.
-
-WT-Wingman targets Windows 10 and 11 (x64). Each release will provide two packages containing the same native binary:
+WT-Wingman targets Windows 10 and 11 (x64). Each release on [GitHub Releases](https://github.com/wangdiandao/WT-Wingman/releases) provides two packages containing the same native binary:
 
 | Package | File | Best for |
 | --- | --- | --- |

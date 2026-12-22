@@ -1,0 +1,146 @@
+name: Release Windows
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  build-windows-nsis:
+    name: Build Windows x64 installer and portable zip
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve and validate release metadata
+        id: meta
+        shell: pwsh
+        run: |
+          $toml = Get-Content -LiteralPath 'Cargo.toml' -Raw -Encoding UTF8
+          if ($toml -notmatch '(?ms)\[workspace\.package\].*?^\s*version\s*=\s*"([^"]+)"') {
+            throw 'Could not read [workspace.package].version from Cargo.toml'
+          }
+          $version = $Matches[1].Trim()
+          $isTag = '${{ github.ref_type }}' -eq 'tag'
+
+          if ($isTag) {
+            $tagVersion = '${{ github.ref_name }}'.TrimStart('v')
+            if ($tagVersion -ne $version) {
+              throw "Tag ${{ github.ref_name }} does not match Cargo.toml version $version"
+            }
+
+            # Release notes come from the matching CHANGELOG section; refuse to publish without them.
+            $changelog = Get-Content -LiteralPath 'CHANGELOG.md' -Raw -Encoding UTF8
+            $pattern = '(?ms)^## ' + [regex]::Escape($version) + '\b[^\r\n]*\r?\n(.*?)(?=^## |\z)'
+            if ($changelog -notmatch $pattern -or [string]::IsNullOrWhiteSpace($Matches[1])) {
+              throw "CHANGELOG.md has no non-empty '## $version' section"
+            }
+            $notes = Join-Path $env:RUNNER_TEMP 'release-notes.md'
+            Set-Content -LiteralPath $notes -Value $Matches[1].Trim() -Encoding UTF8
+            "notes=$notes" >> $env:GITHUB_OUTPUT
+          }
+
+          # Reproducible archive timestamps: pin SOURCE_DATE_EPOCH to the release commit time.
+          $epoch = (git log -1 --format=%ct).Trim()
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($epoch)) { throw 'Could not read the commit timestamp' }
+          "SOURCE_DATE_EPOCH=$epoch" >> $env:GITHUB_ENV
+
+          $prerelease = if ($version.Contains('-')) { 'true' } else { 'false' }
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "prerelease=$prerelease" >> $env:GITHUB_OUTPUT
+          Write-Host "Version: $version (tag build: $isTag, prerelease: $prerelease, SOURCE_DATE_EPOCH: $epoch)"
+
+      - name: Install pinned Rust toolchain
+        shell: pwsh
+        run: |
+          rustup show active-toolchain
+          if ($LASTEXITCODE -ne 0) { rustup toolchain install }
+          rustc --version
+          cargo --version
+
+      - name: Cache Cargo registry
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-windows
+          cache-targets: false
+
+      - name: Ensure NSIS is installed
+        shell: pwsh
+        run: |
+          $nsisDir = 'C:\Program Files (x86)\NSIS'
+          if (-not (Get-Command makensis.exe -ErrorAction SilentlyContinue) -and -not (Test-Path $nsisDir)) {
+            choco install nsis -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          if (Test-Path $nsisDir) {
+            $nsisDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            $env:PATH = "$nsisDir;$env:PATH"
+          }
+          makensis.exe /VERSION
+
+      - name: Check third-party license notices are up to date
+        shell: pwsh
+        run: |
+          python scripts/third-party-licenses.py --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build installer and portable zip
+        shell: pwsh
+        run: |
+          ./scripts/build-nsis-installer.ps1 -Arch x64 -OutDir target\nsis -Version '${{ steps.meta.outputs.version }}'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: wt-wingman-${{ steps.meta.outputs.version }}-windows-x64
+          if-no-files-found: error
+          path: |
+            target/nsis/WT-Wingman-*-windows-x64-setup.exe
+            target/nsis/WT-Wingman-*-windows-x64-setup.exe.sha256
+            target/nsis/WT-Wingman-*-windows-x64-portable.zip
+            target/nsis/WT-Wingman-*-windows-x64-portable.zip.sha256
+            target/nsis/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = '${{ github.ref_name }}'
+          $files = @(Get-ChildItem -Path 'target\nsis' -File | Where-Object {
+            $_.Name -like 'WT-Wingman-*-windows-x64-setup.exe' -or
+            $_.Name -like 'WT-Wingman-*-windows-x64-setup.exe.sha256' -or
+            $_.Name -like 'WT-Wingman-*-windows-x64-portable.zip' -or
+            $_.Name -like 'WT-Wingman-*-windows-x64-portable.zip.sha256' -or
+            $_.Name -eq 'SHA256SUMS.txt'
+          } | Select-Object -ExpandProperty FullName)
+          if ($files.Count -lt 5) { throw "Expected installer, portable zip, their checksums and SHA256SUMS.txt; found $($files.Count) file(s)" }
+
+          $flags = @('--title', $tag, '--notes-file', '${{ steps.meta.outputs.notes }}')
+          if ('${{ steps.meta.outputs.prerelease }}' -eq 'true') { $flags += '--prerelease' } else { $flags += '--latest' }
+
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag @files --clobber
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            gh release edit $tag @flags
+          } else {
+            gh release create $tag @files --verify-tag @flags
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

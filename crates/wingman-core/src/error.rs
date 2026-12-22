@@ -15,6 +15,9 @@ pub enum CoreError {
     #[error("mod not found in library: {0}")]
     ModNotFound(String),
 
+    #[error("update error: {0}")]
+    Update(String),
+
     #[error("I/O error at {path}: {source}")]
     Io {
         path: PathBuf,

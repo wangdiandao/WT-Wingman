@@ -10,6 +10,7 @@ pub mod sight_canvas;
 pub mod sight_detail_sheet;
 pub mod skin_detail_sheet;
 pub mod sound_detail_sheet;
+pub mod update_dialog;
 
 use std::rc::Rc;
 

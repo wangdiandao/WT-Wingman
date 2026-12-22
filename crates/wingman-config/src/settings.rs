@@ -318,6 +318,12 @@ pub struct LocalMachineConfig {
     /// account UID under `Saves/<UID>/production/UserSights`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_sights_dir_override: Option<PathBuf>,
+    /// Whether WT-Wingman automatically checks GitHub Releases for updates on startup.
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    /// Release version tag explicitly skipped by the user (without leading `v`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped_update_version: Option<String>,
 }
 
 impl Default for LocalMachineConfig {
@@ -338,6 +344,8 @@ impl LocalMachineConfig {
             ui_density: UiDensity::default(),
             extra_user_sights_dirs: Vec::new(),
             user_sights_dir_override: None,
+            auto_check_updates: true,
+            skipped_update_version: None,
         }
     }
 
@@ -377,6 +385,12 @@ pub struct AppSettings {
     pub window_geometry: Option<WindowGeometry>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_user_sights_dirs: Vec<PathBuf>,
+    /// Whether WT-Wingman automatically checks GitHub Releases for updates on startup.
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    /// Release version tag explicitly skipped by the user (without leading `v`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped_update_version: Option<String>,
 }
 
 impl AppSettings {
@@ -394,6 +408,8 @@ impl AppSettings {
             ui_density: local.ui_density,
             window_geometry: local.window_geometry,
             extra_user_sights_dirs: local.extra_user_sights_dirs.clone(),
+            auto_check_updates: local.auto_check_updates,
+            skipped_update_version: local.skipped_update_version.clone(),
         }
     }
 
@@ -414,6 +430,8 @@ impl AppSettings {
         local.ui_density = self.ui_density;
         local.window_geometry = self.window_geometry;
         local.extra_user_sights_dirs = self.extra_user_sights_dirs.clone();
+        local.auto_check_updates = self.auto_check_updates;
+        local.skipped_update_version = self.skipped_update_version.clone();
         Ok(())
     }
 
@@ -429,4 +447,8 @@ const fn default_schema_version() -> u32 {
 
 const fn default_theme_seed() -> u32 {
     DEFAULT_THEME_SEED
+}
+
+const fn default_true() -> bool {
+    true
 }

@@ -11,7 +11,7 @@ pub mod paths;
 pub mod process;
 
 pub use error::SysError;
-pub use explorer::{open_path, reveal_in_file_explorer};
+pub use explorer::{launch_installer, open_path, open_url, reveal_in_file_explorer};
 pub use fs::{
     DeployedLinkMethod, LinkStrategy, atomic_write, atomic_write_str,
     can_create_directory_junction, create_directory_junction, create_file_symlink,

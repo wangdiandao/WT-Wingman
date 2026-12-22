@@ -34,7 +34,7 @@ pub use maintenance::{
 };
 pub use paths::{
     DATA_DIR_ENV, DEBUG_DATA_DIR_NAME, DEFAULT_DATA_DIR_NAME, DataPaths, backups_dir_for,
-    library_dir_for,
+    is_portable_install, library_dir_for,
 };
 pub use playset::{
     DeleteActiveFallback, Playset, VANILLA_DISPLAY_NAME_EN, VANILLA_DISPLAY_NAME_ZH,
