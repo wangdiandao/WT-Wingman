@@ -24,15 +24,15 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::{
     Anchor, AnyElement, App, AppContext as _, Context, Entity, Hsla, InteractiveElement,
     IntoElement, MouseButton, ParentElement, PathPromptOptions, Render, Role, ScrollHandle,
-    SharedString, StatefulInteractiveElement, Styled, Subscription, Task,
-    UniformListScrollHandle, Window, div, px, uniform_list,
+    SharedString, StatefulInteractiveElement, Styled, Subscription, Task, UniformListScrollHandle,
+    Window, div, px, uniform_list,
 };
 use gpui_material::theme::ColorRole;
 use gpui_material::{
-    Banner, Button, ButtonVariant, Checkbox, CheckboxState, Chip, ControlSize, Dialog,
-    DialogState, Divider, EmptyView, IconButton, Menu, MenuItem, MenuItemStyle, MenuSurfaceStyle,
-    Scrollbar, SemanticTone, Sheet, SheetEdge, SheetMode, SheetPlacement, SplitButton, Text,
-    TextField, TextFieldEvent, TextFieldState, Tooltip,
+    Banner, Button, ButtonVariant, Checkbox, CheckboxState, Chip, ControlSize, Dialog, DialogState,
+    Divider, EmptyView, IconButton, Menu, MenuItem, MenuItemStyle, MenuSurfaceStyle, Scrollbar,
+    SemanticTone, Sheet, SheetEdge, SheetMode, SheetPlacement, SplitButton, Text, TextField,
+    TextFieldEvent, TextFieldState, Tooltip,
 };
 use gpui_material_symbols::Symbol;
 use wingman_core::{
@@ -802,8 +802,7 @@ impl LocalizationView {
     fn refresh_inline_validation(&mut self, cx: &App) {
         if let Some((csv, key, lang, _)) = self.editing_cell.clone() {
             let val = self.inline_input.read(cx).value().to_string();
-            self.inline_validation_issues =
-                self.validate_entry_text(&csv, &key, &lang, &val, cx);
+            self.inline_validation_issues = self.validate_entry_text(&csv, &key, &lang, &val, cx);
         } else {
             self.inline_validation_issues.clear();
         }
@@ -821,12 +820,7 @@ impl LocalizationView {
         }
     }
 
-    fn open_detail_drawer(
-        &mut self,
-        row: LocRowView,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn open_detail_drawer(&mut self, row: LocRowView, window: &mut Window, cx: &mut Context<Self>) {
         self.editing_cell = None;
         self.inline_validation_issues.clear();
         let val = row.current_value.clone();
@@ -950,7 +944,11 @@ impl LocalizationView {
         cx.notify();
     }
 
-    fn confirm_copy_language_column(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    fn confirm_copy_language_column(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if self.copy_from_lang.is_empty()
             || self.copy_to_lang.is_empty()
             || self.copy_from_lang.eq_ignore_ascii_case(&self.copy_to_lang)
@@ -1865,6 +1863,7 @@ impl LocalizationView {
                             });
                         }),
                     )
+                    .child(more_menu)
                     .child(
                         SplitButton::new(
                             "loc-import-split",
@@ -1878,8 +1877,7 @@ impl LocalizationView {
                         .menu_anchor(Anchor::TopRight)
                         .leading_icon(symbol_icon(Symbol::UPLOAD))
                         .on_activate(move |window, cx| on_files_primary(window, cx)),
-                    )
-                    .child(more_menu),
+                    ),
             )
     }
 
@@ -2277,7 +2275,9 @@ impl LocalizationView {
                                     .child(
                                         div().flex_1().min_w_0().child(
                                             TextField::outlined(
-                                                SharedString::from(format!("loc-inline-input-{ix}")),
+                                                SharedString::from(format!(
+                                                    "loc-inline-input-{ix}"
+                                                )),
                                                 row.key.clone(),
                                                 &view.inline_input,
                                             )
@@ -2291,19 +2291,15 @@ impl LocalizationView {
                                             SharedString::from(format!(
                                                 "loc-inline-issue-tip-{ix}"
                                             )),
-                                            div()
-                                                .flex_shrink_0()
-                                                .flex()
-                                                .items_center()
-                                                .child(
-                                                    symbol_icon(if has_error {
-                                                        Symbol::ERROR
-                                                    } else {
-                                                        Symbol::WARNING
-                                                    })
-                                                    .size(px(16.))
-                                                    .color_override(warn_col),
-                                                ),
+                                            div().flex_shrink_0().flex().items_center().child(
+                                                symbol_icon(if has_error {
+                                                    Symbol::ERROR
+                                                } else {
+                                                    Symbol::WARNING
+                                                })
+                                                .size(px(16.))
+                                                .color_override(warn_col),
+                                            ),
                                             issue_tip,
                                         ))
                                     })
@@ -3614,10 +3610,8 @@ impl LocalizationView {
 
             if !self.detail_issues.is_empty() {
                 let mut issues_col = div().w_full().flex().flex_col().gap(px(6.)).child(
-                    Text::label_small(
-                        rust_i18n::t!("loc_editor.validation.title").into_owned(),
-                    )
-                    .color(ColorRole::Error),
+                    Text::label_small(rust_i18n::t!("loc_editor.validation.title").into_owned())
+                        .color(ColorRole::Error),
                 );
                 for (idx, issue) in self.detail_issues.iter().enumerate() {
                     let is_err = issue.severity == LocValidationSeverity::Error;
@@ -3638,12 +3632,9 @@ impl LocalizationView {
                             .items_center()
                             .gap(px(8.))
                             .child(symbol_icon(sym).size(px(16.)).color_override(fg))
-                            .child(
-                                div().flex_1().min_w_0().child(
-                                    Text::body_small(format_validation_issue(issue))
-                                        .color_override(fg),
-                                ),
-                            ),
+                            .child(div().flex_1().min_w_0().child(
+                                Text::body_small(format_validation_issue(issue)).color_override(fg),
+                            )),
                     );
                 }
                 content = content.child(issues_col);
@@ -3685,31 +3676,29 @@ impl LocalizationView {
             .items_center()
             .justify_between()
             .gap(px(8.))
-            .child(
-                div().flex().items_center().gap(px(6.)).when(
-                    is_modified && !is_read_only,
-                    |d| {
-                        let target = revert_target.clone();
-                        let w_rev = weak_revert.clone();
-                        d.child(
-                            Button::outlined(
-                                "loc-detail-revert-btn",
-                                rust_i18n::t!("loc_editor.reset_row_tip").into_owned(),
-                            )
-                            .size(ControlSize::Small)
-                            .leading_icon(symbol_icon(Symbol::UNDO))
-                            .on_activate(move |window, cx| {
-                                if let Some((csv, key, lang)) = target.clone() {
-                                    let _ = w_rev.update(cx, |v, cx| {
-                                        v.revert_single_entry(csv, key, lang, window, cx);
-                                        v.detail_sheet.update(cx, |s, cx| s.close(window, cx));
-                                    });
-                                }
-                            }),
+            .child(div().flex().items_center().gap(px(6.)).when(
+                is_modified && !is_read_only,
+                |d| {
+                    let target = revert_target.clone();
+                    let w_rev = weak_revert.clone();
+                    d.child(
+                        Button::outlined(
+                            "loc-detail-revert-btn",
+                            rust_i18n::t!("loc_editor.reset_row_tip").into_owned(),
                         )
-                    },
-                ),
-            )
+                        .size(ControlSize::Small)
+                        .leading_icon(symbol_icon(Symbol::UNDO))
+                        .on_activate(move |window, cx| {
+                            if let Some((csv, key, lang)) = target.clone() {
+                                let _ = w_rev.update(cx, |v, cx| {
+                                    v.revert_single_entry(csv, key, lang, window, cx);
+                                    v.detail_sheet.update(cx, |s, cx| s.close(window, cx));
+                                });
+                            }
+                        }),
+                    )
+                },
+            ))
             .child(
                 div()
                     .flex()
@@ -3783,14 +3772,16 @@ impl LocalizationView {
                 let l = lang.clone();
                 let w = weak.clone();
                 let is_sel = lang.eq_ignore_ascii_case(&self.copy_from_lang);
-                let mut item =
-                    MenuItem::new(SharedString::from(format!("loc-copy-from-{lang}")), lang.clone())
-                        .on_activate(move |_, cx| {
-                            let _ = w.update(cx, |v, cx| {
-                                v.copy_from_lang = l.clone();
-                                cx.notify();
-                            });
-                        });
+                let mut item = MenuItem::new(
+                    SharedString::from(format!("loc-copy-from-{lang}")),
+                    lang.clone(),
+                )
+                .on_activate(move |_, cx| {
+                    let _ = w.update(cx, |v, cx| {
+                        v.copy_from_lang = l.clone();
+                        cx.notify();
+                    });
+                });
                 if is_sel {
                     item = item.appearance(selected_style);
                 }
@@ -3804,14 +3795,16 @@ impl LocalizationView {
                 let l = lang.clone();
                 let w = weak.clone();
                 let is_sel = lang.eq_ignore_ascii_case(&self.copy_to_lang);
-                let mut item =
-                    MenuItem::new(SharedString::from(format!("loc-copy-to-{lang}")), lang.clone())
-                        .on_activate(move |_, cx| {
-                            let _ = w.update(cx, |v, cx| {
-                                v.copy_to_lang = l.clone();
-                                cx.notify();
-                            });
-                        });
+                let mut item = MenuItem::new(
+                    SharedString::from(format!("loc-copy-to-{lang}")),
+                    lang.clone(),
+                )
+                .on_activate(move |_, cx| {
+                    let _ = w.update(cx, |v, cx| {
+                        v.copy_to_lang = l.clone();
+                        cx.notify();
+                    });
+                });
                 if is_sel {
                     item = item.appearance(selected_style);
                 }

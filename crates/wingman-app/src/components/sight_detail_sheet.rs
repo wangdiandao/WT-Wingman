@@ -1384,7 +1384,11 @@ fn render_sight_params_section(
                 .flex()
                 .items_center()
                 .gap(px(8.))
-                .child(symbol_icon(Symbol::TUNE).size(px(18.)).color_override(muted))
+                .child(
+                    symbol_icon(Symbol::TUNE)
+                        .size(px(18.))
+                        .color_override(muted),
+                )
                 .child(
                     Text::title_small(
                         rust_i18n::t!("manage.sight_detail.params_title").into_owned(),
@@ -1576,9 +1580,11 @@ fn render_sight_params_section(
                                     .size(ControlSize::Small)
                                     .disabled(disabled)
                                     .loading(sess.saving)
-                                    .on_activate(move |window, cx| {
-                                        cb(blk_rel_owned.clone(), patch.clone(), window, cx);
-                                    }),
+                                    .on_activate(
+                                        move |window, cx| {
+                                            cb(blk_rel_owned.clone(), patch.clone(), window, cx);
+                                        },
+                                    ),
                                 )
                             }),
                     ),

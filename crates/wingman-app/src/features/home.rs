@@ -341,7 +341,8 @@ impl Render for HomeView {
         let on_settings = Rc::clone(&self.on_open_settings);
         let store_dismiss_notice = self.store.clone();
 
-        let (sound_flag, loc_flag, blk_exists, blk_readonly, blk_has_backup) = match &ov.config_blk {
+        let (sound_flag, loc_flag, blk_exists, blk_readonly, blk_has_backup) = match &ov.config_blk
+        {
             Some(status) => (
                 status.switches.enable_sound_mod.unwrap_or(false),
                 status.switches.test_localization.unwrap_or(false),
@@ -538,11 +539,13 @@ impl Render for HomeView {
                                     .leading_icon(symbol_icon(Symbol::PLAY_ARROW))
                                     .disabled(launch_disabled)
                                     .loading(self.launching_game)
-                                    .on_activate(move |window, cx| {
-                                        let _ = weak_launch.update(cx, |view, cx| {
-                                            view.run_launch_war_thunder(window, cx);
-                                        });
-                                    })
+                                    .on_activate(
+                                        move |window, cx| {
+                                            let _ = weak_launch.update(cx, |view, cx| {
+                                                view.run_launch_war_thunder(window, cx);
+                                            });
+                                        },
+                                    )
                                 })
                                 .child(playset_menu),
                         ),

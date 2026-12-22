@@ -7,7 +7,9 @@ use wingman_blk::{
     BlkKind, SightGeometry, classify_blk_bytes, decode_blk_bytes, ensure_sight_match_exp_class,
     parse_sight_geometry_from_bytes,
 };
-use wingman_config::{ModLibrary, SightRecord, SightScope, atomic_write_raw, validate_relative_path};
+use wingman_config::{
+    ModLibrary, SightRecord, SightScope, atomic_write_raw, validate_relative_path,
+};
 
 use crate::error::ModsError;
 
@@ -156,10 +158,9 @@ fn collect_sight_deployed_pairs(sight: &SightRecord) -> Vec<(String, String)> {
                 for parts in rel_parts {
                     if parts.len() >= 2 {
                         let target_dir = parts[0].clone();
-                        if selected_filter
-                            .as_ref()
-                            .is_some_and(|allowed| !allowed.contains(&target_dir.to_ascii_lowercase()))
-                        {
+                        if selected_filter.as_ref().is_some_and(|allowed| {
+                            !allowed.contains(&target_dir.to_ascii_lowercase())
+                        }) {
                             continue;
                         }
                         let blk_name = parts[1..].join("/");
@@ -510,10 +511,18 @@ mod tests {
         fs::create_dir_all(s3_dir.join("ussr_t_80bvm")).unwrap();
 
         fs::write(s1_dir.join("reticle.blk"), "thousandth:t=\"ussr\"").unwrap();
-        fs::write(s2_dir.join("all_tanks/RETICLE.blk"), "thousandth:t=\"nato\"").unwrap();
+        fs::write(
+            s2_dir.join("all_tanks/RETICLE.blk"),
+            "thousandth:t=\"nato\"",
+        )
+        .unwrap();
         fs::write(s2_dir.join("ussr_t_80bvm/bvm.blk"), "thousandth:t=\"ussr\"").unwrap();
         fs::write(s3_dir.join("ussr_t_80bvm/bvm.blk"), "thousandth:t=\"real\"").unwrap();
-        fs::write(s3_dir.join("ussr_t_80bvm/unique.blk"), "thousandth:t=\"real\"").unwrap();
+        fs::write(
+            s3_dir.join("ussr_t_80bvm/unique.blk"),
+            "thousandth:t=\"real\"",
+        )
+        .unwrap();
 
         let mut lib = ModLibrary::default();
         lib.upsert_sight(make_sight(
@@ -589,8 +598,16 @@ mod tests {
         let s2_dir = tmp.path().join("sight-b");
         fs::create_dir_all(s1_dir.join("ussr_t_80bvm")).unwrap();
         fs::create_dir_all(s2_dir.join("ussr_t_80bvm")).unwrap();
-        fs::write(s1_dir.join("ussr_t_80bvm/sight.blk"), "thousandth:t=\"ussr\"").unwrap();
-        fs::write(s2_dir.join("ussr_t_80bvm/sight.blk"), "thousandth:t=\"nato\"").unwrap();
+        fs::write(
+            s1_dir.join("ussr_t_80bvm/sight.blk"),
+            "thousandth:t=\"ussr\"",
+        )
+        .unwrap();
+        fs::write(
+            s2_dir.join("ussr_t_80bvm/sight.blk"),
+            "thousandth:t=\"nato\"",
+        )
+        .unwrap();
 
         let mut lib = ModLibrary::default();
         lib.upsert_sight(make_sight(

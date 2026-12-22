@@ -429,9 +429,8 @@ fn render_body(
     // Category-specific metadata, quick-tweaks, and editors
     match &sess.kind {
         ResourceDetailKind::Hangar(h) => {
-            content = render_hangar_sections(
-                content, sess, h, is_locked, inputs, callbacks, window, cx,
-            );
+            content =
+                render_hangar_sections(content, sess, h, is_locked, inputs, callbacks, window, cx);
         }
         ResourceDetailKind::Mission(m) => {
             content = render_mission_sections(
@@ -842,10 +841,8 @@ fn render_mission_sections(
                                 row.child(
                                     Button::text(
                                         "resource-detail-replace-vehicle-btn",
-                                        rust_i18n::t!(
-                                            "manage.resource_detail.replace_vehicle_btn"
-                                        )
-                                        .into_owned(),
+                                        rust_i18n::t!("manage.resource_detail.replace_vehicle_btn")
+                                            .into_owned(),
                                     )
                                     .size(ControlSize::ExtraSmall)
                                     .disabled(sess.saving)
@@ -902,8 +899,7 @@ fn render_mission_sections(
                     for (veh_id, display_name) in candidates {
                         let on_replace = Rc::clone(&callbacks.on_replace_player_vehicle);
                         let vid_click = veh_id.clone();
-                        let row_id =
-                            SharedString::from(format!("mission-vehicle-option-{veh_id}"));
+                        let row_id = SharedString::from(format!("mission-vehicle-option-{veh_id}"));
                         dropdown = dropdown.child(
                             gpui_base::Button::new(row_id)
                                 .role(Role::Button)

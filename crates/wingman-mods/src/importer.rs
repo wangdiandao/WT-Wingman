@@ -1975,7 +1975,11 @@ cameraPlanes:p2 = 0.1, 1000.0
         );
         assert!(adopted.has_custom_content);
         assert_eq!(adopted.file_count, 3);
-        assert!(adopted.stored_path.starts_with(library_root.join("hangars")));
+        assert!(
+            adopted
+                .stored_path
+                .starts_with(library_root.join("hangars"))
+        );
         assert!(adopted.stored_path.join("island_hangar.blk").is_file());
         assert!(
             adopted
@@ -1991,10 +1995,17 @@ cameraPlanes:p2 = 0.1, 1000.0
         );
 
         // Game root files must remain completely untouched.
-        assert_eq!(fs::read_to_string(game_root.join("config.blk")).unwrap(), cfg);
+        assert_eq!(
+            fs::read_to_string(game_root.join("config.blk")).unwrap(),
+            cfg
+        );
         assert!(game_root.join("island_hangar.blk").is_file());
         assert!(game_root.join("island_hangar_mission.blk").is_file());
-        assert!(game_root.join("content/pkg_local/levels/island.bin").is_file());
+        assert!(
+            game_root
+                .join("content/pkg_local/levels/island.bin")
+                .is_file()
+        );
 
         // Idempotency: once registered in library, adopting again returns None.
         lib.upsert_hangar(adopted);
@@ -2027,7 +2038,11 @@ cameraPlanes:p2 = 0.1, 1000.0
         );
 
         // Path traversal attempt -> safely ignored (None)
-        fs::write(game_root.join("config.blk"), "hangarBlk:t=\"../escape.blk\"\n").unwrap();
+        fs::write(
+            game_root.join("config.blk"),
+            "hangarBlk:t=\"../escape.blk\"\n",
+        )
+        .unwrap();
         assert!(
             scan_and_adopt_hangar(&game_root, &library_root, &lib)
                 .unwrap()

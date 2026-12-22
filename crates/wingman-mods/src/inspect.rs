@@ -286,7 +286,12 @@ pub fn inspect_mission_record(
                 if info.loc_name.is_some() {
                     mission_loc_name_hint = info.loc_name;
                 }
-                check_mission_imports(&info.imports, primary_parent, &files_lower, &mut missing_set);
+                check_mission_imports(
+                    &info.imports,
+                    primary_parent,
+                    &files_lower,
+                    &mut missing_set,
+                );
             }
             if let Ok(decoded) = decode_blk_bytes(&bytes)
                 && let Ok(doc) = parse_blk(&decoded.text)
@@ -353,8 +358,7 @@ pub fn inspect_mission_record(
 
     Ok(MissionDetails {
         mission_blks: mission.mission_blks.clone(),
-        has_loc_csv: mission.has_loc_csv
-            || files.iter().any(|f| is_mission_usr_csv(f)),
+        has_loc_csv: mission.has_loc_csv || files.iter().any(|f| is_mission_usr_csv(f)),
         has_custom_content: mission.has_custom_content || has_content,
         files,
         content_overlaps,
@@ -692,7 +696,10 @@ cameraPlanes:p2 = 0.1, 1000.0
             details.custom_level_map.as_deref(),
             Some("content/pkg_local/levels/my_hangar_map.dds")
         );
-        assert_eq!(details.mission_blk.as_deref(), Some("my_hangar_mission.blk"));
+        assert_eq!(
+            details.mission_blk.as_deref(),
+            Some("my_hangar_mission.blk")
+        );
         assert_eq!(
             details.missing_assets,
             vec![
@@ -706,7 +713,11 @@ cameraPlanes:p2 = 0.1, 1000.0
         fs::create_dir_all(dir.join("content/pkg_local/levels")).unwrap();
         fs::write(dir.join("my_hangar_mission.blk"), "mission_settings {}").unwrap();
         fs::write(dir.join("content/pkg_local/levels/my_hangar.bin"), b"BIN").unwrap();
-        fs::write(dir.join("content/pkg_local/levels/my_hangar_map.dds"), b"DDS").unwrap();
+        fs::write(
+            dir.join("content/pkg_local/levels/my_hangar_map.dds"),
+            b"DDS",
+        )
+        .unwrap();
 
         let details_ok = inspect_hangar_record(&rec, &[]).unwrap();
         assert!(details_ok.missing_assets.is_empty());
@@ -784,7 +795,11 @@ units {}
         // Provide the missing content files and re-inspect.
         fs::create_dir_all(dir.join("content/pkg_local/levels")).unwrap();
         fs::create_dir_all(dir.join("content/pkg_local/missions")).unwrap();
-        fs::write(dir.join("content/pkg_local/levels/custom_arena.bin"), b"BIN").unwrap();
+        fs::write(
+            dir.join("content/pkg_local/levels/custom_arena.bin"),
+            b"BIN",
+        )
+        .unwrap();
         fs::write(
             dir.join("content/pkg_local/missions/shared_units.blk"),
             b"units {}",

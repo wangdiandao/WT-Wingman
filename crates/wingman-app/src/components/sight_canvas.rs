@@ -885,8 +885,11 @@ pub fn render_sight_canvas(
             let active = state.zoom_preset == preset;
             let on_zoom = on_state_change.clone();
             let btn_id = SharedString::from(format!("{prefix}-zoom-{}", preset.id_suffix()));
-            let tip = rust_i18n::t!("detail_ux.sight_canvas_zoom_preset", preset = preset.label())
-                .into_owned();
+            let tip = rust_i18n::t!(
+                "detail_ux.sight_canvas_zoom_preset",
+                preset = preset.label()
+            )
+            .into_owned();
             zoom_pill = zoom_pill.child(optics_text_pill_button(
                 btn_id,
                 preset.label().into(),
@@ -1899,8 +1902,8 @@ fn paint_rangefinder(
 
         if *budget > 0 {
             let rf_scale = rf.text_scale.unwrap_or(0.8).clamp(0.5, 2.0);
-            let font_size_px = (9.0 * geometry.font_size_mult.clamp(0.6, 2.0) * rf_scale)
-                .clamp(7.0, 15.0);
+            let font_size_px =
+                (9.0 * geometry.font_size_mult.clamp(0.6, 2.0) * rf_scale).clamp(7.0, 15.0);
             let label_anchor = point(anchor.x, bar_top - px(font_size_px * 0.75));
             if paint_canvas_text(
                 vp,
@@ -1924,8 +1927,8 @@ fn paint_rangefinder(
         let ally_anchor = vp.map_point(ally_offset, use_thousandth, false);
         if vp.contains_with_margin(ally_anchor, 16.0) {
             let ally_scale = rf.detect_ally_scale.unwrap_or(0.75).clamp(0.5, 2.0);
-            let font_size_px = (8.5 * geometry.font_size_mult.clamp(0.6, 2.0) * ally_scale)
-                .clamp(7.0, 14.0);
+            let font_size_px =
+                (8.5 * geometry.font_size_mult.clamp(0.6, 2.0) * ally_scale).clamp(7.0, 14.0);
             if paint_canvas_text(
                 vp,
                 "IFF",

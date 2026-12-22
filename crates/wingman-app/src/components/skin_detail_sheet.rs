@@ -918,10 +918,8 @@ fn render_skin_clone_picker(
         if candidates.is_empty() {
             results = results.child(
                 div().px(px(8.)).py(px(6.)).child(
-                    Text::body_medium(
-                        rust_i18n::t!("manage.skin_detail.clone_empty").into_owned(),
-                    )
-                    .color(ColorRole::OnSurfaceVariant),
+                    Text::body_medium(rust_i18n::t!("manage.skin_detail.clone_empty").into_owned())
+                        .color(ColorRole::OnSurfaceVariant),
                 ),
             );
         } else {
@@ -1025,7 +1023,9 @@ pub fn search_clone_target_vehicles(
     let trimmed = query.trim();
     if !trimmed.contains(char::is_whitespace)
         && !existing.contains(&trimmed.to_ascii_lowercase())
-        && !scored.iter().any(|(_, id, _)| id.eq_ignore_ascii_case(trimmed))
+        && !scored
+            .iter()
+            .any(|(_, id, _)| id.eq_ignore_ascii_case(trimmed))
     {
         scored.push((3, trimmed.to_owned(), trimmed.to_owned()));
     }

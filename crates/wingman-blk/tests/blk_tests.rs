@@ -677,7 +677,8 @@ fn patches_root_f32_color_bool_sight_and_hangar_params_losslessly() {
     let patched_f32 = patch_root_f32(sight_src, "fontSizeMult", 1.25).unwrap();
     assert!(patched_f32.contains("fontSizeMult:r = 1.25 // keep comment\r\n"));
 
-    let patched_color = patch_root_color(&patched_f32, "crosshairColor", [31, 239, 31, 255]).unwrap();
+    let patched_color =
+        patch_root_color(&patched_f32, "crosshairColor", [31, 239, 31, 255]).unwrap();
     assert!(patched_color.contains("crosshairColor:c = 31, 239, 31, 255\r\n"));
 
     let patched_bool = patch_root_bool(&patched_color, "drawCentralLineVert", false).unwrap();
@@ -1028,13 +1029,13 @@ fn wrap_zstd_raw_frame(payload: &[u8]) -> Vec<u8> {
 
 fn build_sample_modern_sight_payload(include_names: bool) -> (Vec<u8>, Vec<String>) {
     let names = vec![
-        "thousandth".to_owned(),      // 0
-        "crosshairColor".to_owned(),  // 1
-        "fontSizeMult".to_owned(),    // 2
-        "drawLines".to_owned(),       // 3
-        "line".to_owned(),            // 4
-        "move".to_owned(),            // 5
-        "ussr".to_owned(),            // 6
+        "thousandth".to_owned(),     // 0
+        "crosshairColor".to_owned(), // 1
+        "fontSizeMult".to_owned(),   // 2
+        "drawLines".to_owned(),      // 3
+        "line".to_owned(),           // 4
+        "move".to_owned(),           // 5
+        "ussr".to_owned(),           // 6
     ];
 
     let mut payload = Vec::new();
@@ -1114,7 +1115,8 @@ fn decodes_binary_fat_slim_bbf3_and_zstd_blk_transparently() {
     let (doc, meta) = parse_blk_bytes(&fat_bytes).expect("parse Fat binary blk");
     assert_eq!(meta.encoding, TextEncoding::Binary(BinaryBlkFormat::Fat));
     assert_eq!(
-        doc.get_property("thousandth").and_then(|p| p.value.as_str()),
+        doc.get_property("thousandth")
+            .and_then(|p| p.value.as_str()),
         Some("ussr")
     );
     assert!(matches!(
@@ -1197,7 +1199,10 @@ fn decodes_binary_fat_slim_bbf3_and_zstd_blk_transparently() {
 
     assert_eq!(detect_binary_blk(&bbf3), Some(BinaryBlkFormat::Bbf));
     let (bbf_doc, bbf_meta) = parse_blk_bytes(&bbf3).expect("parse BBF3");
-    assert_eq!(bbf_meta.encoding, TextEncoding::Binary(BinaryBlkFormat::Bbf));
+    assert_eq!(
+        bbf_meta.encoding,
+        TextEncoding::Binary(BinaryBlkFormat::Bbf)
+    );
     assert_eq!(
         bbf_doc.get_property("count").map(|p| &p.value),
         Some(&BlkValue::Int(42))

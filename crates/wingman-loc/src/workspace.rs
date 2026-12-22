@@ -2820,7 +2820,10 @@ mod tests {
         );
 
         // Same language is a no-op.
-        assert_eq!(ws.copy_language_column("Chinese", "chinese", false, "copy_batch"), 0);
+        assert_eq!(
+            ws.copy_language_column("Chinese", "chinese", false, "copy_batch"),
+            0
+        );
 
         // only_empty = true copies only `kill/air` and preserves existing `kill/ground` HChinese.
         let copied_empty = ws.copy_language_column("Chinese", "HChinese", true, "copy_zh_to_hzh");

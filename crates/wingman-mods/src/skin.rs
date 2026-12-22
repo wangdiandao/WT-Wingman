@@ -867,8 +867,11 @@ replace_tex{ from:t="d*"; to:t="small_no_mips.dds"; }
         )
         .unwrap();
 
-        let h0 = read_dds_header(&skin_dir.join("no_mips_zero.dds"), "no_mips_zero.dds".into())
-            .unwrap();
+        let h0 = read_dds_header(
+            &skin_dir.join("no_mips_zero.dds"),
+            "no_mips_zero.dds".into(),
+        )
+        .unwrap();
         assert_eq!(h0.mipmap_count, 0);
         let h1 =
             read_dds_header(&skin_dir.join("no_mips_one.dds"), "no_mips_one.dds".into()).unwrap();
@@ -967,7 +970,10 @@ replace_tex{ from:t="j_35d_n*"; to:t="wing_n.tga"; }
         let report = clean_skin_orphan_textures(&skin).unwrap();
         assert_eq!(report.removed_count, 2);
         assert_eq!(report.freed_bytes, expected_orphan_bytes);
-        assert_eq!(report.total_bytes, directory_total_bytes(&skin_dir).unwrap());
+        assert_eq!(
+            report.total_bytes,
+            directory_total_bytes(&skin_dir).unwrap()
+        );
 
         assert!(!skin_dir.join("unused_old.dds").exists());
         assert!(!skin_dir.join("backup").join("extra.tga").exists());

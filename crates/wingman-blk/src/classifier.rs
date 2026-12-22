@@ -662,14 +662,12 @@ fn try_classify_mission(doc: &BlkDocument) -> Option<MissionBlkInfo> {
         .and_then(|m| m.get_property_ci("locName"))
         .and_then(|p| p.value.as_str())
         .map(str::to_owned);
-    let player_unit_class = find_player_unit_blocks(doc)
-        .into_iter()
-        .find_map(|block| {
-            block
-                .get_property_ci("unit_class")
-                .and_then(|p| p.value.as_str())
-                .map(str::to_owned)
-        });
+    let player_unit_class = find_player_unit_blocks(doc).into_iter().find_map(|block| {
+        block
+            .get_property_ci("unit_class")
+            .and_then(|p| p.value.as_str())
+            .map(str::to_owned)
+    });
 
     let mut imports = Vec::new();
     for imports_block in doc.all_blocks_ci("imports") {
@@ -737,9 +735,7 @@ pub(crate) fn find_player_unit_blocks(doc: &BlkDocument) -> Vec<&BlkBlock> {
         let mut expanded = target_names.clone();
         for units_block in doc.all_blocks_ci("units") {
             for squad in units_block.all_blocks_ci("squad") {
-                let squad_name = squad
-                    .get_property_ci("name")
-                    .and_then(|p| p.value.as_str());
+                let squad_name = squad.get_property_ci("name").and_then(|p| p.value.as_str());
                 if let Some(sn) = squad_name
                     && target_names.iter().any(|t| t.eq_ignore_ascii_case(sn))
                 {

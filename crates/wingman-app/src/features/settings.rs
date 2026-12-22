@@ -92,7 +92,11 @@ impl SettingsView {
             (
                 s.core_handle(),
                 s.manage_playset_id().map(str::to_owned),
-                s.snapshot().settings.settings.extra_user_sights_dirs.clone(),
+                s.snapshot()
+                    .settings
+                    .settings
+                    .extra_user_sights_dirs
+                    .clone(),
             )
         };
         let target_key = target_dir.to_string_lossy().to_ascii_lowercase();
@@ -136,7 +140,10 @@ impl SettingsView {
         }
         let (core, default_dir) = {
             let s = self.store.read(cx);
-            (s.core_handle(), s.snapshot().settings.settings.backup_dir.clone())
+            (
+                s.core_handle(),
+                s.snapshot().settings.settings.backup_dir.clone(),
+            )
         };
         let rx = cx.prompt_for_new_path(&default_dir, Some("wt-wingman-backup.zip"));
         let on_toast = Rc::clone(&self.callbacks.on_toast);
@@ -247,7 +254,8 @@ impl SettingsView {
                     Ok(report) => {
                         let s = store.read(cx);
                         let next_locale = s.locale();
-                        let (mode, seed, density) = (s.theme_mode(), s.theme_seed(), s.ui_density());
+                        let (mode, seed, density) =
+                            (s.theme_mode(), s.theme_seed(), s.ui_density());
                         apply_locale(next_locale, cx);
                         set_material_theme(
                             build_theme_with(mode, window.appearance(), seed, density),
@@ -273,7 +281,10 @@ impl SettingsView {
         }
         let (core, default_dir) = {
             let s = self.store.read(cx);
-            (s.core_handle(), s.snapshot().settings.settings.backup_dir.clone())
+            (
+                s.core_handle(),
+                s.snapshot().settings.settings.backup_dir.clone(),
+            )
         };
         let rx = cx.prompt_for_new_path(&default_dir, Some("wt-wingman-diagnostics.zip"));
         let on_toast = Rc::clone(&self.callbacks.on_toast);

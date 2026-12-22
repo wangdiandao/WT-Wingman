@@ -83,7 +83,11 @@ fn skins_orphan_clean_clone_and_generic_blk_edit() {
     )
     .unwrap();
     fs::write(src_skin.join("f_16a_c.dds"), b"DDS_USED_DATA_1234").unwrap();
-    fs::write(src_skin.join("unused_orphan.dds"), b"DDS_ORPHAN_GARBAGE_99999").unwrap();
+    fs::write(
+        src_skin.join("unused_orphan.dds"),
+        b"DDS_ORPHAN_GARBAGE_99999",
+    )
+    .unwrap();
 
     let sniff = core.sniff_path(&src_skin).unwrap();
     let commit = core
@@ -150,7 +154,11 @@ fn skins_orphan_clean_clone_and_generic_blk_edit() {
         .join(folder_name)
         .join("f_16c_block_50.blk");
     assert!(deployed_blk.is_file());
-    assert!(fs::read_to_string(&deployed_blk).unwrap().contains("f_16c_c*"));
+    assert!(
+        fs::read_to_string(&deployed_blk)
+            .unwrap()
+            .contains("f_16c_c*")
+    );
 }
 
 #[test]
@@ -324,7 +332,10 @@ fn sights_extra_dirs_param_patch_and_conflict_projection() {
     // Sight conflicts projected into SightsSlice
     let snap = core.snapshot();
     assert_eq!(snap.sights.sight_conflicts.len(), 1);
-    assert_eq!(snap.sights.sight_conflicts[0].blk_name, "shared_reticle.blk");
+    assert_eq!(
+        snap.sights.sight_conflicts[0].blk_name,
+        "shared_reticle.blk"
+    );
 
     // Patch sight params and verify reconciliation updates both primary and extra UserSights dirs
     core.patch_sight_params(
@@ -445,7 +456,10 @@ fn hangars_missions_adopt_patch_and_inspect() {
     .unwrap();
     core.refresh_environment();
 
-    let adopted = core.adopt_existing_hangars().unwrap().expect("should adopt hangar");
+    let adopted = core
+        .adopt_existing_hangars()
+        .unwrap()
+        .expect("should adopt hangar");
     assert_eq!(adopted.entry_blk, "my_custom_hangar.blk");
 
     // Patch hangar params

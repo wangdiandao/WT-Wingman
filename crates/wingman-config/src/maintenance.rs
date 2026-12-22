@@ -331,10 +331,7 @@ pub fn import_config_backup_zip_with_options(
     // Phase 1: Validate every entry in the archive (Zip-Slip, size limits, schema) before writing anything.
     for idx in 0..archive.len() {
         let mut entry = archive.by_index(idx).map_err(|e| zip_err(zip_path, e))?;
-        let raw_name = entry
-            .name()
-            .map_err(|e| zip_err(zip_path, e))?
-            .into_owned();
+        let raw_name = entry.name().map_err(|e| zip_err(zip_path, e))?.into_owned();
 
         // Strict Zip-Slip check on both raw archive name and zip's enclosed_name().
         let clean_rel = sanitize_archive_entry_name(&raw_name)?;
@@ -728,8 +725,8 @@ pub fn export_diagnostics_zip(
     // 2. settings.toml (sanitized)
     let settings_path = data_paths.settings_file();
     if settings_path.is_file() {
-        let raw = fs::read_to_string(&settings_path)
-            .map_err(|e| ConfigError::io(&settings_path, e))?;
+        let raw =
+            fs::read_to_string(&settings_path).map_err(|e| ConfigError::io(&settings_path, e))?;
         let sanitized = redact_sensitive_text(&raw);
         entries.push(("settings.toml".to_owned(), sanitized.into_bytes()));
     }
@@ -840,10 +837,7 @@ pub fn export_diagnostics_zip(
 
 fn read_file_tail_utf8_lossy(path: &Path, max_bytes: usize) -> Result<String, ConfigError> {
     let mut file = File::open(path).map_err(|e| ConfigError::io(path, e))?;
-    let len = file
-        .metadata()
-        .map_err(|e| ConfigError::io(path, e))?
-        .len();
+    let len = file.metadata().map_err(|e| ConfigError::io(path, e))?.len();
     let mut buf = Vec::new();
     if len > max_bytes as u64 {
         use std::io::{Seek, SeekFrom};
@@ -952,7 +946,9 @@ mod tests {
         let parsed = parse_sha256sums(&sums_text);
         assert_eq!(parsed.len(), 3);
         assert_eq!(
-            parsed.get("wt-wingman-0.1.0-x86_64.zip").map(String::as_str),
+            parsed
+                .get("wt-wingman-0.1.0-x86_64.zip")
+                .map(String::as_str),
             Some(digest.as_str())
         );
         assert_eq!(
@@ -999,8 +995,16 @@ mod tests {
         let backup_zip = dir.path().join("backup.zip");
         let export_report = export_config_backup_zip(&src_paths, &backup_zip).unwrap();
         assert!(backup_zip.is_file());
-        assert!(export_report.exported_files.contains(&"settings.toml".to_owned()));
-        assert!(export_report.exported_files.contains(&"local.toml".to_owned()));
+        assert!(
+            export_report
+                .exported_files
+                .contains(&"settings.toml".to_owned())
+        );
+        assert!(
+            export_report
+                .exported_files
+                .contains(&"local.toml".to_owned())
+        );
         assert!(
             export_report
                 .exported_files
@@ -1019,8 +1023,16 @@ mod tests {
         .unwrap();
 
         let import_report = import_config_backup_zip(&backup_zip, &dst_paths).unwrap();
-        assert!(import_report.restored_files.contains(&"settings.toml".to_owned()));
-        assert!(import_report.restored_files.contains(&"local.toml".to_owned()));
+        assert!(
+            import_report
+                .restored_files
+                .contains(&"settings.toml".to_owned())
+        );
+        assert!(
+            import_report
+                .restored_files
+                .contains(&"local.toml".to_owned())
+        );
         assert_eq!(import_report.backup_files_created.len(), 1);
         assert!(backup_path_for(&dst_paths.settings_file()).is_file());
 
@@ -1028,7 +1040,10 @@ mod tests {
         let restored_cfg: SyncableConfig =
             toml::from_str(&fs::read_to_string(dst_paths.settings_file()).unwrap()).unwrap();
         assert_eq!(restored_cfg.language, Language::EnUs);
-        assert_eq!(restored_cfg.active_playset_id.as_deref(), Some(ps_id.as_str()));
+        assert_eq!(
+            restored_cfg.active_playset_id.as_deref(),
+            Some(ps_id.as_str())
+        );
 
         // Backup `.bak` preserves original pre-import settings (ZhCn).
         let bak_cfg: SyncableConfig = toml::from_str(
@@ -1051,7 +1066,11 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(!portable_report.exported_files.contains(&"local.toml".to_owned()));
+        assert!(
+            !portable_report
+                .exported_files
+                .contains(&"local.toml".to_owned())
+        );
     }
 
     #[test]
@@ -1073,7 +1092,11 @@ mod tests {
             // Put a valid settings.toml first to ensure two-phase validation writes nothing on failure.
             writer.start_file("settings.toml", opts).unwrap();
             writer
-                .write_all(toml::to_string_pretty(&SyncableConfig::default()).unwrap().as_bytes())
+                .write_all(
+                    toml::to_string_pretty(&SyncableConfig::default())
+                        .unwrap()
+                        .as_bytes(),
+                )
                 .unwrap();
             writer.start_file(evil_entry, opts).unwrap();
             writer.write_all(b"pwned").unwrap();
@@ -1176,7 +1199,10 @@ mod tests {
         };
 
         let local_txt = read_entry(&mut archive, "local.toml");
-        assert!(!local_txt.contains("Alice"), "local.toml leaked Alice: {local_txt}");
+        assert!(
+            !local_txt.contains("Alice"),
+            "local.toml leaked Alice: {local_txt}"
+        );
         assert!(
             !local_txt.contains("Bob Smith"),
             "local.toml leaked Bob Smith: {local_txt}"
@@ -1184,20 +1210,29 @@ mod tests {
         assert!(local_txt.contains(REDACTED_TOKEN));
 
         let ledger_txt = read_entry(&mut archive, "ledger_summary.json");
-        assert!(!ledger_txt.contains("Alice"), "ledger leaked Alice: {ledger_txt}");
+        assert!(
+            !ledger_txt.contains("Alice"),
+            "ledger leaked Alice: {ledger_txt}"
+        );
         assert!(ledger_txt.contains(REDACTED_TOKEN));
         assert!(ledger_txt.contains("\"total_entries\": 1"));
 
         let log_txt = read_entry(&mut archive, "logs/app.log");
         assert!(!log_txt.contains("Alice"), "log leaked Alice: {log_txt}");
-        assert!(!log_txt.contains("charlie"), "log leaked charlie: {log_txt}");
+        assert!(
+            !log_txt.contains("charlie"),
+            "log leaked charlie: {log_txt}"
+        );
         assert!(!log_txt.contains("Dana"), "log leaked Dana: {log_txt}");
         assert!(log_txt.contains(r"C:\Users\<REDACTED>\AppData"));
         assert!(log_txt.contains("/home/<REDACTED>/.local"));
         assert!(log_txt.contains("C:/Users/<REDACTED>/Documents"));
 
         let diag_txt = read_entry(&mut archive, "diagnostics.json");
-        assert!(!diag_txt.contains("Alice"), "diagnostics.json leaked Alice: {diag_txt}");
+        assert!(
+            !diag_txt.contains("Alice"),
+            "diagnostics.json leaked Alice: {diag_txt}"
+        );
         assert!(diag_txt.contains(REDACTED_TOKEN));
     }
 }

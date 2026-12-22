@@ -30,9 +30,9 @@ use gpui_material::{
 };
 use gpui_material_symbols::Symbol;
 use wingman_core::{
-    AppSnapshot, HangarParamPatch, HangarRecord, HangarViewItem, LocPackDiffPreview,
-    MissionRecord, MissionViewItem, ModKind, SightGeometry, SightRecord, SightScope, SightViewItem,
-    SkinViewItem, SoundDomainTag, SoundViewItem, classify_bank_domain,
+    AppSnapshot, HangarParamPatch, HangarRecord, HangarViewItem, LocPackDiffPreview, MissionRecord,
+    MissionViewItem, ModKind, SightGeometry, SightRecord, SightScope, SightViewItem, SkinViewItem,
+    SoundDomainTag, SoundViewItem, classify_bank_domain,
 };
 use wingman_editor::{EditorLanguage, EditorState, create_editor_state};
 
@@ -55,10 +55,15 @@ use crate::components::sight_canvas::{
     SightCanvasState, SightLightboxProps, render_sight_lightbox,
 };
 use crate::components::sight_detail_sheet::{
-    SightDetailCallbacks, SightDetailSession, SightPreviewMode, render_sight_detail_sheet,
+    SightDetailCallbacks, SightDetailExtensions, SightDetailSession, SightPreviewMode,
+    create_sight_blk_editor_state, patch_sight_params_on_core, read_sight_blk_text_on_core,
+    render_sight_detail_sheet_ext, save_sight_blk_text_on_core,
 };
 use crate::components::skin_detail_sheet::{
-    SkinDetailCallbacks, SkinDetailSession, render_skin_detail_sheet,
+    SkinDetailCallbacks, SkinDetailExtensions, SkinDetailSession,
+    clean_skin_orphan_textures_on_core, clone_skin_for_vehicle_on_core,
+    create_skin_blk_editor_state, read_skin_blk_text_on_core, render_skin_detail_sheet_ext,
+    save_skin_blk_text_on_core,
 };
 use crate::components::sound_detail_sheet::{
     SoundDetailCallbacks, SoundDetailSession, render_effective_banks_sheet,
@@ -75,11 +80,10 @@ use crate::store::{
     format_bytes, format_core_error, generate_skin_dds_preview_on_core, inspect_hangar_on_core,
     inspect_mission_on_core, inspect_sight_on_core, inspect_skin_on_core,
     load_sight_geometry_on_core, localized_vehicle_name, lock_and_run_for_manage,
-    mark_sound_verified_on_core,
-    patch_sight_match_exp_class_on_core, rename_mod_on_core, set_mod_favorite_on_core,
-    set_mod_preview_bytes_on_core, set_mod_preview_from_path_on_core, set_mod_source_url_on_core,
-    set_mod_tags_on_core, set_sound_bank_disabled_on_core, set_sound_domain_disabled_on_core,
-    update_sight_targets_on_core,
+    mark_sound_verified_on_core, patch_sight_match_exp_class_on_core, rename_mod_on_core,
+    set_mod_favorite_on_core, set_mod_preview_bytes_on_core, set_mod_preview_from_path_on_core,
+    set_mod_source_url_on_core, set_mod_tags_on_core, set_sound_bank_disabled_on_core,
+    set_sound_domain_disabled_on_core, update_sight_targets_on_core,
 };
 use crate::theme::{role_color, warning_dot_color};
 
@@ -536,11 +540,14 @@ pub struct ManageView {
     sight_detail_scroll: ScrollHandle,
     sight_detail_search_input: Entity<TextFieldState>,
     sight_detail_session: Option<SightDetailSession>,
+    sight_blk_editor: Option<Entity<EditorState>>,
 
     // Scoped floating Skin Detail SideSheet state
     skin_detail_sheet: Entity<DialogState>,
     skin_detail_scroll: ScrollHandle,
     skin_detail_session: Option<SkinDetailSession>,
+    skin_blk_editor: Option<Entity<EditorState>>,
+    skin_clone_search_input: Entity<TextFieldState>,
 
     // Scoped floating Sound Detail & Effective `.bank` Map SideSheets
     sound_detail_sheet: Entity<DialogState>,
@@ -581,6 +588,7 @@ impl ManageView {
         let sight_detail_sheet = cx.new(DialogState::new);
         let sight_detail_search_input = cx.new(|cx| TextFieldState::new(window, cx));
         let skin_detail_sheet = cx.new(DialogState::new);
+        let skin_clone_search_input = cx.new(|cx| TextFieldState::new(window, cx));
         let sound_detail_sheet = cx.new(DialogState::new);
         let sound_effective_sheet = cx.new(DialogState::new);
         let resource_detail_sheet = cx.new(DialogState::new);
@@ -645,6 +653,15 @@ impl ManageView {
             ),
             cx.subscribe_in(
                 &sight_detail_search_input,
+                window,
+                |_this, _, event: &TextFieldEvent, _, cx| {
+                    if matches!(event, TextFieldEvent::Change) {
+                        cx.notify();
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                &skin_clone_search_input,
                 window,
                 |_this, _, event: &TextFieldEvent, _, cx| {
                     if matches!(event, TextFieldEvent::Change) {
@@ -764,9 +781,12 @@ impl ManageView {
             sight_detail_scroll: ScrollHandle::new(),
             sight_detail_search_input,
             sight_detail_session: None,
+            sight_blk_editor: None,
             skin_detail_sheet,
             skin_detail_scroll: ScrollHandle::new(),
             skin_detail_session: None,
+            skin_blk_editor: None,
+            skin_clone_search_input,
             sound_detail_sheet,
             sound_detail_scroll: ScrollHandle::new(),
             sound_detail_session: None,
@@ -1112,6 +1132,8 @@ impl ManageView {
         self.skin_detail_session = None;
         self.sound_detail_session = None;
         self.resource_detail_session = None;
+        self.sight_blk_editor = None;
+        self.skin_blk_editor = None;
         self.resource_blk_editor = None;
         self.detail_url_editing = false;
         self.lightbox_preview = None;
@@ -2678,6 +2700,205 @@ impl ManageView {
         .detach();
     }
 
+    fn apply_sight_detail_params(
+        &mut self,
+        blk_rel: String,
+        patch: wingman_core::SightParamPatch,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(sess) = self.sight_detail_session.as_mut() else {
+            return;
+        };
+        if sess.saving || sess.blk_editor_saving {
+            return;
+        }
+        let sight_id = sess.sight_id.clone();
+        sess.saving = true;
+        cx.notify();
+
+        let core = self.store.read(cx).core_handle();
+        let manage_playset_id = self.store.read(cx).manage_playset_id().map(str::to_owned);
+        let store = self.store.clone();
+        let on_toast = Rc::clone(&self.callbacks.on_toast);
+        let sight_id_bg = sight_id.clone();
+        let blk_rel_bg = blk_rel.clone();
+
+        cx.spawn_in(window, async move |weak, cx| {
+            let (res, active_snap, manage_snap) = cx
+                .background_executor()
+                .spawn(async move {
+                    patch_sight_params_on_core(
+                        &core,
+                        manage_playset_id,
+                        &sight_id_bg,
+                        &blk_rel_bg,
+                        &patch,
+                    )
+                })
+                .await;
+
+            let _ = weak.update_in(cx, |view, window, cx| {
+                store.update(cx, |s, cx| s.apply_snapshots(active_snap, manage_snap, cx));
+                match res {
+                    Ok(()) => {
+                        view.sight_geometry_cache
+                            .remove(&(sight_id.clone(), blk_rel.clone()));
+                        if let Some(s) = view.sight_detail_session.as_mut() {
+                            s.saving = false;
+                            s.param_draft = None;
+                        }
+                        view.load_sight_geometry_async(sight_id, Some(blk_rel), window, cx);
+                        on_toast(
+                            rust_i18n::t!("manage.resource_detail.blk_saved_toast")
+                                .into_owned()
+                                .into(),
+                            window,
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        if let Some(s) = view.sight_detail_session.as_mut() {
+                            s.saving = false;
+                        }
+                        on_toast(format_core_error(&err).into(), window, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn open_sight_blk_editor(
+        &mut self,
+        blk_rel: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(sess) = self.sight_detail_session.as_mut() else {
+            return;
+        };
+        if sess.blk_editor_loading {
+            return;
+        }
+        let sight_id = sess.sight_id.clone();
+        sess.blk_editor_open = true;
+        sess.blk_editor_loading = true;
+        sess.blk_editor_error = None;
+        sess.blk_editor_rel = Some(blk_rel.clone());
+        cx.notify();
+
+        let core = self.store.read(cx).core_handle();
+        let blk_rel_bg = blk_rel.clone();
+
+        cx.spawn_in(window, async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { read_sight_blk_text_on_core(&core, &sight_id, &blk_rel_bg) })
+                .await;
+
+            let _ = weak.update_in(cx, |view, window, cx| {
+                match res {
+                    Ok(text) => {
+                        let editor = create_sight_blk_editor_state(text.clone(), false, window, cx);
+                        view.sight_blk_editor = Some(editor);
+                        if let Some(s) = view.sight_detail_session.as_mut() {
+                            s.blk_editor_loading = false;
+                            s.blk_editor_original = text;
+                            s.blk_editor_rel = Some(blk_rel);
+                            s.blk_editor_error = None;
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(s) = view.sight_detail_session.as_mut() {
+                            s.blk_editor_loading = false;
+                            s.blk_editor_error = Some(format_core_error(&err).into());
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn save_sight_blk_editor(
+        &mut self,
+        blk_rel: String,
+        content: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(sess) = self.sight_detail_session.as_mut() else {
+            return;
+        };
+        if sess.blk_editor_saving || sess.saving {
+            return;
+        }
+        let sight_id = sess.sight_id.clone();
+        sess.blk_editor_saving = true;
+        sess.blk_editor_error = None;
+        cx.notify();
+
+        let core = self.store.read(cx).core_handle();
+        let manage_playset_id = self.store.read(cx).manage_playset_id().map(str::to_owned);
+        let store = self.store.clone();
+        let on_toast = Rc::clone(&self.callbacks.on_toast);
+        let sight_id_bg = sight_id.clone();
+        let blk_rel_bg = blk_rel.clone();
+        let content_bg = content.clone();
+
+        cx.spawn_in(window, async move |weak, cx| {
+            let (res, active_snap, manage_snap) = cx
+                .background_executor()
+                .spawn(async move {
+                    save_sight_blk_text_on_core(
+                        &core,
+                        manage_playset_id,
+                        &sight_id_bg,
+                        &blk_rel_bg,
+                        &content_bg,
+                    )
+                })
+                .await;
+
+            let _ = weak.update_in(cx, |view, window, cx| {
+                store.update(cx, |s, cx| s.apply_snapshots(active_snap, manage_snap, cx));
+                match res {
+                    Ok(()) => {
+                        view.sight_geometry_cache
+                            .remove(&(sight_id.clone(), blk_rel.clone()));
+                        if let Some(s) = view.sight_detail_session.as_mut() {
+                            s.blk_editor_saving = false;
+                            s.blk_editor_original = content;
+                            s.blk_editor_error = None;
+                            s.param_draft = None;
+                        }
+                        view.load_sight_geometry_async(sight_id, Some(blk_rel), window, cx);
+                        on_toast(
+                            rust_i18n::t!("manage.resource_detail.blk_saved_toast")
+                                .into_owned()
+                                .into(),
+                            window,
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        let msg = format_core_error(&err);
+                        if let Some(s) = view.sight_detail_session.as_mut() {
+                            s.blk_editor_saving = false;
+                            s.blk_editor_error = Some(msg.clone().into());
+                        }
+                        on_toast(msg.into(), window, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn rename_sight_detail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let new_name = self.detail_rename_input.read(cx).value().trim().to_owned();
         if new_name.is_empty() {
@@ -2891,6 +3112,289 @@ impl ManageView {
                             window,
                             cx,
                         );
+                    }
+                    Err(err) => {
+                        if let Some(s) = view.skin_detail_session.as_mut() {
+                            s.saving = false;
+                        }
+                        on_toast(format_core_error(&err).into(), window, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn clean_skin_detail_orphans(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(sess) = self.skin_detail_session.as_mut() else {
+            return;
+        };
+        if sess.saving {
+            return;
+        }
+        let skin_id = sess.skin_id.clone();
+        sess.saving = true;
+        cx.notify();
+
+        let core = self.store.read(cx).core_handle();
+        let manage_playset_id = self.store.read(cx).manage_playset_id().map(str::to_owned);
+        let store = self.store.clone();
+        let on_toast = Rc::clone(&self.callbacks.on_toast);
+        let id_for_inspect = skin_id.clone();
+
+        cx.spawn_in(window, async move |weak, cx| {
+            let (res, active_snap, manage_snap, refreshed_details) = cx
+                .background_executor()
+                .spawn(async move {
+                    let (r, active_snap, manage_snap) =
+                        clean_skin_orphan_textures_on_core(&core, manage_playset_id, &skin_id);
+                    let details = if r.is_ok() {
+                        inspect_skin_on_core(&core, &id_for_inspect).ok()
+                    } else {
+                        None
+                    };
+                    (r, active_snap, manage_snap, details)
+                })
+                .await;
+
+            let _ = weak.update_in(cx, |view, window, cx| {
+                store.update(cx, |s, cx| s.apply_snapshots(active_snap, manage_snap, cx));
+                match res {
+                    Ok(report) => {
+                        if let Some(s) = view.skin_detail_session.as_mut() {
+                            s.saving = false;
+                            s.byte_size = report.total_bytes;
+                            if let Some(det) = refreshed_details {
+                                s.details = det;
+                            }
+                        }
+                        on_toast(
+                            rust_i18n::t!(
+                                "manage.skin_detail.orphan_banner",
+                                count = report.removed_count,
+                                size = format_bytes(report.freed_bytes)
+                            )
+                            .into_owned()
+                            .into(),
+                            window,
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        if let Some(s) = view.skin_detail_session.as_mut() {
+                            s.saving = false;
+                        }
+                        on_toast(format_core_error(&err).into(), window, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn open_skin_blk_editor(
+        &mut self,
+        blk_rel: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(sess) = self.skin_detail_session.as_mut() else {
+            return;
+        };
+        if sess.blk_editor_loading {
+            return;
+        }
+        let skin_id = sess.skin_id.clone();
+        sess.blk_editor_open = true;
+        sess.blk_editor_loading = true;
+        sess.blk_editor_error = None;
+        sess.blk_editor_rel = Some(blk_rel.clone());
+        cx.notify();
+
+        let core = self.store.read(cx).core_handle();
+        let blk_rel_bg = blk_rel.clone();
+
+        cx.spawn_in(window, async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { read_skin_blk_text_on_core(&core, &skin_id, &blk_rel_bg) })
+                .await;
+
+            let _ = weak.update_in(cx, |view, window, cx| {
+                match res {
+                    Ok(text) => {
+                        let editor = create_skin_blk_editor_state(text.clone(), false, window, cx);
+                        view.skin_blk_editor = Some(editor);
+                        if let Some(s) = view.skin_detail_session.as_mut() {
+                            s.blk_editor_loading = false;
+                            s.blk_editor_original = text;
+                            s.blk_editor_rel = Some(blk_rel);
+                            s.blk_editor_error = None;
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(s) = view.skin_detail_session.as_mut() {
+                            s.blk_editor_loading = false;
+                            s.blk_editor_error = Some(format_core_error(&err).into());
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn save_skin_blk_editor(
+        &mut self,
+        blk_rel: String,
+        content: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(sess) = self.skin_detail_session.as_mut() else {
+            return;
+        };
+        if sess.blk_editor_saving || sess.saving {
+            return;
+        }
+        let skin_id = sess.skin_id.clone();
+        sess.blk_editor_saving = true;
+        sess.blk_editor_error = None;
+        cx.notify();
+
+        let core = self.store.read(cx).core_handle();
+        let manage_playset_id = self.store.read(cx).manage_playset_id().map(str::to_owned);
+        let store = self.store.clone();
+        let on_toast = Rc::clone(&self.callbacks.on_toast);
+        let id_for_inspect = skin_id.clone();
+        let content_bg = content.clone();
+
+        cx.spawn_in(window, async move |weak, cx| {
+            let (res, active_snap, manage_snap, refreshed_details) = cx
+                .background_executor()
+                .spawn(async move {
+                    let (r, active_snap, manage_snap) = save_skin_blk_text_on_core(
+                        &core,
+                        manage_playset_id,
+                        &skin_id,
+                        &blk_rel,
+                        &content_bg,
+                    );
+                    let details = if r.is_ok() {
+                        inspect_skin_on_core(&core, &id_for_inspect).ok()
+                    } else {
+                        None
+                    };
+                    (r, active_snap, manage_snap, details)
+                })
+                .await;
+
+            let _ = weak.update_in(cx, |view, window, cx| {
+                store.update(cx, |s, cx| s.apply_snapshots(active_snap, manage_snap, cx));
+                match res {
+                    Ok(()) => {
+                        if let Some(s) = view.skin_detail_session.as_mut() {
+                            s.blk_editor_saving = false;
+                            s.blk_editor_original = content;
+                            s.blk_editor_error = None;
+                            if let Some(det) = refreshed_details {
+                                s.details = det;
+                            }
+                        }
+                        on_toast(
+                            rust_i18n::t!("manage.resource_detail.blk_saved_toast")
+                                .into_owned()
+                                .into(),
+                            window,
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        let msg = format_core_error(&err);
+                        if let Some(s) = view.skin_detail_session.as_mut() {
+                            s.blk_editor_saving = false;
+                            s.blk_editor_error = Some(msg.clone().into());
+                        }
+                        on_toast(msg.into(), window, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn clone_skin_detail_to_vehicle(
+        &mut self,
+        source_blk_rel: String,
+        target_vehicle_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(sess) = self.skin_detail_session.as_mut() else {
+            return;
+        };
+        if sess.saving {
+            return;
+        }
+        let skin_id = sess.skin_id.clone();
+        sess.saving = true;
+        cx.notify();
+
+        let core = self.store.read(cx).core_handle();
+        let manage_playset_id = self.store.read(cx).manage_playset_id().map(str::to_owned);
+        let store = self.store.clone();
+        let on_toast = Rc::clone(&self.callbacks.on_toast);
+        let id_for_inspect = skin_id.clone();
+        let id_for_lookup = skin_id.clone();
+
+        cx.spawn_in(window, async move |weak, cx| {
+            let (res, active_snap, manage_snap, refreshed_details) = cx
+                .background_executor()
+                .spawn(async move {
+                    let (r, active_snap, manage_snap) = clone_skin_for_vehicle_on_core(
+                        &core,
+                        manage_playset_id,
+                        &skin_id,
+                        &source_blk_rel,
+                        &target_vehicle_id,
+                    );
+                    let details = if r.is_ok() {
+                        inspect_skin_on_core(&core, &id_for_inspect).ok()
+                    } else {
+                        None
+                    };
+                    (r, active_snap, manage_snap, details)
+                })
+                .await;
+
+            let _ = weak.update_in(cx, |view, window, cx| {
+                let updated_names = manage_snap
+                    .skins
+                    .items
+                    .iter()
+                    .find(|i| i.record.id == id_for_lookup)
+                    .map(|i| (i.vehicle_display_names.clone(), i.record.byte_size));
+                store.update(cx, |s, cx| s.apply_snapshots(active_snap, manage_snap, cx));
+                match res {
+                    Ok(new_blk_name) => {
+                        view.skin_clone_search_input
+                            .update(cx, |tf, cx| tf.set_value("", window, cx));
+                        if let Some(s) = view.skin_detail_session.as_mut() {
+                            s.saving = false;
+                            s.clone_picker_open = false;
+                            if let Some((names, byte_size)) = updated_names {
+                                s.vehicle_display_names = names;
+                                s.byte_size = byte_size;
+                            }
+                            if let Some(det) = refreshed_details {
+                                s.details = det;
+                            }
+                        }
+                        on_toast(new_blk_name.into(), window, cx);
                     }
                     Err(err) => {
                         if let Some(s) = view.skin_detail_session.as_mut() {
@@ -3241,7 +3745,12 @@ impl ManageView {
     }
 
     fn patch_hangar_params_detail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let near_raw = self.hangar_dof_near_input.read(cx).value().trim().to_owned();
+        let near_raw = self
+            .hangar_dof_near_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_owned();
         let far_raw = self.hangar_dof_far_input.read(cx).value().trim().to_owned();
         let env_raw = self.hangar_env_input.read(cx).value().trim().to_owned();
         let weather_raw = self.hangar_weather_input.read(cx).value().trim().to_owned();
@@ -6890,6 +7399,7 @@ impl Render for ManageView {
                 Rc::new(move |window, cx| {
                     let _ = weak.update(cx, |view, cx| {
                         view.sight_detail_session = None;
+                        view.sight_blk_editor = None;
                         view.detail_url_editing = false;
                         view.lightbox_preview = None;
                         view.sight_reticle_lightbox_open = false;
@@ -6910,6 +7420,7 @@ impl Render for ManageView {
                             .is_some_and(|s| !s.saving && !s.renaming)
                         {
                             view.sight_detail_session = None;
+                            view.sight_blk_editor = None;
                             view.detail_url_editing = false;
                             view.lightbox_preview = None;
                             view.sight_reticle_lightbox_open = false;
@@ -6922,7 +7433,74 @@ impl Render for ManageView {
             },
         };
 
-        let sight_detail_sheet = render_sight_detail_sheet(
+        let sight_detail_ext = SightDetailExtensions {
+            sight_conflicts: &snap.sights.sight_conflicts,
+            blk_editor_state: self.sight_blk_editor.as_ref(),
+            on_toggle_params_expanded: Some({
+                let weak = weak_detail.clone();
+                Rc::new(move |_, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        if let Some(sess) = view.sight_detail_session.as_mut() {
+                            sess.params_expanded = !sess.params_expanded;
+                            if sess.params_expanded && sess.param_draft.is_none() {
+                                sess.sync_param_draft_from_geometry();
+                            }
+                            cx.notify();
+                        }
+                    });
+                })
+            }),
+            on_update_param_draft: Some({
+                let weak = weak_detail.clone();
+                Rc::new(move |draft, _, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        if let Some(sess) = view.sight_detail_session.as_mut() {
+                            sess.param_draft = Some(draft);
+                            cx.notify();
+                        }
+                    });
+                })
+            }),
+            on_apply_sight_params: Some({
+                let weak = weak_detail.clone();
+                Rc::new(move |blk_rel, patch, window, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        view.apply_sight_detail_params(blk_rel, patch, window, cx);
+                    });
+                })
+            }),
+            on_open_blk_editor: Some({
+                let weak = weak_detail.clone();
+                Rc::new(move |blk_rel, window, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        view.open_sight_blk_editor(blk_rel, window, cx);
+                    });
+                })
+            }),
+            on_save_blk_editor: Some({
+                let weak = weak_detail.clone();
+                Rc::new(move |blk_rel, content, window, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        view.save_sight_blk_editor(blk_rel, content, window, cx);
+                    });
+                })
+            }),
+            on_close_blk_editor: Some({
+                let weak = weak_detail.clone();
+                Rc::new(move |_, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        view.sight_blk_editor = None;
+                        if let Some(sess) = view.sight_detail_session.as_mut() {
+                            sess.blk_editor_open = false;
+                            sess.blk_editor_error = None;
+                        }
+                        cx.notify();
+                    });
+                })
+            }),
+        };
+
+        let sight_detail_sheet = render_sight_detail_sheet_ext(
             &self.sight_detail_sheet,
             self.sight_detail_session.as_ref(),
             sight_meta_state.as_ref(),
@@ -6934,6 +7512,7 @@ impl Render for ManageView {
             &self.detail_url_input,
             &self.sight_detail_scroll,
             sight_detail_callbacks,
+            sight_detail_ext,
             window,
             cx,
         );
@@ -6996,6 +7575,7 @@ impl Render for ManageView {
                 Rc::new(move |window, cx| {
                     let _ = weak.update(cx, |view, cx| {
                         view.skin_detail_session = None;
+                        view.skin_blk_editor = None;
                         view.detail_url_editing = false;
                         view.lightbox_preview = None;
                         view.skin_detail_sheet
@@ -7014,6 +7594,7 @@ impl Render for ManageView {
                             .is_some_and(|s| !s.saving && !s.renaming)
                         {
                             view.skin_detail_session = None;
+                            view.skin_blk_editor = None;
                             view.detail_url_editing = false;
                             view.lightbox_preview = None;
                             cx.notify();
@@ -7022,7 +7603,77 @@ impl Render for ManageView {
                 })
             },
         };
-        let skin_detail_sheet = render_skin_detail_sheet(
+        let skin_detail_ext = SkinDetailExtensions {
+            vehicle_names: Some(ov.vehicle_names.as_ref()),
+            blk_editor_state: self.skin_blk_editor.as_ref(),
+            clone_search_input: Some(&self.skin_clone_search_input),
+            on_clean_orphan_textures: Some({
+                let weak = weak_detail.clone();
+                Rc::new(move |window, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        view.clean_skin_detail_orphans(window, cx);
+                    });
+                })
+            }),
+            on_open_blk_editor: Some({
+                let weak = weak_detail.clone();
+                Rc::new(move |blk_rel, window, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        view.open_skin_blk_editor(blk_rel, window, cx);
+                    });
+                })
+            }),
+            on_save_blk_editor: Some({
+                let weak = weak_detail.clone();
+                Rc::new(move |blk_rel, content, window, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        view.save_skin_blk_editor(blk_rel, content, window, cx);
+                    });
+                })
+            }),
+            on_close_blk_editor: Some({
+                let weak = weak_detail.clone();
+                Rc::new(move |_, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        view.skin_blk_editor = None;
+                        if let Some(sess) = view.skin_detail_session.as_mut() {
+                            sess.blk_editor_open = false;
+                            sess.blk_editor_error = None;
+                        }
+                        cx.notify();
+                    });
+                })
+            }),
+            on_toggle_clone_picker: Some({
+                let weak = weak_detail.clone();
+                Rc::new(move |window, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        if let Some(sess) = view.skin_detail_session.as_mut() {
+                            sess.clone_picker_open = !sess.clone_picker_open;
+                            if !sess.clone_picker_open {
+                                view.skin_clone_search_input
+                                    .update(cx, |tf, cx| tf.set_value("", window, cx));
+                            }
+                            cx.notify();
+                        }
+                    });
+                })
+            }),
+            on_clone_to_vehicle: Some({
+                let weak = weak_detail.clone();
+                Rc::new(move |source_blk_rel, target_vehicle_id, window, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        view.clone_skin_detail_to_vehicle(
+                            source_blk_rel,
+                            target_vehicle_id,
+                            window,
+                            cx,
+                        );
+                    });
+                })
+            }),
+        };
+        let skin_detail_sheet = render_skin_detail_sheet_ext(
             &self.skin_detail_sheet,
             self.skin_detail_session.as_ref(),
             skin_meta_state.as_ref(),
@@ -7032,6 +7683,7 @@ impl Render for ManageView {
             &self.detail_url_input,
             &self.skin_detail_scroll,
             skin_detail_callbacks,
+            skin_detail_ext,
             window,
             cx,
         );

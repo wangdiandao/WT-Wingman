@@ -198,7 +198,10 @@ impl LocalizationBlk {
                     continue;
                 }
                 let is_custom = rel.contains('/') || !is_official_lang_csv_name(rel);
-                if is_custom && !lang_dir.join(rel).is_file() && checked_missing_custom.insert(norm_lower) {
+                if is_custom
+                    && !lang_dir.join(rel).is_file()
+                    && checked_missing_custom.insert(norm_lower)
+                {
                     diag.missing_custom_csvs.push(rel.to_string());
                 }
             }
@@ -208,8 +211,7 @@ impl LocalizationBlk {
             let mut reported_custom: BTreeSet<String> = BTreeSet::new();
             for rel in self.custom_overlay_entries() {
                 let norm_lower = normalize_blk_lang_entry(&rel).to_ascii_lowercase();
-                if !seen_loc_table_full.contains(&norm_lower)
-                    && reported_custom.insert(norm_lower)
+                if !seen_loc_table_full.contains(&norm_lower) && reported_custom.insert(norm_lower)
                 {
                     diag.custom_missing_from_loc_table_full.push(rel);
                 }
@@ -515,8 +517,16 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let lang = dir.path();
         fs::create_dir_all(lang.join("custom_pack")).unwrap();
-        fs::write(lang.join("menu.csv"), "<ID|readonly|noverify>;<Chinese>\r\n").unwrap();
-        fs::write(lang.join("units.csv"), "<ID|readonly|noverify>;<Chinese>\r\n").unwrap();
+        fs::write(
+            lang.join("menu.csv"),
+            "<ID|readonly|noverify>;<Chinese>\r\n",
+        )
+        .unwrap();
+        fs::write(
+            lang.join("units.csv"),
+            "<ID|readonly|noverify>;<Chinese>\r\n",
+        )
+        .unwrap();
         fs::write(
             lang.join("custom_pack/mod_units.csv"),
             "<ID|readonly|noverify>;<Chinese>\r\n",
@@ -534,7 +544,10 @@ mod tests {
                         }\r\n";
         let blk = LocalizationBlk::parse(blk_text).unwrap();
         let diag = blk.diagnose_tables(lang);
-        assert!(diag.is_healthy(), "expected healthy diagnostics, got {diag:?}");
+        assert!(
+            diag.is_healthy(),
+            "expected healthy diagnostics, got {diag:?}"
+        );
         assert!(diag.has_loc_table_full);
         assert_eq!(diag.loc_table_count, 3);
         assert_eq!(diag.loc_table_full_count, 2);
@@ -545,7 +558,11 @@ mod tests {
     fn diagnose_tables_detects_missing_custom_csvs_mismatches_duplicates_and_unsafe_paths() {
         let dir = TempDir::new().unwrap();
         let lang = dir.path();
-        fs::write(lang.join("menu.csv"), "<ID|readonly|noverify>;<Chinese>\r\n").unwrap();
+        fs::write(
+            lang.join("menu.csv"),
+            "<ID|readonly|noverify>;<Chinese>\r\n",
+        )
+        .unwrap();
 
         let blk_text = "locTable{\r\n\
                           file:t=\"%lang/menu.csv\"\r\n\
@@ -564,7 +581,10 @@ mod tests {
             diag.missing_custom_csvs,
             vec!["custom/missing_a.csv", "custom/only_full.csv"]
         );
-        assert_eq!(diag.only_in_loc_table_full, vec!["%lang/custom/only_full.csv", "%lang/custom/only_full.csv"]);
+        assert_eq!(
+            diag.only_in_loc_table_full,
+            vec!["%lang/custom/only_full.csv", "%lang/custom/only_full.csv"]
+        );
         assert_eq!(
             diag.custom_missing_from_loc_table_full,
             vec!["custom/missing_a.csv", "../escape.csv"]

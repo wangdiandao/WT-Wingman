@@ -180,7 +180,8 @@ mod tests {
         );
         ws.toggle_favorite("menu.csv", "kill/air");
 
-        let report = export_workspace_as_paradigm_a_dir(&ws, "My Custom Pack!", dir.path()).unwrap();
+        let report =
+            export_workspace_as_paradigm_a_dir(&ws, "My Custom Pack!", dir.path()).unwrap();
         assert_eq!(report.pack_dir_name, "My_Custom_Pack");
         assert_eq!(report.written_csv_paths.len(), 2);
         assert_eq!(report.blk_entries.len(), 2);
@@ -198,7 +199,10 @@ mod tests {
             ]
         );
         let diag = blk.diagnose_tables(&dir.path().join("lang"));
-        assert!(diag.is_healthy(), "expected healthy blk diagnostics, got {diag:?}");
+        assert!(
+            diag.is_healthy(),
+            "expected healthy blk diagnostics, got {diag:?}"
+        );
 
         // Exported CSV preserves \t, literal \\t, and U+200B verbatim and contains no private metadata.
         let menu_csv = dir

@@ -8,8 +8,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use wingman_blk::{
     HangarParamPatch, SightGeometry, SightParamPatch, decode_blk_bytes,
-    extract_vehicle_id_from_skin_filename, parse_blk, patch_hangar_params as blk_patch_hangar_params,
-    patch_mission_player_unit, patch_sight_params as blk_patch_sight_params,
+    extract_vehicle_id_from_skin_filename, parse_blk,
+    patch_hangar_params as blk_patch_hangar_params, patch_mission_player_unit,
+    patch_sight_params as blk_patch_sight_params,
 };
 use wingman_config::{
     BackupExportOptions, BackupExportReport, BackupImportReport, ConfigStore, DataPaths,
@@ -38,10 +39,10 @@ use wingman_mods::{
     ImportReport, ImportVariant, ImportedMod, MissionDetails, ModKind, ReconcileOptions,
     ReconcileReport, SavedPreview, SightDetails, SightPatchReport, SkinDetails, SkinFixReport,
     SkinOrphanCleanReport, SniffOutcome, SniffResult, SniffWarning, SurfaceMask,
-    clean_skin_orphan_textures as mods_clean_skin_orphan_textures, classify_bank_domain,
-    classify_bank_locales, clone_skin_blk_for_vehicle, compute_sight_conflicts,
-    compute_skin_dds_summary, compute_sound_conflicts, expand_paired_bank_names,
-    extract_loc_pack_for_diff, extract_loc_pack_for_diff_from_extracted,
+    classify_bank_domain, classify_bank_locales,
+    clean_skin_orphan_textures as mods_clean_skin_orphan_textures, clone_skin_blk_for_vehicle,
+    compute_sight_conflicts, compute_skin_dds_summary, compute_sound_conflicts,
+    expand_paired_bank_names, extract_loc_pack_for_diff, extract_loc_pack_for_diff_from_extracted,
     fix_skin_extension_mismatches, generate_skin_dds_preview as mods_generate_skin_dds_preview,
     has_masterbank, import_from_extracted, import_from_path, inspect_game_fmod_version,
     inspect_hangar_record, inspect_mission_record, inspect_sight_record, inspect_skin_record,
@@ -1320,8 +1321,11 @@ impl<P: ProcessChecker> WingmanCore<P> {
             self.ensure_game_not_running()?;
         }
 
-        let new_blk_path =
-            clone_skin_blk_for_vehicle(&skin_snapshot.stored_path, source_blk_rel, target_vehicle_id)?;
+        let new_blk_path = clone_skin_blk_for_vehicle(
+            &skin_snapshot.stored_path,
+            source_blk_rel,
+            target_vehicle_id,
+        )?;
         let new_blk_name = new_blk_path
             .file_name()
             .and_then(|n| n.to_str())
@@ -3202,9 +3206,7 @@ impl<P: ProcessChecker> WingmanCore<P> {
         let target_id = match playset_id {
             Some(id) => {
                 if self.store.syncable.get_playset(id).is_none() {
-                    return Err(
-                        wingman_config::ConfigError::PlaysetNotFound(id.to_string()).into(),
-                    );
+                    return Err(wingman_config::ConfigError::PlaysetNotFound(id.to_string()).into());
                 }
                 id.to_owned()
             }
@@ -3216,7 +3218,8 @@ impl<P: ProcessChecker> WingmanCore<P> {
                 .ok_or(CoreError::NoActivePlayset)?,
         };
 
-        let is_active = self.store.syncable.active_playset_id.as_deref() == Some(target_id.as_str());
+        let is_active =
+            self.store.syncable.active_playset_id.as_deref() == Some(target_id.as_str());
         if is_active {
             self.ensure_game_not_running()?;
         }
@@ -3236,11 +3239,8 @@ impl<P: ProcessChecker> WingmanCore<P> {
         self.loc_workspace_bytes.insert(target_id, bytes);
 
         if is_active {
-            let _ = self.reconcile_if_game_configured_scoped(
-                SurfaceMask::LANG,
-                None,
-                DomainMask::LOC,
-            )?;
+            let _ =
+                self.reconcile_if_game_configured_scoped(SurfaceMask::LANG, None, DomainMask::LOC)?;
         } else {
             self.rebuild_snapshot_domains(DomainMask::LOC | DomainMask::OVERVIEW);
         }
@@ -4051,7 +4051,11 @@ impl<P: ProcessChecker> WingmanCore<P> {
 
         let info = DiagnosticsInfo {
             app_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
-            os_info: Some(format!("{} {}", std::env::consts::OS, std::env::consts::ARCH)),
+            os_info: Some(format!(
+                "{} {}",
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            )),
             game_version: self.cached_game_version.clone(),
             install_source,
             extra,

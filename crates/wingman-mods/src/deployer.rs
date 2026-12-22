@@ -681,30 +681,29 @@ pub fn reconcile_playset<P: ProcessChecker>(
     // Cache `is_same_volume` and `can_create_directory_junction` per `(mod_id, sights_root)` so
     // multi-thousand-file packs perform at most ONE Win32 volume query per mod/root.
     let mut volume_cache: HashMap<(String, Option<PathBuf>), bool> = HashMap::new();
-    let mut resolve_same_volume =
-        |mod_id: &str,
-         src_path: &Path,
-         surface: ManagedSurface,
-         sights_root: Option<&Path>|
-         -> bool {
-            if link_strategy == LinkStrategy::AlwaysCopy {
-                return false;
-            }
-            let is_sights = surface == ManagedSurface::UserSights;
-            let root_key = if is_sights {
-                Some(sights_root.unwrap_or(&effective_sights_dir).to_path_buf())
-            } else {
-                None
-            };
-            let cache_key = (mod_id.to_string(), root_key.clone());
-            if let Some(&cached) = volume_cache.get(&cache_key) {
-                return cached;
-            }
-            let dst_anchor = root_key.as_deref().unwrap_or_else(|| game_paths.root());
-            let same = is_same_volume(src_path, dst_anchor).unwrap_or(false);
-            volume_cache.insert(cache_key, same);
-            same
+    let mut resolve_same_volume = |mod_id: &str,
+                                   src_path: &Path,
+                                   surface: ManagedSurface,
+                                   sights_root: Option<&Path>|
+     -> bool {
+        if link_strategy == LinkStrategy::AlwaysCopy {
+            return false;
+        }
+        let is_sights = surface == ManagedSurface::UserSights;
+        let root_key = if is_sights {
+            Some(sights_root.unwrap_or(&effective_sights_dir).to_path_buf())
+        } else {
+            None
         };
+        let cache_key = (mod_id.to_string(), root_key.clone());
+        if let Some(&cached) = volume_cache.get(&cache_key) {
+            return cached;
+        }
+        let dst_anchor = root_key.as_deref().unwrap_or_else(|| game_paths.root());
+        let same = is_same_volume(src_path, dst_anchor).unwrap_or(false);
+        volume_cache.insert(cache_key, same);
+        same
+    };
 
     // 6a. Deploy directory entries (skins, exclusive sight target subdirs, content-free missions).
     // Uses cross-volume local NTFS directory junctions whenever `can_create_directory_junction`
@@ -785,10 +784,7 @@ pub fn reconcile_playset<P: ProcessChecker>(
                 task.sights_root.as_deref(),
             );
             let is_sights = task.surface == ManagedSurface::UserSights;
-            let task_sights_root = task
-                .sights_root
-                .as_deref()
-                .unwrap_or(&effective_sights_dir);
+            let task_sights_root = task.sights_root.as_deref().unwrap_or(&effective_sights_dir);
 
             let allow_file_symlink = if link_strategy == LinkStrategy::AutoHardlink && !same_vol {
                 if is_sights {
@@ -1018,11 +1014,7 @@ pub fn reconcile_playset<P: ProcessChecker>(
                     removed_paths.push(entry.relative_path.clone());
                 }
                 if let Some(parent) = full_path.parent() {
-                    lang_prune.insert((
-                        parent.to_path_buf(),
-                        ManagedSurface::Lang,
-                        resolved_root,
-                    ));
+                    lang_prune.insert((parent.to_path_buf(), ManagedSurface::Lang, resolved_root));
                 }
             }
             prune_empty_parents_batch(&lang_prune, game_paths, &effective_sights_dir);
@@ -1163,16 +1155,12 @@ fn can_keep_entry(
         return false;
     }
     if desired.surface == ManagedSurface::UserSights {
-        let is_tagged_extra = existing
-            .relative_path
-            .components()
-            .next()
-            .is_some_and(|c| {
-                c.as_os_str()
-                    .to_string_lossy()
-                    .to_ascii_lowercase()
-                    .starts_with("usersights@")
-            });
+        let is_tagged_extra = existing.relative_path.components().next().is_some_and(|c| {
+            c.as_os_str()
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .starts_with("usersights@")
+        });
         if !is_tagged_extra && !same_sights_dir {
             return false;
         }

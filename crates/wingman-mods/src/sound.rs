@@ -290,12 +290,8 @@ pub fn inspect_fmod_bank_header_bytes(bytes: &[u8]) -> Option<FmodBankHeaderInfo
             break;
         };
         let chunk_id = &chunk_hdr[0..4];
-        let chunk_size = u32::from_le_bytes([
-            chunk_hdr[4],
-            chunk_hdr[5],
-            chunk_hdr[6],
-            chunk_hdr[7],
-        ]) as usize;
+        let chunk_size =
+            u32::from_le_bytes([chunk_hdr[4], chunk_hdr[5], chunk_hdr[6], chunk_hdr[7]]) as usize;
         let data_start = offset + 8;
 
         if chunk_id == b"FMT " {
@@ -400,12 +396,8 @@ pub fn inspect_fmod_bank_header(path: &Path) -> Option<FmodBankHeaderInfo> {
         pos = pos.saturating_add(8);
 
         let chunk_id = &chunk_hdr[0..4];
-        let chunk_size = u32::from_le_bytes([
-            chunk_hdr[4],
-            chunk_hdr[5],
-            chunk_hdr[6],
-            chunk_hdr[7],
-        ]);
+        let chunk_size =
+            u32::from_le_bytes([chunk_hdr[4], chunk_hdr[5], chunk_hdr[6], chunk_hdr[7]]);
 
         if chunk_id == b"FMT " {
             let to_read = (chunk_size as usize).min(8);
@@ -695,9 +687,8 @@ pub fn compute_sound_conflicts(
         } else if let Some(disabled_map) = disabled_by_mod.get(&slot.winner.winner_mod_id)
             && let Some(disabled_partner_name) = disabled_map.get(&partner_key)
         {
-            mismatch_map
-                .entry(canonical_key)
-                .or_insert_with(|| if is_assets_slot {
+            mismatch_map.entry(canonical_key).or_insert_with(|| {
+                if is_assets_slot {
                     BankPairMismatch {
                         bank_name: disabled_partner_name.clone(),
                         assets_bank_name: slot.winner.bank_name.clone(),
@@ -719,7 +710,8 @@ pub fn compute_sound_conflicts(
                         kind: BankPairMismatchKind::PartnerDisabledInSameMod,
                         domain_tag: slot.winner.domain_tag.clone(),
                     }
-                });
+                }
+            });
         }
     }
 
@@ -987,11 +979,8 @@ mod tests {
 
         // 1. Cross-mod split: mod-a wins `_crew_dialogs_ground_zh.bank`, mod-b wins
         //    `_crew_dialogs_ground_zh.assets.bank`. `tanks_weapons` pair is intact in mod-a.
-        let graph = compute_sound_conflicts(
-            &["mod-a".into(), "mod-b".into()],
-            &lib,
-            &BTreeMap::new(),
-        );
+        let graph =
+            compute_sound_conflicts(&["mod-a".into(), "mod-b".into()], &lib, &BTreeMap::new());
         assert_eq!(graph.pair_mismatches.len(), 1);
         let m = &graph.pair_mismatches[0];
         assert_eq!(m.kind, BankPairMismatchKind::SplitAcrossMods);

@@ -77,9 +77,10 @@ fn decode_binary_blk_inner(
     if bytes.starts_with(MAGIC_BBZ) {
         // Legacy compressed BBz; if the payload happens to be a raw Zstd frame, attempt unwrap.
         if bytes.len() > 4 && bytes[4..].starts_with(MAGIC_ZSTD) {
-            let unwrapped = unwrap_zstd_raw_frame(&bytes[4..]).map_err(|_| BlkError::BinaryFile {
-                format: BinaryBlkFormat::Bbz,
-            })?;
+            let unwrapped =
+                unwrap_zstd_raw_frame(&bytes[4..]).map_err(|_| BlkError::BinaryFile {
+                    format: BinaryBlkFormat::Bbz,
+                })?;
             return decode_unwrapped_payload(&unwrapped, external_names, wrapper_depth + 1)
                 .map_err(|_| BlkError::BinaryFile {
                     format: BinaryBlkFormat::Bbz,
@@ -103,11 +104,11 @@ fn decode_binary_blk_inner(
 
     match bytes[0] {
         // Dagor Fat uncompressed
-        0x01 => decode_modern_blk(&bytes[1..], true, external_names).map_err(|_| {
-            BlkError::BinaryFile {
+        0x01 => {
+            decode_modern_blk(&bytes[1..], true, external_names).map_err(|_| BlkError::BinaryFile {
                 format: BinaryBlkFormat::Fat,
-            }
-        }),
+            })
+        }
         // Dagor Fat Zstd-framed
         0x02 => {
             let unwrapped =
@@ -130,10 +131,8 @@ fn decode_binary_blk_inner(
                 unwrap_zstd_raw_frame(&bytes[1..]).map_err(|_| BlkError::BinaryFile {
                     format: BinaryBlkFormat::Slim,
                 })?;
-            decode_modern_blk(&unwrapped, false, external_names).map_err(|_| {
-                BlkError::BinaryFile {
-                    format: BinaryBlkFormat::Slim,
-                }
+            decode_modern_blk(&unwrapped, false, external_names).map_err(|_| BlkError::BinaryFile {
+                format: BinaryBlkFormat::Slim,
             })
         }
         // Dagor Slim Zstd with external dictionary (unsupported without dict + FSE decoder)
@@ -536,12 +535,18 @@ fn read_bbf3_block_items(
     Ok(items)
 }
 
-fn read_bbf3_param_value(cur: &mut Cursor<'_>, param_type: u8) -> Result<(BlkValueType, BlkValue), ()> {
+fn read_bbf3_param_value(
+    cur: &mut Cursor<'_>,
+    param_type: u8,
+) -> Result<(BlkValueType, BlkValue), ()> {
     match param_type {
         TYPE_STRING => {
             let len = cur.read_u16_le()? as usize;
             let raw = cur.read_bytes(len)?;
-            Ok((BlkValueType::Text, BlkValue::Text(decode_bytes_to_string(raw))))
+            Ok((
+                BlkValueType::Text,
+                BlkValue::Text(decode_bytes_to_string(raw)),
+            ))
         }
         TYPE_INT => {
             let v = cur.read_u32_le()? as i32;
@@ -652,7 +657,10 @@ fn decode_param_value(
             BlkValue::Real(f64::from(f32::from_bits(raw_val))),
         )),
         TYPE_BOOL => Ok((BlkValueType::Bool, BlkValue::Bool(raw_val != 0))),
-        TYPE_E3DCOLOR => Ok((BlkValueType::Color, BlkValue::Color(e3dcolor_to_rgba(raw_val)))),
+        TYPE_E3DCOLOR => Ok((
+            BlkValueType::Color,
+            BlkValue::Color(e3dcolor_to_rgba(raw_val)),
+        )),
         TYPE_POINT2 => {
             let vals = read_f32_slice::<2>(complex_data, raw_val as usize)?;
             Ok((

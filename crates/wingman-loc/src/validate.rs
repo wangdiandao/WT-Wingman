@@ -155,10 +155,7 @@ fn is_valid_color_value(val: &str) -> bool {
         return matches!(hex.len(), 3 | 6 | 8) && hex.bytes().all(|b| b.is_ascii_hexdigit());
     }
     if let Some(var) = val.strip_prefix('@') {
-        return !var.is_empty()
-            && var
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        return !var.is_empty() && var.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
     }
     false
 }
@@ -288,10 +285,7 @@ mod tests {
 
     #[test]
     fn detects_unclosed_stray_and_invalid_color_tags() {
-        let issues = validate_loc_entry(
-            "Hit",
-            "<color=#ff0000>Hit <color=#zzzzzz>bad</color>",
-        );
+        let issues = validate_loc_entry("Hit", "<color=#ff0000>Hit <color=#zzzzzz>bad</color>");
         assert!(issues.iter().any(|i| matches!(
             &i.kind,
             LocValidationKind::InvalidColorFormat { raw } if raw == "#zzzzzz"
