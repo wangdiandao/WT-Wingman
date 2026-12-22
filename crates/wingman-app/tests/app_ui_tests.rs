@@ -6240,3 +6240,86 @@ fn manage_vertical_cards_favorite_sight_stacked_lightbox_and_optimistic_sound_sw
     })
     .unwrap();
 }
+
+#[gpui::test]
+fn busy_progress_overlay_does_not_shift_shell_layout(cx: &mut TestAppContext) {
+    let _locale_guard = lock_locale();
+    let temp = TempDir::new().unwrap();
+    let paths = DataPaths::from_root(temp.path().join("WT-Wingman-Data"));
+    let initial_store = open_idle_store(paths);
+
+    let store = cx.update(|cx| {
+        gpui_material::init(build_theme(WindowAppearance::Light), cx);
+        apply_locale(AppLocale::ZhCn, cx);
+        cx.new(|_| initial_store)
+    });
+
+    let store_for_window = store.clone();
+    let (handle, _) = cx.open_material_window(
+        WindowOptions {
+            window_bounds: Some(gpui::WindowBounds::Windowed(Bounds::new(
+                point(px(0.), px(0.)),
+                size(px(1200.), px(800.)),
+            ))),
+            ..WindowOptions::default()
+        },
+        move |window, cx| cx.new(|cx| AppShell::new(store_for_window, window, cx)),
+    );
+
+    let (title_bar_bounds, sidebar_item_before, hero_before) = cx
+        .update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("wingman-busy-progress").is_none());
+            (
+                window.find("wingman-title-bar").bounds(),
+                window.find("sidebar-item-home").bounds(),
+                window.find("home-hero-card").bounds(),
+            )
+        })
+        .unwrap();
+
+    // Activate busy state (as Scan & Adopt / Import does) and verify zero layout shift.
+    cx.update(|cx| {
+        store.update(cx, |s, cx| {
+            s.set_busy_message(Some("Scanning local surfaces…".to_owned()), cx);
+        });
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let progress_bounds = window.find("wingman-busy-progress").bounds();
+        let sidebar_item_during = window.find("sidebar-item-home").bounds();
+        let hero_during = window.find("home-hero-card").bounds();
+
+        assert_eq!(
+            sidebar_item_during, sidebar_item_before,
+            "Showing busy progress must not shift the sidebar"
+        );
+        assert_eq!(
+            hero_during, hero_before,
+            "Showing busy progress must not shift or shrink the main content"
+        );
+        assert_eq!(
+            progress_bounds.origin.y,
+            title_bar_bounds.bottom(),
+            "Busy progress overlay must anchor cleanly at the top edge below the title bar"
+        );
+    })
+    .unwrap();
+
+    // Clear busy state and verify layout stays identical and overlay disappears.
+    cx.update(|cx| {
+        store.update(cx, |s, cx| s.set_busy_message(None, cx));
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("wingman-busy-progress").is_none());
+        assert_eq!(
+            window.find("sidebar-item-home").bounds(),
+            sidebar_item_before
+        );
+        assert_eq!(window.find("home-hero-card").bounds(), hero_before);
+    })
+    .unwrap();
+}

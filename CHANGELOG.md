@@ -10,6 +10,7 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 ### Fixed
 
+- Fixed vertical UI layout shift when triggering `Scan & Adopt` or import operations by rendering the global indeterminate `LinearProgress` bar as an absolute top overlay below the title bar instead of inserting it into the main flex column.
 - Filtered out local adoption candidates whose content is already byte-for-byte present in the managed library during `Scan & Adopt` (recording them under skipped items as `AlreadyInLibrary`), so re-scanning after adopting no longer resurfaces already-adopted mods.
 
 ## 0.1.1 - 2026-12-22
