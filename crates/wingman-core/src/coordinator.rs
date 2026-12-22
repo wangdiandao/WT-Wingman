@@ -692,6 +692,30 @@ impl<P: ProcessChecker> WingmanCore<P> {
         Ok(())
     }
 
+    /// Toggles whether WT-Wingman automatically checks for updates on startup.
+    pub fn set_auto_check_updates(&mut self, enabled: bool) -> Result<(), CoreError> {
+        self.store.local.auto_check_updates = enabled;
+        self.store.save_local()?;
+        self.rebuild_snapshot_domains(DomainMask::SETTINGS);
+        Ok(())
+    }
+
+    /// Persists or clears the release version tag explicitly skipped by the user.
+    pub fn set_skipped_update_version(&mut self, version: Option<String>) -> Result<(), CoreError> {
+        self.store.local.skipped_update_version = version
+            .map(|v| crate::updater::strip_v_prefix(&v).to_owned())
+            .filter(|v| !v.is_empty());
+        self.store.save_local()?;
+        self.rebuild_snapshot_domains(DomainMask::SETTINGS);
+        Ok(())
+    }
+
+    /// Returns the directory where downloaded update installers are staged.
+    #[must_use]
+    pub fn updates_dir(&self) -> PathBuf {
+        self.store.paths().updates_dir()
+    }
+
     /// Persists main window geometry.
     pub fn set_window_geometry(
         &mut self,

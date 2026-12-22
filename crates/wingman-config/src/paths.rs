@@ -59,6 +59,10 @@ impl DataPaths {
 
     /// Resolves the default data directory using the current executable directory
     /// and the `WT_WINGMAN_DATA_DIR` environment variable.
+    ///
+    /// When installed in a read-only system directory (such as `C:\Program Files\WT-Wingman`),
+    /// falls back to the per-user local application data directory (`%LOCALAPPDATA%\WT-Wingman\data`
+    /// on Windows, or `%LOCALAPPDATA%\WT-Wingman\WT-Wingman-dev\data` in debug builds).
     pub fn resolve_default(cli_override: Option<&Path>) -> Self {
         let exe_dir = std::env::current_exe()
             .ok()
@@ -66,12 +70,28 @@ impl DataPaths {
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_else(|| PathBuf::from("."));
         let env_val = std::env::var(DATA_DIR_ENV).ok();
-        Self::resolve_with_exe_dir(
+        let candidate = Self::resolve_with_exe_dir(
             &exe_dir,
             cli_override,
             env_val.as_deref(),
             cfg!(debug_assertions),
-        )
+        );
+        // Explicit overrides and portable mode always win verbatim.
+        if cli_override.is_some()
+            || env_val.as_deref().is_some_and(|v| !v.trim().is_empty())
+            || exe_dir.join(".portable").exists()
+        {
+            return candidate;
+        }
+        // If the default directory next to the executable is writable, keep using it;
+        // otherwise (e.g. NSIS install under Program Files), fall back to user-local AppData.
+        if is_dir_or_parent_writable(candidate.root()) {
+            return candidate;
+        }
+        if let Some(fallback) = default_user_local_data_dir(cfg!(debug_assertions)) {
+            return Self::from_root(fallback);
+        }
+        candidate
     }
 
     /// Returns the default `backup_dir` under the current application install directory.
@@ -189,6 +209,11 @@ impl DataPaths {
         self.root.join("logs")
     }
 
+    /// Downloaded installer staging directory (`<root>/updates`).
+    pub fn updates_dir(&self) -> PathBuf {
+        self.root.join("updates")
+    }
+
     /// Managed preview images directory (`<root>/previews`), strictly outside `<WT_ROOT>`.
     pub fn previews_dir(&self) -> PathBuf {
         self.root.join("previews")
@@ -229,4 +254,79 @@ pub fn library_dir_for(backup_dir: &Path) -> PathBuf {
 /// Computes the `backups/` subdirectory for a user-customized `backup_dir`.
 pub fn backups_dir_for(backup_dir: &Path) -> PathBuf {
     backup_dir.join("backups")
+}
+
+/// Returns `true` when WT-Wingman is running as a portable installation (an empty `.portable`
+/// marker file exists next to the running executable).
+pub fn is_portable_install() -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|dir| dir.join(".portable").exists()))
+        .unwrap_or(false)
+}
+
+fn is_dir_or_parent_writable(dir: &Path) -> bool {
+    if std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let probe = dir.join(format!(".wt-wingman-probe-{}", std::process::id()));
+    match std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn default_user_local_data_dir(debug_isolation: bool) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("LOCALAPPDATA")
+            .filter(|v| !v.is_empty())
+            .map(|base| {
+                let root = PathBuf::from(base).join("WT-Wingman");
+                if debug_isolation {
+                    root.join(DEBUG_DATA_DIR_NAME).join("data")
+                } else {
+                    root.join("data")
+                }
+            })
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var_os("HOME").filter(|v| !v.is_empty()).map(|h| {
+            let root = PathBuf::from(h)
+                .join("Library")
+                .join("Application Support")
+                .join("WT-Wingman");
+            if debug_isolation {
+                root.join(DEBUG_DATA_DIR_NAME).join("data")
+            } else {
+                root.join("data")
+            }
+        })
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        let base = std::env::var_os("XDG_DATA_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(|h| PathBuf::from(h).join(".local").join("share"))
+            })?;
+        let root = base.join("wt-wingman");
+        Some(if debug_isolation {
+            root.join(DEBUG_DATA_DIR_NAME).join("data")
+        } else {
+            root.join("data")
+        })
+    }
 }

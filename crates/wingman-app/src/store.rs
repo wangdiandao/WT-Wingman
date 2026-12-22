@@ -6,6 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use gpui::Context;
@@ -14,7 +15,8 @@ use wingman_core::{
     DetectedInstallation, HangarDetails, Language, MissionDetails, MissionRecord, ModKind, Playset,
     ReconcileReport, SavedPreview, SightDetails, SightGeometry, SightPatchReport, SightRecord,
     SightScope, SkinDetails, SkinFixReport, SkinRecord, SniffResult, SoundDomainTag,
-    SoundModRecord, StoreNotice, ThemeMode, UiDensity, WingmanCore,
+    SoundModRecord, StoreNotice, ThemeMode, UiDensity, UpdateProgress, UpdateRuntimeState,
+    UpdateStage, WingmanCore,
 };
 use wingman_sys::{ProcessChecker, SystemProcessChecker};
 
@@ -153,6 +155,9 @@ pub struct AppStore {
     manage_snapshot: AppSnapshot,
     startup_notices: Vec<StoreNotice>,
     busy_message: Option<String>,
+    update_state: UpdateRuntimeState,
+    update_download_cancel: Option<Arc<AtomicBool>>,
+    auto_update_prompted_version: Option<String>,
 }
 
 impl AppStore {
@@ -202,6 +207,9 @@ impl AppStore {
             manage_snapshot,
             startup_notices,
             busy_message: None,
+            update_state: UpdateRuntimeState::default(),
+            update_download_cancel: None,
+            auto_update_prompted_version: None,
         })
     }
 
@@ -521,6 +529,91 @@ impl AppStore {
         };
         self.apply_snapshot(snap, cx);
         Ok(())
+    }
+
+    /// Toggles whether WT-Wingman automatically checks for updates on startup.
+    pub fn set_auto_check_updates(
+        &mut self,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) -> StoreResult<()> {
+        let snap = {
+            let mut guard = self.core.lock().expect("WingmanCore mutex poisoned");
+            guard.set_auto_check_updates(enabled).map_err(Box::new)?;
+            guard.snapshot()
+        };
+        self.apply_snapshot(snap, cx);
+        Ok(())
+    }
+
+    /// Persists or clears the release version tag explicitly skipped by the user.
+    pub fn set_skipped_update_version(
+        &mut self,
+        version: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> StoreResult<()> {
+        let snap = {
+            let mut guard = self.core.lock().expect("WingmanCore mutex poisoned");
+            guard
+                .set_skipped_update_version(version)
+                .map_err(Box::new)?;
+            guard.snapshot()
+        };
+        self.apply_snapshot(snap, cx);
+        Ok(())
+    }
+
+    /// Returns the directory where downloaded update installers are staged.
+    #[must_use]
+    pub fn updates_dir(&self) -> PathBuf {
+        let guard = self.core.lock().expect("WingmanCore mutex poisoned");
+        guard.updates_dir()
+    }
+
+    /// Returns the current in-app updater runtime state.
+    #[must_use]
+    pub fn update_state(&self) -> &UpdateRuntimeState {
+        &self.update_state
+    }
+
+    /// Replaces the in-app updater runtime state and notifies observers.
+    pub fn set_update_state(&mut self, state: UpdateRuntimeState, cx: &mut Context<Self>) {
+        self.update_state = state;
+        cx.notify();
+    }
+
+    /// Updates streaming installer download progress if currently in [`UpdateStage::Downloading`].
+    pub fn update_download_progress(&mut self, progress: UpdateProgress, cx: &mut Context<Self>) {
+        if matches!(self.update_state.stage, UpdateStage::Downloading { .. }) {
+            self.update_state.stage = UpdateStage::Downloading {
+                downloaded_bytes: progress.downloaded_bytes,
+                total_bytes: progress.total_bytes,
+            };
+            cx.notify();
+        }
+    }
+
+    /// Stores the active download cancellation flag.
+    pub fn set_update_download_cancel(&mut self, token: Option<Arc<AtomicBool>>) {
+        self.update_download_cancel = token;
+    }
+
+    /// Signals cancellation to an in-flight installer download, if any.
+    pub fn cancel_update_download(&mut self) {
+        if let Some(token) = self.update_download_cancel.take() {
+            token.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Returns the version tag already auto-prompted during this session, if any.
+    #[must_use]
+    pub fn auto_update_prompted_version(&self) -> Option<&str> {
+        self.auto_update_prompted_version.as_deref()
+    }
+
+    /// Records that `version` has already been auto-prompted in this session.
+    pub fn mark_auto_update_prompted(&mut self, version: String) {
+        self.auto_update_prompted_version = Some(version);
     }
 
     /// Persists the file deployment strategy synchronously and notifies observers.

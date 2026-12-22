@@ -51,6 +51,10 @@ pub enum SysError {
         /// Failure detail.
         message: String,
     },
+
+    /// Invalid URL or installer launch argument.
+    #[error("shell open error: {0}")]
+    ShellOpen(String),
 }
 
 impl SysError {

@@ -5,7 +5,9 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -26,8 +28,10 @@ use gpui_material::{
 };
 use gpui_material_symbols::Symbol;
 use wingman_core::{
-    CommitImportOptions, IncompleteReason, ModKind, RejectedReason, SniffOutcome, SniffResult,
-    UnsupportedKind,
+    CommitImportOptions, DEFAULT_GITHUB_RELEASES_PAGE, GitHubUpdateChecker, HttpUpdateDownloader,
+    IncompleteReason, ModKind, RejectedReason, SniffOutcome, SniffResult, UnsupportedKind,
+    UpdateChecker, UpdateDownloader, UpdateInstaller, UpdateRuntimeState, UpdateStage,
+    WindowsNsisInstaller,
 };
 
 use crate::components::adopt_sheet::{AdoptSession, AdoptSheetCallbacks, render_adopt_sheet};
@@ -37,6 +41,9 @@ use crate::components::import_sheet::{
 };
 use crate::components::playset_menu::PlaysetMenuActions;
 use crate::components::preview_pane::{PreviewLightboxProps, render_preview_lightbox};
+use crate::components::update_dialog::{
+    UpdateDialogCallbacks, render_update_dialog, should_auto_prompt_update,
+};
 use crate::features::home::HomeView;
 use crate::features::manage::{ManageCallbacks, ManageView, evict_mod_preview_assets};
 use crate::features::settings::{SettingsCallbacks, SettingsView};
@@ -148,6 +155,10 @@ pub struct AppShell {
     adopt_session: Option<AdoptSession>,
     adopt_scanning: bool,
 
+    // In-app Update Dialog state
+    update_dialog_state: Entity<DialogState>,
+    update_dialog_scroll: ScrollHandle,
+
     // Tracks whether the active GPUI drag is an OS ExternalPaths file drop (never internal DnD)
     dragging_external_paths: bool,
 
@@ -159,6 +170,7 @@ pub struct AppShell {
 
     _subscriptions: Vec<Subscription>,
     _game_status_poll_task: Task<()>,
+    _startup_update_check_task: Task<()>,
 }
 
 impl AppShell {
@@ -198,6 +210,7 @@ impl AppShell {
         let sight_scope_input = cx.new(|cx| TextFieldState::new(window, cx));
         let import_error_dialog = cx.new(DialogState::new);
         let adopt_sheet_state = cx.new(DialogState::new);
+        let update_dialog_state = cx.new(DialogState::new);
 
         let toast_host = snackbar.clone();
         let make_toast = move || {
@@ -426,6 +439,18 @@ impl AppShell {
                     let _ = weak.update(cx, |shell, cx| shell.prompt_backup_dir(window, cx));
                 })
             },
+            on_check_updates: {
+                let weak = weak_shell.clone();
+                Rc::new(move |window, cx| {
+                    let _ = weak.update(cx, |shell, cx| shell.check_for_updates(false, window, cx));
+                })
+            },
+            on_open_update_dialog: {
+                let weak = weak_shell.clone();
+                Rc::new(move |window, cx| {
+                    let _ = weak.update(cx, |shell, cx| shell.open_update_dialog(window, cx));
+                })
+            },
             on_toast: Rc::new(make_toast()),
         };
 
@@ -529,6 +554,24 @@ impl AppShell {
             }
         });
 
+        let auto_check_on_startup = !cfg!(test)
+            && !cfg!(feature = "test-support")
+            && store
+                .read(cx)
+                .snapshot()
+                .settings
+                .settings
+                .auto_check_updates;
+        let startup_update_check_task = cx.spawn_in(window, async move |weak, cx| {
+            if !auto_check_on_startup {
+                return;
+            }
+            cx.background_executor().timer(Duration::from_secs(3)).await;
+            let _ = weak.update_in(cx, |shell, window, cx| {
+                shell.check_for_updates(true, window, cx);
+            });
+        });
+
         Self {
             store,
             focus_handle: cx.focus_handle(),
@@ -570,6 +613,8 @@ impl AppShell {
             adopt_sheet_scroll: ScrollHandle::new(),
             adopt_session: None,
             adopt_scanning: false,
+            update_dialog_state,
+            update_dialog_scroll: ScrollHandle::new(),
             dragging_external_paths: false,
             store_notify_gen: 0,
             home_synced_gen: 0,
@@ -577,6 +622,360 @@ impl AppShell {
             settings_synced_gen: 0,
             _subscriptions: subscriptions,
             _game_status_poll_task: game_status_poll_task,
+            _startup_update_check_task: startup_update_check_task,
+        }
+    }
+
+    fn open_update_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.update_dialog_state
+            .update(cx, |d, cx| d.open(window, cx));
+        cx.notify();
+    }
+
+    fn check_for_updates(&mut self, automatic: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let current_state = self.store.read(cx).update_state().clone();
+        if matches!(current_state.stage, UpdateStage::Checking) || current_state.stage.is_busy() {
+            return;
+        }
+
+        let checking_state = UpdateRuntimeState {
+            stage: UpdateStage::Checking,
+            latest: current_state.latest.clone(),
+            last_checked_unix_secs: current_state.last_checked_unix_secs,
+            triggered_automatically: automatic,
+        };
+        self.store
+            .update(cx, |s, cx| s.set_update_state(checking_state, cx));
+
+        let store = self.store.clone();
+        let current_version = env!("CARGO_PKG_VERSION").to_owned();
+
+        cx.spawn_in(window, async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { GitHubUpdateChecker::default().check_latest(&current_version) })
+                .await;
+
+            let now_unix = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .ok()
+                .and_then(|d| i64::try_from(d.as_secs()).ok());
+
+            let _ = weak.update_in(cx, |shell, window, cx| match res {
+                Ok(result) => {
+                    let has_update = result.has_update;
+                    let latest_ver = result.latest_version.clone();
+                    let stage = if has_update {
+                        UpdateStage::Available
+                    } else {
+                        UpdateStage::UpToDate
+                    };
+                    let next_state = UpdateRuntimeState {
+                        stage: stage.clone(),
+                        latest: Some(result.clone()),
+                        last_checked_unix_secs: now_unix,
+                        triggered_automatically: automatic,
+                    };
+                    store.update(cx, |s, cx| s.set_update_state(next_state, cx));
+
+                    if automatic {
+                        let (auto_enabled, skipped, prompted) = {
+                            let s = store.read(cx);
+                            let cfg = &s.snapshot().settings.settings;
+                            (
+                                cfg.auto_check_updates,
+                                cfg.skipped_update_version.clone(),
+                                s.auto_update_prompted_version().map(str::to_owned),
+                            )
+                        };
+                        if should_auto_prompt_update(
+                            Some(&result),
+                            &stage,
+                            true,
+                            auto_enabled,
+                            skipped.as_deref(),
+                            prompted.as_deref(),
+                        ) {
+                            store.update(cx, |s, _| {
+                                s.mark_auto_update_prompted(latest_ver);
+                            });
+                            shell.open_update_dialog(window, cx);
+                        }
+                    } else if has_update {
+                        shell.show_toast(
+                            rust_i18n::t!("settings.about_update_found_toast", latest = latest_ver)
+                                .into_owned(),
+                            window,
+                            cx,
+                        );
+                        shell.open_update_dialog(window, cx);
+                    } else {
+                        shell.show_toast(
+                            rust_i18n::t!(
+                                "settings.about_up_to_date_toast",
+                                version = env!("CARGO_PKG_VERSION")
+                            )
+                            .into_owned(),
+                            window,
+                            cx,
+                        );
+                    }
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    let prev = store.read(cx).update_state().clone();
+                    let next_state = UpdateRuntimeState {
+                        stage: if automatic {
+                            UpdateStage::Idle
+                        } else {
+                            UpdateStage::Failed {
+                                message: msg.clone(),
+                            }
+                        },
+                        latest: prev.latest,
+                        last_checked_unix_secs: now_unix,
+                        triggered_automatically: automatic,
+                    };
+                    store.update(cx, |s, cx| s.set_update_state(next_state, cx));
+                    if !automatic {
+                        shell.show_toast(
+                            rust_i18n::t!("settings.about_update_check_failed", error = msg)
+                                .into_owned(),
+                            window,
+                            cx,
+                        );
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn download_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (asset, updates_dir, prev_state) = {
+            let s = self.store.read(cx);
+            let st = s.update_state().clone();
+            if st.stage.is_busy() {
+                return;
+            }
+            let Some(asset) = st.latest.as_ref().and_then(|r| r.installer_asset.clone()) else {
+                return;
+            };
+            (asset, s.updates_dir(), st)
+        };
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.store.update(cx, |s, cx| {
+            s.set_update_download_cancel(Some(Arc::clone(&cancel)));
+            s.set_update_state(
+                UpdateRuntimeState {
+                    stage: UpdateStage::Downloading {
+                        downloaded_bytes: 0,
+                        total_bytes: asset.size_bytes,
+                    },
+                    latest: prev_state.latest.clone(),
+                    last_checked_unix_secs: prev_state.last_checked_unix_secs,
+                    triggered_automatically: prev_state.triggered_automatically,
+                },
+                cx,
+            );
+        });
+
+        let store = self.store.clone();
+        let (prog_tx, prog_rx) = std::sync::mpsc::channel();
+        let cancel_for_bg = Arc::clone(&cancel);
+
+        cx.spawn_in(window, async move |weak, cx| {
+            let download_task = cx.background_executor().spawn(async move {
+                let on_progress: wingman_core::UpdateDownloadProgressFn = Arc::new(move |p| {
+                    let _ = prog_tx.send(p);
+                });
+                HttpUpdateDownloader::new().download_installer(
+                    &asset,
+                    &updates_dir,
+                    cancel_for_bg,
+                    on_progress,
+                )
+            });
+
+            // Poll progress channel smoothly while download runs in background.
+            let prog_store = store.clone();
+            let prog_task = cx.spawn(async move |cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(120))
+                        .await;
+                    let mut latest_progress = None;
+                    while let Ok(p) = prog_rx.try_recv() {
+                        latest_progress = Some(p);
+                    }
+                    if let Some(p) = latest_progress {
+                        let _ = cx.update(|_, cx| {
+                            prog_store.update(cx, |s, cx| s.update_download_progress(p, cx));
+                        });
+                    }
+                    let still_downloading = cx
+                        .update(|_, cx| {
+                            matches!(
+                                prog_store.read(cx).update_state().stage,
+                                UpdateStage::Downloading { .. }
+                            )
+                        })
+                        .unwrap_or(false);
+                    if !still_downloading {
+                        break;
+                    }
+                }
+            });
+
+            let result = download_task.await;
+            drop(prog_task);
+
+            let _ = weak.update_in(cx, |shell, window, cx| {
+                store.update(cx, |s, _| s.set_update_download_cancel(None));
+                let cur = store.read(cx).update_state().clone();
+                match result {
+                    Ok(installer_path) => {
+                        store.update(cx, |s, cx| {
+                            s.set_update_state(
+                                UpdateRuntimeState {
+                                    stage: UpdateStage::ReadyToInstall { installer_path },
+                                    latest: cur.latest,
+                                    last_checked_unix_secs: cur.last_checked_unix_secs,
+                                    triggered_automatically: cur.triggered_automatically,
+                                },
+                                cx,
+                            );
+                        });
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        if msg.to_ascii_lowercase().contains("cancelled") {
+                            store.update(cx, |s, cx| {
+                                s.set_update_state(
+                                    UpdateRuntimeState {
+                                        stage: UpdateStage::Available,
+                                        latest: cur.latest,
+                                        last_checked_unix_secs: cur.last_checked_unix_secs,
+                                        triggered_automatically: cur.triggered_automatically,
+                                    },
+                                    cx,
+                                );
+                            });
+                            shell.show_toast(
+                                rust_i18n::t!("update_dialog.cancelled_toast").into_owned(),
+                                window,
+                                cx,
+                            );
+                        } else {
+                            store.update(cx, |s, cx| {
+                                s.set_update_state(
+                                    UpdateRuntimeState {
+                                        stage: UpdateStage::Failed { message: msg },
+                                        latest: cur.latest,
+                                        last_checked_unix_secs: cur.last_checked_unix_secs,
+                                        triggered_automatically: cur.triggered_automatically,
+                                    },
+                                    cx,
+                                );
+                            });
+                        }
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn cancel_update_download(&mut self, cx: &mut Context<Self>) {
+        self.store.update(cx, |s, _| s.cancel_update_download());
+    }
+
+    fn install_downloaded_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(installer_path) = self
+            .store
+            .read(cx)
+            .update_state()
+            .ready_installer_path()
+            .map(PathBuf::from)
+        else {
+            return;
+        };
+
+        let cur = self.store.read(cx).update_state().clone();
+        self.store.update(cx, |s, cx| {
+            s.set_update_state(
+                UpdateRuntimeState {
+                    stage: UpdateStage::Installing,
+                    latest: cur.latest.clone(),
+                    last_checked_unix_secs: cur.last_checked_unix_secs,
+                    triggered_automatically: cur.triggered_automatically,
+                },
+                cx,
+            );
+        });
+
+        match WindowsNsisInstaller.launch_installer(&installer_path) {
+            Ok(()) => {
+                // Gracefully quit so NSIS can swap wt-wingman.exe cleanly and relaunch.
+                cx.quit();
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                self.store.update(cx, |s, cx| {
+                    s.set_update_state(
+                        UpdateRuntimeState {
+                            stage: UpdateStage::Failed { message: msg },
+                            latest: cur.latest,
+                            last_checked_unix_secs: cur.last_checked_unix_secs,
+                            triggered_automatically: cur.triggered_automatically,
+                        },
+                        cx,
+                    );
+                });
+                let _ = window;
+            }
+        }
+    }
+
+    fn open_update_release_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let url = self
+            .store
+            .read(cx)
+            .update_state()
+            .latest
+            .as_ref()
+            .map(|r| r.release_url.clone())
+            .unwrap_or_else(|| DEFAULT_GITHUB_RELEASES_PAGE.to_owned());
+        if let Err(err) = wingman_sys::open_url(&url) {
+            self.show_toast(err.to_string(), window, cx);
+        }
+    }
+
+    fn skip_current_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let version = self
+            .store
+            .read(cx)
+            .update_state()
+            .latest
+            .as_ref()
+            .map(|r| r.latest_version.clone());
+        let Some(version) = version else {
+            return;
+        };
+        match self.store.update(cx, |s, cx| {
+            s.set_skipped_update_version(Some(version.clone()), cx)
+        }) {
+            Ok(()) => {
+                self.update_dialog_state
+                    .update(cx, |d, cx| d.close(window, cx));
+                self.show_toast(
+                    rust_i18n::t!("update_dialog.skipped_toast", version = version).into_owned(),
+                    window,
+                    cx,
+                );
+            }
+            Err(err) => self.show_toast(format_core_error(&err), window, cx),
         }
     }
 
@@ -2780,6 +3179,59 @@ impl Render for AppShell {
             },
         };
 
+        let update_state = self.store.read(cx).update_state().clone();
+        let weak_upd = cx.entity().downgrade();
+        let update_dialog_callbacks = UpdateDialogCallbacks {
+            on_download: {
+                let weak = weak_upd.clone();
+                Rc::new(move |window, cx| {
+                    let _ = weak.update(cx, |shell, cx| shell.download_update(window, cx));
+                })
+            },
+            on_cancel_download: {
+                let weak = weak_upd.clone();
+                Rc::new(move |_, cx| {
+                    let _ = weak.update(cx, |shell, cx| shell.cancel_update_download(cx));
+                })
+            },
+            on_install_now: {
+                let weak = weak_upd.clone();
+                Rc::new(move |window, cx| {
+                    let _ = weak.update(cx, |shell, cx| {
+                        shell.install_downloaded_update(window, cx);
+                    });
+                })
+            },
+            on_open_release_page: {
+                let weak = weak_upd.clone();
+                Rc::new(move |window, cx| {
+                    let _ = weak.update(cx, |shell, cx| {
+                        shell.open_update_release_page(window, cx);
+                    });
+                })
+            },
+            on_skip_version: {
+                let weak = weak_upd.clone();
+                Rc::new(move |window, cx| {
+                    let _ = weak.update(cx, |shell, cx| shell.skip_current_update(window, cx));
+                })
+            },
+            on_close: {
+                let dialog = self.update_dialog_state.clone();
+                Rc::new(move |window, cx| {
+                    dialog.update(cx, |d, cx| d.close(window, cx));
+                })
+            },
+        };
+        let update_dialog = render_update_dialog(
+            &self.update_dialog_state,
+            &update_state,
+            &self.update_dialog_scroll,
+            update_dialog_callbacks,
+            window,
+            cx,
+        );
+
         let adopt_sheet = render_adopt_sheet(
             &self.adopt_sheet_state,
             self.adopt_session.as_ref(),
@@ -2867,6 +3319,7 @@ impl Render for AppShell {
             .child(self.render_delete_playset_dialog(cx))
             .child(self.render_delete_mod_dialog(cx))
             .child(self.render_import_error_dialog(cx))
+            .child(update_dialog)
             .child(import_sheet)
             .child(adopt_sheet)
             .when_some(import_lightbox, |root, overlay| root.child(overlay))

@@ -1,28 +1,33 @@
-//! Settings view organized in 3 clean Material 3 `ListSection::segmented` sections:
+//! Settings view organized in 4 clean Material 3 `ListSection::segmented` sections:
 //! 1. **Directories** (`War Thunder Directory`, multi-install selector, `UserSights`, `Library Directory`)
 //! 2. **Appearance** (`Theme Mode`, 6 curated Material 3 Expressive `Accent Color` swatches, `Interface Density`)
-//! 3. **General** (`Deployment Strategy`, `Interface Language`)
+//! 3. **General** (`Deployment Strategy`, `Interface Language`, `Backup & Diagnostics`)
+//! 4. **About** (`WT-Wingman` brand/version/update status, `Automatically check for updates`, `GitHub Repository`)
 
 use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement,
+    App, AppContext, Context, Entity, InteractiveElement, IntoElement, ObjectFit, ParentElement,
     PathPromptOptions, Render, Role, ScrollHandle, SharedString, StatefulInteractiveElement,
-    Styled, Window, div, px,
+    Styled, StyledImage as _, Window, div, img, px,
 };
 use gpui_material::foundation::set_material_theme;
-use gpui_material::theme::ColorRole;
+use gpui_material::theme::{ColorRole, TypeRole};
 use gpui_material::{
     Button, Chip, ChoiceOption, ChoiceTile, ControlSize, Dialog, DialogState, IconButton, ListItem,
-    ListItemColors, ListItemStateColors, ListSection, Scrollbar, SemanticTone, Text, Tooltip,
+    ListItemColors, ListItemStateColors, ListSection, Scrollbar, SemanticTone, Switch, Text,
+    Tooltip,
 };
 use gpui_material_symbols::Symbol;
-use wingman_core::{DeployStrategy, ThemeMode, UiDensity};
+use wingman_core::{
+    DEFAULT_GITHUB_REPO_SLUG, DEFAULT_GITHUB_REPO_URL, DeployStrategy, ThemeMode, UiDensity,
+    UpdateStage,
+};
 
 use crate::i18n::{AppLocale, apply_locale};
-use crate::icons::symbol_icon;
+use crate::icons::{brand_logo_image, github_icon, symbol_icon};
 use crate::store::{AppStore, format_core_error, lock_and_run_for_manage};
 use crate::theme::{ACCENT_COLOR_PRESETS, argb_hsla, build_theme_with, role_color};
 
@@ -38,6 +43,10 @@ pub struct SettingsCallbacks {
     pub on_browse_game_dir: ActionFn,
     /// Open native directory picker for managed backup/library root (migrating existing library).
     pub on_browse_backup_dir: ActionFn,
+    /// Trigger a manual GitHub Releases update check.
+    pub on_check_updates: ActionFn,
+    /// Open the centered Update Dialog for an available/ready update.
+    pub on_open_update_dialog: ActionFn,
     /// Show toast feedback.
     pub on_toast: ToastFn,
 }
@@ -963,6 +972,296 @@ impl Render for SettingsView {
             .item(language_tile)
             .item(maintenance_tile);
 
+        // --- 4. About section (Brand + Version + Update Status, Auto-Check Updates, GitHub Repo) ---
+        let update_state = self.store.read(cx).update_state().clone();
+        let latest_result = update_state.latest.as_ref();
+        let is_checking = matches!(update_state.stage, UpdateStage::Checking);
+        let has_available_update = latest_result.is_some_and(|r| r.has_update);
+
+        let version_pill = div()
+            .px(px(10.))
+            .py(px(3.))
+            .rounded_full()
+            .bg(role_color(ColorRole::SecondaryContainer, window, cx))
+            .flex_shrink_0()
+            .child(
+                Text::new(
+                    rust_i18n::t!(
+                        "settings.about_version_badge",
+                        version = env!("CARGO_PKG_VERSION")
+                    )
+                    .into_owned(),
+                )
+                .role(TypeRole::LabelMedium)
+                .monospace(true)
+                .color(ColorRole::OnSecondaryContainer),
+            );
+
+        let status_pill: Option<gpui::Div> = match &update_state.stage {
+            UpdateStage::Downloading {
+                downloaded_bytes,
+                total_bytes,
+            } => {
+                let pct = total_bytes
+                    .filter(|&t| t > 0)
+                    .map(|t| ((*downloaded_bytes as f64 / t as f64) * 100.0).round() as u32)
+                    .unwrap_or(0);
+                Some(
+                    div()
+                        .px(px(10.))
+                        .py(px(3.))
+                        .rounded_full()
+                        .bg(role_color(ColorRole::PrimaryContainer, window, cx))
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .flex_shrink_0()
+                        .child(
+                            Text::new(
+                                rust_i18n::t!("settings.about_downloading", percent = pct)
+                                    .into_owned(),
+                            )
+                            .role(TypeRole::LabelMedium)
+                            .color(ColorRole::OnPrimaryContainer),
+                        ),
+                )
+            }
+            UpdateStage::Verifying => Some(
+                div()
+                    .px(px(10.))
+                    .py(px(3.))
+                    .rounded_full()
+                    .bg(role_color(ColorRole::PrimaryContainer, window, cx))
+                    .flex_shrink_0()
+                    .child(
+                        Text::new(rust_i18n::t!("settings.about_verifying").into_owned())
+                            .role(TypeRole::LabelMedium)
+                            .color(ColorRole::OnPrimaryContainer),
+                    ),
+            ),
+            UpdateStage::ReadyToInstall { .. } => Some(
+                div()
+                    .px(px(10.))
+                    .py(px(3.))
+                    .rounded_full()
+                    .bg(role_color(ColorRole::TertiaryContainer, window, cx))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .flex_shrink_0()
+                    .child(
+                        symbol_icon(Symbol::VERIFIED)
+                            .size(px(14.))
+                            .color_override(role_color(ColorRole::OnTertiaryContainer, window, cx)),
+                    )
+                    .child(
+                        Text::new(rust_i18n::t!("settings.about_ready_to_install").into_owned())
+                            .role(TypeRole::LabelMedium)
+                            .color(ColorRole::OnTertiaryContainer),
+                    ),
+            ),
+            _ => {
+                latest_result.map(|result| {
+                    if result.has_update {
+                        div()
+                            .px(px(10.))
+                            .py(px(3.))
+                            .rounded_full()
+                            .bg(role_color(ColorRole::PrimaryContainer, window, cx))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .flex_shrink_0()
+                            .child(div().size(px(6.)).rounded_full().bg(role_color(
+                                ColorRole::Primary,
+                                window,
+                                cx,
+                            )))
+                            .child(
+                                Text::new(
+                                    rust_i18n::t!(
+                                        "settings.about_update_available",
+                                        latest = result.latest_version.as_str()
+                                    )
+                                    .into_owned(),
+                                )
+                                .role(TypeRole::LabelMedium)
+                                .color(ColorRole::OnPrimaryContainer),
+                            )
+                    } else {
+                        div()
+                            .px(px(10.))
+                            .py(px(3.))
+                            .rounded_full()
+                            .bg(role_color(ColorRole::TertiaryContainer, window, cx))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .flex_shrink_0()
+                            .child(symbol_icon(Symbol::CHECK).size(px(14.)).color_override(
+                                role_color(ColorRole::OnTertiaryContainer, window, cx),
+                            ))
+                            .child(
+                                Text::new(rust_i18n::t!("settings.about_up_to_date").into_owned())
+                                    .role(TypeRole::LabelMedium)
+                                    .color(ColorRole::OnTertiaryContainer),
+                            )
+                    }
+                })
+            }
+        };
+
+        let on_check_updates = Rc::clone(&self.callbacks.on_check_updates);
+        let check_label = rust_i18n::t!("settings.about_check_updates").into_owned();
+        let check_btn = if has_available_update {
+            Button::text("settings-check-updates", check_label)
+        } else {
+            Button::tonal("settings-check-updates", check_label)
+        }
+        .size(ControlSize::Small)
+        .leading_icon(symbol_icon(Symbol::REFRESH))
+        .loading(is_checking)
+        .on_activate(move |window, cx| on_check_updates(window, cx));
+
+        let mut about_actions = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.))
+            .flex_shrink_0()
+            .child(check_btn);
+
+        if let Some(result) = latest_result
+            && result.has_update
+        {
+            let on_open_update = Rc::clone(&self.callbacks.on_open_update_dialog);
+            about_actions = about_actions.child(
+                Button::filled(
+                    "settings-view-update-dialog",
+                    rust_i18n::t!(
+                        "settings.about_view_update",
+                        latest = result.latest_version.as_str()
+                    )
+                    .into_owned(),
+                )
+                .size(ControlSize::Small)
+                .leading_icon(symbol_icon(Symbol::SYSTEM_UPDATE_ALT))
+                .on_activate(move |window, cx| on_open_update(window, cx)),
+            );
+        }
+
+        let brand_emblem = div()
+            .size(px(48.))
+            .rounded(px(16.))
+            .bg(role_color(ColorRole::PrimaryContainer, window, cx))
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_shrink_0()
+            .child(
+                img(brand_logo_image())
+                    .size(px(30.))
+                    .object_fit(ObjectFit::Contain),
+            );
+
+        let mut identity_row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.))
+            .min_w_0()
+            .child(
+                Text::title_large("WT-Wingman")
+                    .emphasized(true)
+                    .color(ColorRole::OnSurface),
+            )
+            .child(version_pill);
+        if let Some(pill) = status_pill {
+            identity_row = identity_row.child(pill);
+        }
+
+        let brand_row = ListItem::new("settings-about-brand-row", "WT-Wingman")
+            .content(
+                div()
+                    .w_full()
+                    .py(px(4.))
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(14.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(14.))
+                            .min_w_0()
+                            .child(brand_emblem)
+                            .child(identity_row),
+                    )
+                    .child(about_actions),
+            )
+            .colors(tile_colors);
+
+        let auto_check_label = rust_i18n::t!("settings.about_auto_check_updates").into_owned();
+        let store_auto_check = self.store.clone();
+        let toast_auto_check = Rc::clone(&self.callbacks.on_toast);
+        let auto_check_row =
+            ListItem::new("settings-auto-check-updates-row", auto_check_label.clone())
+                .trailing(
+                    Switch::new(
+                        "settings-auto-check-updates-switch",
+                        auto_check_label,
+                        settings.auto_check_updates,
+                    )
+                    .show_label(false)
+                    .on_change(move |enabled, window, cx| {
+                        match store_auto_check
+                            .update(cx, |s, cx| s.set_auto_check_updates(enabled, cx))
+                        {
+                            Ok(()) => {
+                                let key = if enabled {
+                                    "settings.about_auto_check_on_toast"
+                                } else {
+                                    "settings.about_auto_check_off_toast"
+                                };
+                                toast_auto_check(
+                                    rust_i18n::t!(key).into_owned().into(),
+                                    window,
+                                    cx,
+                                );
+                            }
+                            Err(err) => {
+                                toast_auto_check(format_core_error(&err).into(), window, cx)
+                            }
+                        }
+                    }),
+                )
+                .colors(tile_colors);
+
+        let toast_repo = Rc::clone(&self.callbacks.on_toast);
+        let repo_btn = Button::text("settings-about-github-repo", DEFAULT_GITHUB_REPO_SLUG)
+            .size(ControlSize::Small)
+            .leading_icon(github_icon())
+            .trailing_icon(symbol_icon(Symbol::OPEN_IN_NEW))
+            .on_activate(move |window, cx| {
+                if let Err(err) = wingman_sys::open_url(DEFAULT_GITHUB_REPO_URL) {
+                    toast_repo(err.to_string().into(), window, cx);
+                }
+            });
+
+        let repo_row = ListItem::new(
+            "settings-about-repo-row",
+            rust_i18n::t!("settings.about_github_repo").into_owned(),
+        )
+        .trailing(repo_btn)
+        .colors(tile_colors);
+
+        let about_section = ListSection::segmented("settings-about-section")
+            .item(brand_row)
+            .item(auto_check_row)
+            .item(repo_row);
+
         let content = div()
             .id("settings-scroll")
             .size_full()
@@ -989,6 +1288,10 @@ impl Render for SettingsView {
                     .child(section_group(
                         rust_i18n::t!("settings.section_general").into_owned(),
                         general_section,
+                    ))
+                    .child(section_group(
+                        rust_i18n::t!("settings.section_about").into_owned(),
+                        about_section,
                     )),
             );
 

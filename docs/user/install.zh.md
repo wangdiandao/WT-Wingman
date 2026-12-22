@@ -2,9 +2,7 @@
 
 [English](install.md) | 中文
 
-> **说明**：项目当前处于初始化与规格设计阶段，预编译安装包将从 `0.1.0` 起在 [GitHub Releases](https://github.com/wangdiandao/WT-Wingman/releases) 发布。
-
-WT-Wingman 支持 Windows 10 与 11（x64）。每个正式版本均提供两种分发包，内置完全相同的原生程序文件：
+WT-Wingman 支持 Windows 10 与 11（x64）。每个正式版本均在 [GitHub Releases](https://github.com/wangdiandao/WT-Wingman/releases) 提供两种分发包，内置完全相同的原生程序文件：
 
 | 安装方式 | 文件 | 适用场景 |
 | --- | --- | --- |
