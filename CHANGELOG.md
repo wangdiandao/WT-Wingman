@@ -14,12 +14,17 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 ### Core & Game Integration
 
+- Added read-only binary `.blk` decoding (BBF3, Fat, and Slim formats), one-click `config.blk` backup restore from `config.blk.wt-wingman.bak`, direct War Thunder game launching, config/workspace `.zip` backup and import, sanitized diagnostics `.zip` export, and SHA-256 integrity verification.
 - Added 7 headless backend crates (`wingman-blk`, `wingman-sys`, `wingman-game`, `wingman-config`, `wingman-loc`, `wingman-mods`, and `wingman-core`) implementing compliant file-level War Thunder mod management with path-traversal protection and atomic config/ledger persistence.
 - Added multi-source War Thunder installation discovery (Windows Registry, Steam `libraryfolders.vdf`, Gaijin Launcher, and manual paths), game version detection, live `aces.exe` process monitoring, per-UID `UserSights` discovery, and comment-preserving `config.blk` patching with backup.
 - Added Playsets (`播放集`) with Vanilla Mode (`纯净模式`) and diff-based fast reconciliation for switching mod loadouts without re-deploying unchanged files.
 
 ### Skins, Sounds & Sights
 
+- Added skin DDS missing-mipmap diagnostics, unreferenced orphan texture cleanup, syntax-validated raw `.blk` editing, vehicle clone/adapt, and `set_tex.param` / `from` vehicle fallback resolution.
+- Added FMOD `.bank` header format-version compatibility checking against the game's `masterbank.bank`, atomic `.bank`/`.assets.bank` paired toggling with cross-mod pair mismatch warnings, `masterbank` high-risk override warnings, and locale/nation suffix tags.
+- Added lossless gun-sight common parameter patching (`fontSizeMult`, `lineSizeMult`, `crosshairColor`, `crosshairLightColor`, central lines, mask) and raw `.blk` editing, extended `SightGeometry` (`ballistics`, `rangefinder*`, `radial`), Reticle Lightbox zoom and zeroing preview, multi-sight conflict detection, and multi-UID `UserSights` sync deployment (`extra_user_sights_dirs`).
+- Added hangar and mission missing-asset and `imports` sub-`.blk` validation, `adopt_existing_hangars` for pre-existing custom hangars, lossless hangar `dof`/`env`/`weather` tweaking and raw `.blk` editing, plus mission `usr_*.csv` localized title reading and one-click player vehicle replacement.
 - Added a unified external preview image system for all 5 asset categories (Skins, Sounds, Sights, Hangars, Missions) stored strictly outside `<WT_ROOT>` under `<data_root>/previews/<kind>/<mod_id>.webp` (max `1600px` long-edge WebP + `640px` HiDPI `.thumb.webp` list thumbnail), with archive/folder auto-extraction (`preview.*`/`cover.*`/`screenshot.*`), optional 2D preview generation from a skin's main DDS texture, and 1-second replacement via clipboard `Ctrl+V`, drag-and-drop, or file picker.
 - Added duplicate/update detection during import allowing in-place replacement of an existing mod (preserving cover preview, favorite status, custom tags, source URL, and playset bindings) or importing as a new entry.
 - Added Duplicate Playset support cloning enabled mod bindings, sound ordering, disabled `.bank` overrides, active hangar, and per-Playset localization workspace overrides.
@@ -30,6 +35,7 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 ### Localization & Overlays
 
+- Added `<color>` tag and placeholder (`{var}`/`%s`/`%d`) validation, `lang/` base staleness detection (`LocBaseFingerprint`), `locTableFull` diagnostics, standalone Paradigm A pack export, and cross-language column copy.
 - Added direct CSV localization workspaces (`<data_root>/loc_workspaces/<playset_id>.json`, removing legacy `library/loc_*` subdirectories) with read-only base loading from `<WT_ROOT>/lang/*.csv`, zero-allocation async cross-file fuzzy search, per-entry favorite bookmarks (`收藏文本` / `Favorites`), origin source tracking (`Manual Edit` vs imported packs) with batch revert, instant auto-save, single-entry & global reset, and 3-way pack Diff Review & selective apply. All source and favorite metadata stays outside `<WT_ROOT>` and is stripped before compiling clean War Thunder CSVs mounted via Paradigm A `localization.blk`.
 - Added localization overlay extraction and compilation for Modular BLK overlays (Paradigm A) and CSV/pack-JSON overlays with encoding detection, stable ordering, and clean restoration.
 
