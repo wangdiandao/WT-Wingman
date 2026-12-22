@@ -27,6 +27,7 @@ use wingman_sys::{
 
 use crate::error::ModsError;
 use crate::importer::unix_timestamp_secs;
+use crate::sight::{SightConflict, compute_sight_conflicts};
 use crate::sound::{SoundConflictGraph, compute_sound_conflicts};
 
 /// Minimum number of file deployment or removal tasks before spawning a bounded worker pool.
@@ -161,6 +162,12 @@ pub struct ReconcileOptions {
     /// Optional explicit `UserSights` root (e.g. modern `<Documents>\My Games\WarThunder\Saves\<UID>\production\UserSights`).
     /// When `None`, deploys sights to legacy `<WT_ROOT>/UserSights`.
     pub user_sights_dir: Option<PathBuf>,
+    /// Optional additional `UserSights` roots (e.g. for multi-account War Thunder installations
+    /// with multiple `<Documents>\My Games\WarThunder\Saves\<UID>\production\UserSights` folders).
+    /// Active sights are deployed to both `user_sights_dir` (or legacy `<WT_ROOT>/UserSights`) and
+    /// every unique directory listed here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_user_sights_dirs: Vec<PathBuf>,
     /// Whether to automatically synchronize `sound.enable_mod`, `debug.testLocalization`, and
     /// `hangarBlk` in `<WT_ROOT>/config.blk`.
     pub sync_config_blk: bool,
@@ -194,6 +201,7 @@ impl Default for ReconcileOptions {
         Self {
             strategy: DeployStrategy::AutoHardlink,
             user_sights_dir: None,
+            extra_user_sights_dirs: Vec::new(),
             sync_config_blk: true,
             loc_workspaces_dir: None,
             surfaces: SurfaceMask::ALL,
@@ -216,6 +224,9 @@ pub struct ReconcileReport {
     #[serde(default)]
     pub kept_paths: Vec<PathBuf>,
     pub sound_conflicts: SoundConflictGraph,
+    /// Detected `(target_dir, blk_name)` overlaps across enabled sight mods.
+    #[serde(default)]
+    pub sight_conflicts: Vec<SightConflict>,
     pub config_blk_updated: bool,
     pub config_switches: Option<ConfigSwitches>,
     pub effective_sights_dir: PathBuf,
@@ -232,6 +243,7 @@ struct DesiredEntry {
     is_dir: bool,
     src_len: u64,
     src_mtime_secs: Option<u64>,
+    sights_root: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -255,6 +267,7 @@ struct RemoveTask {
     relative_path: PathBuf,
     surface: ManagedSurface,
     is_dir: bool,
+    sights_root: Option<PathBuf>,
 }
 
 /// Transactionally reconciles `<WT_ROOT>` (and optional modern per-UID `UserSights`) to match
@@ -313,6 +326,9 @@ pub fn reconcile_playset<P: ProcessChecker>(
         .clone()
         .unwrap_or_else(|| effective_sights_dir.clone());
 
+    let (all_sights_roots, extra_sights_by_tag) =
+        build_sights_roots(&effective_sights_dir, &options.extra_user_sights_dirs);
+
     let mut warnings = Vec::new();
     let mut removed_paths = Vec::new();
     let mut deployed_paths = Vec::new();
@@ -342,6 +358,7 @@ pub fn reconcile_playset<P: ProcessChecker>(
     // 3. Plan the desired deployment state for selected surfaces before mutating disk.
     let mut desired_map: BTreeMap<String, DesiredEntry> = BTreeMap::new();
     let mut sound_conflicts = SoundConflictGraph::default();
+    let mut sight_conflicts = Vec::new();
     let mut desired_locs: Vec<DesiredLocOverlay> = Vec::new();
     let mut desired_loc_overrides_fingerprint: Option<String> = None;
     let mut desired_hangar_blk: Option<String> = None;
@@ -399,6 +416,7 @@ pub fn reconcile_playset<P: ProcessChecker>(
                         is_dir: true,
                         src_len: skin.byte_size,
                         src_mtime_secs: metadata_mtime_secs(&meta),
+                        sights_root: None,
                     },
                 );
             }
@@ -440,17 +458,19 @@ pub fn reconcile_playset<P: ProcessChecker>(
                         is_dir: false,
                         src_len: meta.len(),
                         src_mtime_secs: metadata_mtime_secs(&meta),
+                        sights_root: None,
                     },
                 );
             }
         }
 
-        // 3c. Sights -> `<effective_sights_dir>/<target>` (exclusive subdir junction) or files
+        // 3c. Sights -> `<effective_sights_dir>/<target>` (+ any `extra_user_sights_dirs`)
         if surfaces.contains(SurfaceMask::USER_SIGHTS) {
+            sight_conflicts = compute_sight_conflicts(&ps.enabled_sights, library);
             plan_all_sights(
                 &ps.enabled_sights,
                 &lib_lookup,
-                &effective_sights_dir,
+                &all_sights_roots,
                 link_strategy,
                 &existing_non_lang,
                 &mut desired_map,
@@ -620,48 +640,67 @@ pub fn reconcile_playset<P: ProcessChecker>(
         } else {
             &effective_sights_dir
         };
-        let full_path = resolve_ledger_entry_path(&entry, game_paths, remove_sights_root)?;
+        let Some((full_path, resolved_sights_root)) = resolve_ledger_entry_path(
+            &entry,
+            game_paths,
+            remove_sights_root,
+            &extra_sights_by_tag,
+        )?
+        else {
+            warnings.push(format!(
+                "Skipped removing unmapped extra UserSights entry: {}",
+                entry.relative_path.display()
+            ));
+            continue;
+        };
         remove_tasks.push(RemoveTask {
             full_path,
             relative_path: entry.relative_path,
             surface: entry.surface,
             is_dir: entry.is_dir,
+            sights_root: resolved_sights_root,
         });
     }
 
     if !remove_tasks.is_empty() {
         let removed_flags = remove_managed_paths_batch(&remove_tasks)?;
-        let mut prune_candidates: BTreeSet<(PathBuf, ManagedSurface)> = BTreeSet::new();
+        let mut prune_candidates: BTreeSet<(PathBuf, ManagedSurface, Option<PathBuf>)> =
+            BTreeSet::new();
         for (task, was_removed) in remove_tasks.into_iter().zip(removed_flags) {
             if was_removed {
                 removed_paths.push(task.relative_path);
             }
             if let Some(parent) = task.full_path.parent() {
-                prune_candidates.insert((parent.to_path_buf(), task.surface));
+                prune_candidates.insert((parent.to_path_buf(), task.surface, task.sights_root));
             }
         }
         prune_empty_parents_batch(&prune_candidates, game_paths, &old_sights_dir);
     }
 
     // 6. Deploy ONLY new / changed non-Lang entries.
-    // Cache `is_same_volume` and `can_create_directory_junction` per `(mod_id, is_sights)` so
-    // multi-thousand-file packs perform at most ONE Win32 volume query per mod.
-    let mut volume_cache: HashMap<(String, bool), bool> = HashMap::new();
+    // Cache `is_same_volume` and `can_create_directory_junction` per `(mod_id, sights_root)` so
+    // multi-thousand-file packs perform at most ONE Win32 volume query per mod/root.
+    let mut volume_cache: HashMap<(String, Option<PathBuf>), bool> = HashMap::new();
     let mut resolve_same_volume =
-        |mod_id: &str, src_path: &Path, surface: ManagedSurface| -> bool {
+        |mod_id: &str,
+         src_path: &Path,
+         surface: ManagedSurface,
+         sights_root: Option<&Path>|
+         -> bool {
             if link_strategy == LinkStrategy::AlwaysCopy {
                 return false;
             }
             let is_sights = surface == ManagedSurface::UserSights;
-            let cache_key = (mod_id.to_string(), is_sights);
+            let root_key = if is_sights {
+                Some(sights_root.unwrap_or(&effective_sights_dir).to_path_buf())
+            } else {
+                None
+            };
+            let cache_key = (mod_id.to_string(), root_key.clone());
             if let Some(&cached) = volume_cache.get(&cache_key) {
                 return cached;
             }
-            let dst_anchor = if is_sights {
-                effective_sights_dir.as_path()
-            } else {
-                game_paths.root()
-            };
+            let dst_anchor = root_key.as_deref().unwrap_or_else(|| game_paths.root());
             let same = is_same_volume(src_path, dst_anchor).unwrap_or(false);
             volume_cache.insert(cache_key, same);
             same
@@ -671,13 +710,21 @@ pub fn reconcile_playset<P: ProcessChecker>(
     // Uses cross-volume local NTFS directory junctions whenever `can_create_directory_junction`
     // succeeds (0-byte write!).
     if !to_deploy_dirs.is_empty() {
-        let mut junction_cache: HashMap<(String, bool), bool> = HashMap::new();
+        let mut junction_cache: HashMap<(String, Option<PathBuf>), bool> = HashMap::new();
         for task in to_deploy_dirs {
             let allow_junction = if link_strategy == LinkStrategy::AlwaysCopy {
                 false
             } else {
-                let is_sights = task.surface == ManagedSurface::UserSights;
-                let cache_key = (task.mod_id.clone(), is_sights);
+                let root_key = if task.surface == ManagedSurface::UserSights {
+                    Some(
+                        task.sights_root
+                            .clone()
+                            .unwrap_or_else(|| effective_sights_dir.clone()),
+                    )
+                } else {
+                    None
+                };
+                let cache_key = (task.mod_id.clone(), root_key);
                 if let Some(&cached) = junction_cache.get(&cache_key) {
                     cached
                 } else {
@@ -723,22 +770,31 @@ pub fn reconcile_playset<P: ProcessChecker>(
         }
 
         let mut game_root_symlink_ok: Option<bool> = None;
-        let mut sights_root_symlink_ok: Option<bool> = None;
+        let mut sights_root_symlink_ok: HashMap<PathBuf, bool> = HashMap::new();
         let mut game_cache_same_vol: Option<bool> = None;
-        let mut sights_cache_same_vol: Option<bool> = None;
+        let mut sights_cache_same_vol: HashMap<PathBuf, bool> = HashMap::new();
 
         let mut hints: Vec<FileDeployHint> = Vec::with_capacity(to_deploy_files.len());
         let mut cache_parents: BTreeSet<PathBuf> = BTreeSet::new();
 
         for task in &to_deploy_files {
-            let same_vol = resolve_same_volume(&task.mod_id, &task.src_path, task.surface);
+            let same_vol = resolve_same_volume(
+                &task.mod_id,
+                &task.src_path,
+                task.surface,
+                task.sights_root.as_deref(),
+            );
             let is_sights = task.surface == ManagedSurface::UserSights;
+            let task_sights_root = task
+                .sights_root
+                .as_deref()
+                .unwrap_or(&effective_sights_dir);
 
             let allow_file_symlink = if link_strategy == LinkStrategy::AutoHardlink && !same_vol {
                 if is_sights {
-                    *sights_root_symlink_ok.get_or_insert_with(|| {
-                        probe_unprivileged_file_symlink(&effective_sights_dir)
-                    })
+                    *sights_root_symlink_ok
+                        .entry(task_sights_root.to_path_buf())
+                        .or_insert_with(|| probe_unprivileged_file_symlink(task_sights_root))
                 } else {
                     *game_root_symlink_ok
                         .get_or_insert_with(|| probe_unprivileged_file_symlink(game_paths.root()))
@@ -753,9 +809,11 @@ pub fn reconcile_playset<P: ProcessChecker>(
                 && let Some(cache_dir) = &options.cross_volume_cache_dir
             {
                 let cache_on_dst_vol = if is_sights {
-                    *sights_cache_same_vol.get_or_insert_with(|| {
-                        is_same_volume(cache_dir, &effective_sights_dir).unwrap_or(false)
-                    })
+                    *sights_cache_same_vol
+                        .entry(task_sights_root.to_path_buf())
+                        .or_insert_with(|| {
+                            is_same_volume(cache_dir, task_sights_root).unwrap_or(false)
+                        })
                 } else {
                     *game_cache_same_vol.get_or_insert_with(|| {
                         is_same_volume(cache_dir, game_paths.root()).unwrap_or(false)
@@ -854,26 +912,39 @@ pub fn reconcile_playset<P: ProcessChecker>(
                 if norm_key.starts_with(&ws_dir_prefix) {
                     existing_ws_keys.insert(norm_key);
                 } else {
-                    let full_path =
-                        resolve_ledger_entry_path(&entry, game_paths, &effective_sights_dir)?;
+                    let Some((full_path, resolved_root)) = resolve_ledger_entry_path(
+                        &entry,
+                        game_paths,
+                        &effective_sights_dir,
+                        &extra_sights_by_tag,
+                    )?
+                    else {
+                        continue;
+                    };
                     stale_other_lang.push(RemoveTask {
                         full_path,
                         relative_path: entry.relative_path,
                         surface: ManagedSurface::Lang,
                         is_dir: entry.is_dir,
+                        sights_root: resolved_root,
                     });
                 }
             }
 
             if !stale_other_lang.is_empty() {
                 let removed_flags = remove_managed_paths_batch(&stale_other_lang)?;
-                let mut lang_prune: BTreeSet<(PathBuf, ManagedSurface)> = BTreeSet::new();
+                let mut lang_prune: BTreeSet<(PathBuf, ManagedSurface, Option<PathBuf>)> =
+                    BTreeSet::new();
                 for (task, was_removed) in stale_other_lang.into_iter().zip(removed_flags) {
                     if was_removed {
                         removed_paths.push(task.relative_path);
                     }
                     if let Some(parent) = task.full_path.parent() {
-                        lang_prune.insert((parent.to_path_buf(), ManagedSurface::Lang));
+                        lang_prune.insert((
+                            parent.to_path_buf(),
+                            ManagedSurface::Lang,
+                            task.sights_root,
+                        ));
                     }
                 }
                 prune_empty_parents_batch(&lang_prune, game_paths, &effective_sights_dir);
@@ -931,15 +1002,27 @@ pub fn reconcile_playset<P: ProcessChecker>(
             ledger.loc_overrides_fingerprint = desired_loc_overrides_fingerprint;
         } else {
             // Remove stale compiled localization CSV files first.
-            let mut lang_prune: BTreeSet<(PathBuf, ManagedSurface)> = BTreeSet::new();
+            let mut lang_prune: BTreeSet<(PathBuf, ManagedSurface, Option<PathBuf>)> =
+                BTreeSet::new();
             for entry in existing_lang {
-                let full_path =
-                    resolve_ledger_entry_path(&entry, game_paths, &effective_sights_dir)?;
+                let Some((full_path, resolved_root)) = resolve_ledger_entry_path(
+                    &entry,
+                    game_paths,
+                    &effective_sights_dir,
+                    &extra_sights_by_tag,
+                )?
+                else {
+                    continue;
+                };
                 if remove_managed_path(&full_path, entry.is_dir)? {
                     removed_paths.push(entry.relative_path.clone());
                 }
                 if let Some(parent) = full_path.parent() {
-                    lang_prune.insert((parent.to_path_buf(), ManagedSurface::Lang));
+                    lang_prune.insert((
+                        parent.to_path_buf(),
+                        ManagedSurface::Lang,
+                        resolved_root,
+                    ));
                 }
             }
             prune_empty_parents_batch(&lang_prune, game_paths, &effective_sights_dir);
@@ -1061,6 +1144,7 @@ pub fn reconcile_playset<P: ProcessChecker>(
         deployed_paths,
         kept_paths,
         sound_conflicts,
+        sight_conflicts,
         config_blk_updated,
         config_switches,
         effective_sights_dir,
@@ -1078,8 +1162,20 @@ fn can_keep_entry(
     if !same_game_dir {
         return false;
     }
-    if desired.surface == ManagedSurface::UserSights && !same_sights_dir {
-        return false;
+    if desired.surface == ManagedSurface::UserSights {
+        let is_tagged_extra = existing
+            .relative_path
+            .components()
+            .next()
+            .is_some_and(|c| {
+                c.as_os_str()
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .starts_with("usersights@")
+            });
+        if !is_tagged_extra && !same_sights_dir {
+            return false;
+        }
     }
     if existing.surface != desired.surface || existing.is_dir != desired.is_dir {
         return false;
@@ -1459,16 +1555,48 @@ struct PreparedSight<'a> {
     top_level_blks: Vec<(PathBuf, u64, Option<u64>)>,
 }
 
+fn build_sights_roots(
+    primary_sights_dir: &Path,
+    extra_user_sights_dirs: &[PathBuf],
+) -> (Vec<(PathBuf, String)>, HashMap<String, PathBuf>) {
+    let mut roots = Vec::with_capacity(1 + extra_user_sights_dirs.len());
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut extra_by_tag: HashMap<String, PathBuf> = HashMap::new();
+
+    let primary_norm = normalize_sights_root_key(primary_sights_dir);
+    seen.insert(primary_norm);
+    roots.push((primary_sights_dir.to_path_buf(), "UserSights".to_owned()));
+
+    for extra in extra_user_sights_dirs {
+        let norm = normalize_sights_root_key(extra);
+        if norm.is_empty() || !seen.insert(norm.clone()) {
+            continue;
+        }
+        let tag = format!("UserSights@{:016x}", fnv1a_64(norm.as_bytes()));
+        extra_by_tag.insert(tag.to_ascii_lowercase(), extra.clone());
+        roots.push((extra.clone(), tag));
+    }
+
+    (roots, extra_by_tag)
+}
+
+fn normalize_sights_root_key(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_ascii_lowercase()
+}
+
 fn plan_all_sights(
     enabled_sight_ids: &[String],
     lib_lookup: &LibraryLookup<'_>,
-    effective_sights_dir: &Path,
+    all_sights_roots: &[(PathBuf, String)],
     link_strategy: LinkStrategy,
     existing_non_lang: &BTreeMap<String, DeployedEntry>,
     desired_map: &mut BTreeMap<String, DesiredEntry>,
     warnings: &mut Vec<String>,
 ) -> Result<(), ModsError> {
-    if enabled_sight_ids.is_empty() {
+    if enabled_sight_ids.is_empty() || all_sights_roots.is_empty() {
         return Ok(());
     }
 
@@ -1578,151 +1706,163 @@ fn plan_all_sights(
 
     // Pass 2: plan exclusive structured sight target subdirs as single directory junctions;
     // fall back cleanly to file-level planning for shared targets, unmanaged collisions, or AlwaysCopy.
-    let mut junction_support_cache: HashMap<PathBuf, bool> = HashMap::new();
+    let mut junction_support_cache: HashMap<(PathBuf, PathBuf), bool> = HashMap::new();
 
-    for prep in prepared {
-        if prep.has_subdir_layout {
-            let allow_junction = if link_strategy == LinkStrategy::AutoHardlink {
-                let anchor = prep
-                    .sight
-                    .stored_path
-                    .parent()
-                    .unwrap_or(&prep.sight.stored_path)
-                    .to_path_buf();
-                *junction_support_cache.entry(anchor).or_insert_with(|| {
-                    can_create_directory_junction(&prep.sight.stored_path, effective_sights_dir)
-                })
-            } else {
-                false
-            };
+    for (sights_root, ledger_prefix) in all_sights_roots {
+        for prep in &prepared {
+            if prep.has_subdir_layout {
+                let allow_junction = if link_strategy == LinkStrategy::AutoHardlink {
+                    let anchor = prep
+                        .sight
+                        .stored_path
+                        .parent()
+                        .unwrap_or(&prep.sight.stored_path)
+                        .to_path_buf();
+                    *junction_support_cache
+                        .entry((anchor, sights_root.clone()))
+                        .or_insert_with(|| {
+                            can_create_directory_junction(&prep.sight.stored_path, sights_root)
+                        })
+                } else {
+                    false
+                };
 
-            for (dir_name, dir_path, dir_meta) in prep.target_dirs {
-                let target_lower = dir_name.to_ascii_lowercase();
-                if prep
-                    .selected_filter
-                    .as_ref()
-                    .is_some_and(|allowed| !allowed.contains(&target_lower))
-                {
-                    continue;
+                for (dir_name, dir_path, dir_meta) in &prep.target_dirs {
+                    let target_lower = dir_name.to_ascii_lowercase();
+                    if prep
+                        .selected_filter
+                        .as_ref()
+                        .is_some_and(|allowed| !allowed.contains(&target_lower))
+                    {
+                        continue;
+                    }
+
+                    let is_exclusive =
+                        target_claim_counts.get(&target_lower).copied().unwrap_or(0) == 1;
+                    let ledger_dir_rel = PathBuf::from(ledger_prefix).join(dir_name);
+                    let dst_dir = sights_root.join(dir_name);
+
+                    if is_exclusive
+                        && allow_junction
+                        && is_target_dir_safe_for_junction(
+                            &dst_dir,
+                            &ledger_dir_rel,
+                            existing_non_lang,
+                        )
+                        && has_any_blk_in_dir(dir_path)
+                    {
+                        let key = normalize_ledger_key(&ledger_dir_rel);
+                        desired_map.entry(key).or_insert_with(|| DesiredEntry {
+                            relative_path: ledger_dir_rel,
+                            dst_path: dst_dir,
+                            src_path: dir_path.clone(),
+                            surface: ManagedSurface::UserSights,
+                            mod_id: prep.sight.id.clone(),
+                            is_dir: true,
+                            src_len: 0,
+                            src_mtime_secs: metadata_mtime_secs(dir_meta),
+                            sights_root: Some(sights_root.clone()),
+                        });
+                    } else {
+                        let mut blk_files = Vec::new();
+                        collect_blk_files_with_meta(dir_path, &mut blk_files)?;
+                        for (src, len, mtime) in blk_files {
+                            let Ok(sub_rel) = src.strip_prefix(&prep.sight.stored_path) else {
+                                continue;
+                            };
+                            let ledger_rel = PathBuf::from(ledger_prefix).join(sub_rel);
+                            let key = normalize_ledger_key(&ledger_rel);
+                            if desired_map.contains_key(&key) {
+                                continue;
+                            }
+                            let dst = sights_root.join(sub_rel);
+                            desired_map.insert(
+                                key,
+                                DesiredEntry {
+                                    relative_path: ledger_rel,
+                                    dst_path: dst,
+                                    src_path: src,
+                                    surface: ManagedSurface::UserSights,
+                                    mod_id: prep.sight.id.clone(),
+                                    is_dir: false,
+                                    src_len: len,
+                                    src_mtime_secs: mtime,
+                                    sights_root: Some(sights_root.clone()),
+                                },
+                            );
+                        }
+                    }
                 }
 
-                let is_exclusive =
-                    target_claim_counts.get(&target_lower).copied().unwrap_or(0) == 1;
-                let ledger_dir_rel = PathBuf::from("UserSights").join(&dir_name);
-                let dst_dir = effective_sights_dir.join(&dir_name);
-
-                if is_exclusive
-                    && allow_junction
-                    && is_target_dir_safe_for_junction(&dst_dir, &ledger_dir_rel, existing_non_lang)
-                    && has_any_blk_in_dir(&dir_path)
-                {
-                    let key = normalize_ledger_key(&ledger_dir_rel);
-                    desired_map.entry(key).or_insert_with(|| DesiredEntry {
-                        relative_path: ledger_dir_rel,
-                        dst_path: dst_dir,
-                        src_path: dir_path,
-                        surface: ManagedSurface::UserSights,
-                        mod_id: prep.sight.id.clone(),
-                        is_dir: true,
-                        src_len: 0,
-                        src_mtime_secs: metadata_mtime_secs(&dir_meta),
-                    });
-                } else {
-                    let mut blk_files = Vec::new();
-                    collect_blk_files_with_meta(&dir_path, &mut blk_files)?;
-                    for (src, len, mtime) in blk_files {
+                // Loose top-level `.blk` files (outside any target subdir).
+                if prep.selected_filter.is_none() {
+                    for (src, len, mtime) in &prep.top_level_blks {
                         let Ok(sub_rel) = src.strip_prefix(&prep.sight.stored_path) else {
                             continue;
                         };
-                        let ledger_rel = PathBuf::from("UserSights").join(sub_rel);
+                        let ledger_rel = PathBuf::from(ledger_prefix).join(sub_rel);
                         let key = normalize_ledger_key(&ledger_rel);
                         if desired_map.contains_key(&key) {
                             continue;
                         }
-                        let dst = effective_sights_dir.join(sub_rel);
+                        let dst = sights_root.join(sub_rel);
                         desired_map.insert(
                             key,
                             DesiredEntry {
                                 relative_path: ledger_rel,
                                 dst_path: dst,
-                                src_path: src,
+                                src_path: src.clone(),
                                 surface: ManagedSurface::UserSights,
                                 mod_id: prep.sight.id.clone(),
                                 is_dir: false,
-                                src_len: len,
-                                src_mtime_secs: mtime,
+                                src_len: *len,
+                                src_mtime_secs: *mtime,
+                                sights_root: Some(sights_root.clone()),
                             },
                         );
                     }
                 }
-            }
-
-            // Loose top-level `.blk` files (outside any target subdir).
-            if prep.selected_filter.is_none() {
-                for (src, len, mtime) in prep.top_level_blks {
-                    let Ok(sub_rel) = src.strip_prefix(&prep.sight.stored_path) else {
-                        continue;
-                    };
-                    let ledger_rel = PathBuf::from("UserSights").join(sub_rel);
-                    let key = normalize_ledger_key(&ledger_rel);
-                    if desired_map.contains_key(&key) {
-                        continue;
-                    }
-                    let dst = effective_sights_dir.join(sub_rel);
-                    desired_map.insert(
-                        key,
-                        DesiredEntry {
-                            relative_path: ledger_rel,
-                            dst_path: dst,
-                            src_path: src,
-                            surface: ManagedSurface::UserSights,
-                            mod_id: prep.sight.id.clone(),
-                            is_dir: false,
-                            src_len: len,
-                            src_mtime_secs: mtime,
-                        },
-                    );
-                }
-            }
-        } else {
-            let targets: Vec<String> = match &prep.sight.scope {
-                SightScope::AllTanks => vec!["all_tanks".to_string()],
-                SightScope::Vehicles(vs) => vs.clone(),
-            };
-
-            let blk_files = if prep.target_dirs.is_empty() {
-                prep.top_level_blks
             } else {
-                let mut all = Vec::new();
-                collect_blk_files_with_meta(&prep.sight.stored_path, &mut all)?;
-                all
-            };
+                let targets: Vec<String> = match &prep.sight.scope {
+                    SightScope::AllTanks => vec!["all_tanks".to_string()],
+                    SightScope::Vehicles(vs) => vs.clone(),
+                };
 
-            for target in targets {
-                for (src, len, mtime) in &blk_files {
-                    let Some(fname) = src.file_name() else {
-                        continue;
-                    };
-                    let sub_rel = PathBuf::from(&target).join(fname);
-                    let ledger_rel = PathBuf::from("UserSights").join(&sub_rel);
-                    let key = normalize_ledger_key(&ledger_rel);
-                    if desired_map.contains_key(&key) {
-                        continue;
+                let blk_files = if prep.target_dirs.is_empty() {
+                    prep.top_level_blks.clone()
+                } else {
+                    let mut all = Vec::new();
+                    collect_blk_files_with_meta(&prep.sight.stored_path, &mut all)?;
+                    all
+                };
+
+                for target in targets {
+                    for (src, len, mtime) in &blk_files {
+                        let Some(fname) = src.file_name() else {
+                            continue;
+                        };
+                        let sub_rel = PathBuf::from(&target).join(fname);
+                        let ledger_rel = PathBuf::from(ledger_prefix).join(&sub_rel);
+                        let key = normalize_ledger_key(&ledger_rel);
+                        if desired_map.contains_key(&key) {
+                            continue;
+                        }
+                        let dst = sights_root.join(&sub_rel);
+                        desired_map.insert(
+                            key,
+                            DesiredEntry {
+                                relative_path: ledger_rel,
+                                dst_path: dst,
+                                src_path: src.clone(),
+                                surface: ManagedSurface::UserSights,
+                                mod_id: prep.sight.id.clone(),
+                                is_dir: false,
+                                src_len: *len,
+                                src_mtime_secs: *mtime,
+                                sights_root: Some(sights_root.clone()),
+                            },
+                        );
                     }
-                    let dst = effective_sights_dir.join(&sub_rel);
-                    desired_map.insert(
-                        key,
-                        DesiredEntry {
-                            relative_path: ledger_rel,
-                            dst_path: dst,
-                            src_path: src.clone(),
-                            surface: ManagedSurface::UserSights,
-                            mod_id: prep.sight.id.clone(),
-                            is_dir: false,
-                            src_len: *len,
-                            src_mtime_secs: *mtime,
-                        },
-                    );
                 }
             }
         }
@@ -1872,6 +2012,7 @@ fn plan_hangar_record(
                 is_dir: false,
                 src_len: len,
                 src_mtime_secs: mtime,
+                sights_root: None,
             },
         ));
     }
@@ -1946,6 +2087,7 @@ fn plan_mission_record(
                         is_dir: true,
                         src_len: mission.byte_size,
                         src_mtime_secs: metadata_mtime_secs(&dir_meta),
+                        sights_root: None,
                     },
                 );
                 return Ok(());
@@ -2000,6 +2142,7 @@ fn plan_mission_record(
                 is_dir: false,
                 src_len: len,
                 src_mtime_secs: mtime,
+                sights_root: None,
             },
         );
     }
@@ -2081,28 +2224,42 @@ fn resolve_ledger_entry_path(
     entry: &DeployedEntry,
     game_paths: &GamePaths,
     effective_sights_dir: &Path,
-) -> Result<PathBuf, ModsError> {
+    extra_sights_by_tag: &HashMap<String, PathBuf>,
+) -> Result<Option<(PathBuf, Option<PathBuf>)>, ModsError> {
     if entry.surface == ManagedSurface::UserSights {
-        // Strip leading `UserSights` segment and resolve under `effective_sights_dir`.
         let mut comps = entry.relative_path.components();
-        let rest = match comps.next() {
-            Some(Component::Normal(first))
-                if first.to_string_lossy().eq_ignore_ascii_case("UserSights") =>
-            {
-                comps.as_path()
+        if let Some(Component::Normal(first)) = comps.next() {
+            let first_lower = first.to_string_lossy().to_ascii_lowercase();
+            if first_lower == "usersights" {
+                let rest = comps.as_path();
+                let full = effective_sights_dir.join(rest);
+                if !full.starts_with(effective_sights_dir) {
+                    return Err(ModsError::UnsafeTargetPath(full));
+                }
+                return Ok(Some((full, Some(effective_sights_dir.to_path_buf()))));
             }
-            _ => entry.relative_path.as_path(),
-        };
-        let full = effective_sights_dir.join(rest);
+            if first_lower.starts_with("usersights@") {
+                let Some(extra_root) = extra_sights_by_tag.get(&first_lower) else {
+                    return Ok(None);
+                };
+                let rest = comps.as_path();
+                let full = extra_root.join(rest);
+                if !full.starts_with(extra_root) {
+                    return Err(ModsError::UnsafeTargetPath(full));
+                }
+                return Ok(Some((full, Some(extra_root.clone()))));
+            }
+        }
+        let full = effective_sights_dir.join(&entry.relative_path);
         if !full.starts_with(effective_sights_dir) {
             return Err(ModsError::UnsafeTargetPath(full));
         }
-        return Ok(full);
+        return Ok(Some((full, Some(effective_sights_dir.to_path_buf()))));
     }
 
     let full = game_paths.root().join(&entry.relative_path);
     ensure_allowed_game_path(game_paths, &full)?;
-    Ok(full)
+    Ok(Some((full, None)))
 }
 
 fn ensure_allowed_game_path(game_paths: &GamePaths, path: &Path) -> Result<(), ModsError> {
@@ -2133,19 +2290,21 @@ fn remove_managed_path(path: &Path, is_dir: bool) -> Result<bool, ModsError> {
 }
 
 fn prune_empty_parents_batch(
-    parents: &BTreeSet<(PathBuf, ManagedSurface)>,
+    parents: &BTreeSet<(PathBuf, ManagedSurface, Option<PathBuf>)>,
     game_paths: &GamePaths,
     effective_sights_dir: &Path,
 ) {
     // Sort deepest paths first so child directories are removed before their parents.
-    let mut ordered: Vec<&(PathBuf, ManagedSurface)> = parents.iter().collect();
-    ordered.sort_by_key(|(a, _)| std::cmp::Reverse(a.components().count()));
+    let mut ordered: Vec<&(PathBuf, ManagedSurface, Option<PathBuf>)> = parents.iter().collect();
+    ordered.sort_by_key(|(a, _, _)| std::cmp::Reverse(a.components().count()));
 
-    for (start_dir, surface) in ordered {
+    for (start_dir, surface, sights_root) in ordered {
         let stop_root = match surface {
             ManagedSurface::UserSkins => game_paths.user_skins_dir(),
             ManagedSurface::SoundMod => game_paths.sound_mod_dir(),
-            ManagedSurface::UserSights => effective_sights_dir.to_path_buf(),
+            ManagedSurface::UserSights => sights_root
+                .clone()
+                .unwrap_or_else(|| effective_sights_dir.to_path_buf()),
             ManagedSurface::Lang => game_paths.lang_dir(),
             ManagedSurface::Hangar => {
                 let content_dir = game_paths.content_dir();
@@ -2306,5 +2465,136 @@ mod tests {
         assert_eq!(m3, DeployedLinkMethod::Hardlink);
         assert_eq!(fs::read(&dst).unwrap(), updated);
         assert_eq!(fs::read(&cached).unwrap(), updated);
+    }
+
+    #[test]
+    fn multi_uid_user_sights_deployment_and_vanilla_cleanup() {
+        let tmp = TempDir::new().unwrap();
+        let game_root = tmp.path().join("wt");
+        let uid1_sights = tmp.path().join("saves/111111/production/UserSights");
+        let uid2_sights = tmp.path().join("saves/222222/production/UserSights");
+        let sight1_dir = tmp.path().join("lib/sights/sight-1");
+        let sight2_dir = tmp.path().join("lib/sights/sight-2");
+
+        fs::create_dir_all(&game_root).unwrap();
+        fs::create_dir_all(&uid1_sights).unwrap();
+        fs::create_dir_all(&uid2_sights).unwrap();
+        fs::create_dir_all(&sight1_dir).unwrap();
+        fs::create_dir_all(&sight2_dir).unwrap();
+
+        fs::write(sight1_dir.join("shared.blk"), "thousandth:t=\"ussr\"\n").unwrap();
+        fs::write(sight2_dir.join("shared.blk"), "thousandth:t=\"nato\"\n").unwrap();
+        fs::write(sight2_dir.join("second.blk"), "thousandth:t=\"nato\"\n").unwrap();
+
+        let mut library = ModLibrary::default();
+        library.upsert_sight(SightRecord {
+            id: "sight-1".to_owned(),
+            display_name: "Sight One".to_owned(),
+            stored_path: sight1_dir,
+            byte_size: 20,
+            imported_at: 1,
+            blk_files: vec!["shared.blk".to_owned()],
+            scope: SightScope::AllTanks,
+            has_usersights_structure: false,
+            selected_targets: None,
+            preview_image: None,
+            preview_dimensions: None,
+            favorite: false,
+            tags: Vec::new(),
+            source_url: None,
+        });
+        library.upsert_sight(SightRecord {
+            id: "sight-2".to_owned(),
+            display_name: "Sight Two".to_owned(),
+            stored_path: sight2_dir,
+            byte_size: 40,
+            imported_at: 1,
+            blk_files: vec!["shared.blk".to_owned(), "second.blk".to_owned()],
+            scope: SightScope::AllTanks,
+            has_usersights_structure: false,
+            selected_targets: None,
+            preview_image: None,
+            preview_dimensions: None,
+            favorite: false,
+            tags: Vec::new(),
+            source_url: None,
+        });
+
+        let mut playset = Playset::new("ps-multi", "Multi UID");
+        playset.enabled_sights = vec!["sight-1".to_owned(), "sight-2".to_owned()];
+
+        let game_paths = GamePaths::new(game_root);
+        let mut ledger = DeploymentLedger::default();
+        let opts = ReconcileOptions {
+            strategy: DeployStrategy::AlwaysCopy,
+            user_sights_dir: Some(uid1_sights.clone()),
+            extra_user_sights_dirs: vec![uid2_sights.clone(), uid1_sights.clone()],
+            sync_config_blk: false,
+            surfaces: SurfaceMask::USER_SIGHTS,
+            ..ReconcileOptions::default()
+        };
+
+        // 1. Deploy to both UID UserSights roots and report sight conflict.
+        let report1 = reconcile_playset(
+            Some(&playset),
+            &game_paths,
+            &library,
+            &mut ledger,
+            &AlreadyVerifiedIdle,
+            &opts,
+        )
+        .unwrap();
+
+        assert_eq!(report1.sight_conflicts.len(), 1);
+        assert_eq!(report1.sight_conflicts[0].winner_mod_id, "sight-1");
+        assert_eq!(
+            report1.sight_conflicts[0].overridden_mod_ids,
+            vec!["sight-2".to_owned()]
+        );
+
+        for root in [&uid1_sights, &uid2_sights] {
+            let shared = root.join("all_tanks/shared.blk");
+            let second = root.join("all_tanks/second.blk");
+            assert!(shared.is_file(), "missing {}", shared.display());
+            assert!(second.is_file(), "missing {}", second.display());
+            assert_eq!(
+                fs::read_to_string(&shared).unwrap(),
+                "thousandth:t=\"ussr\"\n"
+            );
+        }
+        // Ledger tracks 4 distinct entries (2 per UID root; duplicate uid1 deduplicated).
+        assert_eq!(ledger.entries.len(), 4);
+
+        // 2. Re-reconciling unchanged playset keeps all 4 entries with zero re-deploy.
+        let report2 = reconcile_playset(
+            Some(&playset),
+            &game_paths,
+            &library,
+            &mut ledger,
+            &AlreadyVerifiedIdle,
+            &opts,
+        )
+        .unwrap();
+        assert!(report2.deployed_paths.is_empty());
+        assert!(report2.removed_paths.is_empty());
+        assert_eq!(report2.kept_paths.len(), 4);
+
+        // 3. Vanilla rollback cleans up BOTH UID UserSights roots cleanly.
+        let report3 = reconcile_playset(
+            None,
+            &game_paths,
+            &library,
+            &mut ledger,
+            &AlreadyVerifiedIdle,
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(report3.removed_paths.len(), 4);
+        assert!(ledger.entries.is_empty());
+        for root in [&uid1_sights, &uid2_sights] {
+            assert!(!root.join("all_tanks/shared.blk").exists());
+            assert!(!root.join("all_tanks/second.blk").exists());
+            assert!(root.is_dir(), "UID UserSights root itself must remain");
+        }
     }
 }

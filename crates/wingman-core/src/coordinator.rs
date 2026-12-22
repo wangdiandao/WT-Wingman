@@ -2359,6 +2359,7 @@ impl<P: ProcessChecker> WingmanCore<P> {
         let options = ReconcileOptions {
             strategy: self.store.syncable.deploy_strategy,
             user_sights_dir: effective_sights,
+            extra_user_sights_dirs: Vec::new(),
             sync_config_blk: true,
             loc_workspaces_dir: Some(self.library_data_paths().loc_workspaces_dir()),
             surfaces,
