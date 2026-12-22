@@ -168,6 +168,8 @@ pub struct AdoptCandidate {
 pub enum AdoptSkipReason {
     /// Already deployed and tracked by WT-Wingman's [`DeploymentLedger`].
     ManagedByLedger,
+    /// Byte-for-byte identical mod content already exists in the managed [`ModLibrary`].
+    AlreadyInLibrary,
     /// Recognized official War Thunder file (e.g. `config.blk`, `aces.blk`).
     OfficialGameFile,
     /// Empty directory with no mod payload.
@@ -323,6 +325,27 @@ pub fn scan_local_game_surfaces(
         report.scanned_user_sights_dirs = deduped_sights_dirs.clone();
         scan_sights_surfaces(&deduped_sights_dirs, library, ledger, &mut report)?;
     }
+
+    // Omit candidates whose content is already byte-for-byte present in the managed library so
+    // re-scanning after non-destructive adoption does not resurface already-adopted mods.
+    let mut filtered_candidates = Vec::with_capacity(report.candidates.len());
+    for cand in report.candidates.drain(..) {
+        if let Some(matched) = cand
+            .existing_matches
+            .iter()
+            .find(|m| matches!(m.reason, DuplicateMatchReason::IdenticalContent))
+        {
+            report.skipped.push(AdoptSkippedItem {
+                kind: cand.kind,
+                path: cand.source_path,
+                reason: AdoptSkipReason::AlreadyInLibrary,
+                detail: Some(matched.display_name.clone()),
+            });
+        } else {
+            filtered_candidates.push(cand);
+        }
+    }
+    report.candidates = filtered_candidates;
 
     Ok(report)
 }

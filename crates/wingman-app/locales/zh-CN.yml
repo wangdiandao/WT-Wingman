@@ -640,6 +640,7 @@ adopt:
     binary_blk: "二进制 .blk (%{count})"
   skip:
     managed: "已纳管"
+    in_library: "已在库中"
     official: "官方文件"
     empty: "空目录"
     invalid: "未识别"

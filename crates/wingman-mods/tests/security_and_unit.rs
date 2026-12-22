@@ -2987,24 +2987,65 @@ fn two_stage_adopt_scans_all_six_surfaces_and_commits_cleanly() {
     assert_eq!(commit.loc_candidates.len(), 1);
     assert_eq!(commit.loc_candidates[0].display_name, "NewZh");
 
-    // Re-scanning after commit detects library duplicates and marks them `selected_by_default = false`!
+    // Re-scanning after commit omits already-adopted identical candidates (moving them into
+    // `skipped` with `AdoptSkipReason::AlreadyInLibrary`), leaving only non-adopted items
+    // (the stock `template_*` skin folder and the third-party localization overlay).
     let rescan = scan_local_game_surfaces(
         Some(&game_paths),
-        &[uid_a_sights, uid_b_sights, legacy_sights],
+        &[
+            uid_a_sights.clone(),
+            uid_b_sights.clone(),
+            legacy_sights.clone(),
+        ],
         &library,
         &ledger,
         None,
     )
     .unwrap();
-    for c in &rescan.candidates {
-        if c.kind != ModKind::Localization {
-            assert!(
-                !c.selected_by_default,
-                "already-adopted candidate {:?} ({:?}) must default to unchecked on rescan",
-                c.display_name, c.existing_matches
-            );
-        }
-    }
+    let rescan_non_loc: Vec<_> = rescan
+        .candidates
+        .iter()
+        .filter(|c| c.kind != ModKind::Localization)
+        .collect();
+    assert_eq!(
+        rescan_non_loc.len(),
+        1,
+        "only the unadopted template skin should remain as a non-localization candidate, got: {:?}",
+        rescan_non_loc
+            .iter()
+            .map(|c| (&c.kind, &c.display_name))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(rescan_non_loc[0].kind, ModKind::Skin);
+    assert_eq!(rescan_non_loc[0].display_name, "template_us_m1a2");
+    assert!(!rescan_non_loc[0].selected_by_default);
+
+    let skipped_in_library: Vec<_> = rescan
+        .skipped
+        .iter()
+        .filter(|s| s.reason == AdoptSkipReason::AlreadyInLibrary)
+        .collect();
+    // 1 skin + 2 sound groups + 4 sights + 2 missions + 2 hangars = 11 adopted candidates
+    assert_eq!(skipped_in_library.len(), 11);
+
+    // Modifying a local file's content changes its fingerprint, so it resurfaces as a candidate
+    // (still flagged by name/path match and unchecked by default, rather than silently hidden).
+    fs::write(
+        uid_b_sights.join("loose_root.blk"),
+        "crosshairHorVertSize:p2=4,3\ncrosshairDistHorSizeMain:p2=0.04,0.02\n",
+    )
+    .unwrap();
+    let rescan_modified = scan_local_game_surfaces(
+        Some(&game_paths),
+        &[uid_a_sights, uid_b_sights, legacy_sights],
+        &library,
+        &ledger,
+        Some(ModKind::Sight),
+    )
+    .unwrap();
+    assert_eq!(rescan_modified.candidates.len(), 1);
+    assert_eq!(rescan_modified.candidates[0].display_name, "loose_root");
+    assert!(!rescan_modified.candidates[0].selected_by_default);
 }
 
 #[test]

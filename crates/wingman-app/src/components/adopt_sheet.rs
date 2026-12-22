@@ -637,6 +637,7 @@ fn format_adopt_warning(warning: &AdoptWarning) -> String {
 fn format_skip_reason(reason: AdoptSkipReason) -> String {
     match reason {
         AdoptSkipReason::ManagedByLedger => rust_i18n::t!("adopt.skip.managed").into_owned(),
+        AdoptSkipReason::AlreadyInLibrary => rust_i18n::t!("adopt.skip.in_library").into_owned(),
         AdoptSkipReason::OfficialGameFile => rust_i18n::t!("adopt.skip.official").into_owned(),
         AdoptSkipReason::EmptyDirectory => rust_i18n::t!("adopt.skip.empty").into_owned(),
         AdoptSkipReason::InvalidOrUnrecognized => rust_i18n::t!("adopt.skip.invalid").into_owned(),

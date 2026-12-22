@@ -640,6 +640,7 @@ adopt:
     binary_blk: "Binary .blk (%{count})"
   skip:
     managed: "Managed"
+    in_library: "In library"
     official: "Official"
     empty: "Empty"
     invalid: "Unrecognized"
