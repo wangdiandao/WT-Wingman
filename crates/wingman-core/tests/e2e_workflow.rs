@@ -2118,3 +2118,101 @@ fn user_sights_override_persists_and_mixed_kind_replace_checks_selected_variant_
         "unexpected error: {err:?}"
     );
 }
+
+#[test]
+fn coordinator_two_stage_scan_commit_and_empty_legacy_adopt_skips_save() {
+    let tmp = TempDir::new().unwrap();
+    let wt_root = tmp.path().join("War Thunder");
+    setup_simulated_wt_dir(&wt_root);
+    fs::create_dir_all(wt_root.join("UserSkins/MyLocalSkin")).unwrap();
+    fs::create_dir_all(wt_root.join("sound/mod")).unwrap();
+    fs::create_dir_all(wt_root.join("UserMissions")).unwrap();
+    fs::create_dir_all(wt_root.join("lang/ThirdPartyLoc")).unwrap();
+
+    fs::write(
+        wt_root.join("UserSkins/MyLocalSkin/f_16c.blk"),
+        "name:t=\"user\"\nreplace_tex{ from:t=\"f16*\" to:t=\"f16.dds\" }\n",
+    )
+    .unwrap();
+    fs::write(wt_root.join("UserSkins/MyLocalSkin/f16.dds"), b"DDS_LOCAL").unwrap();
+    fs::write(
+        wt_root.join("sound/mod/_crew_dialogs_ground_zh.bank"),
+        b"RIFF\x14\x00\x00\x00FEV CREW",
+    )
+    .unwrap();
+    fs::write(
+        wt_root.join("UserMissions/local_drive.blk"),
+        "mission_settings{ mission{ name:t=\"local_drive\" } }\n",
+    )
+    .unwrap();
+    fs::write(
+        wt_root.join("UserMissions/usr_local_drive.csv"),
+        "<ID|readonly|noverify>;<English>\nmissions/local_drive;Local Drive\n",
+    )
+    .unwrap();
+    fs::write(
+        wt_root.join("lang/localization.blk"),
+        "locTable{\r\n  file:t=\"%lang/menu.csv\"\r\n  file:t=\"%lang/ThirdPartyLoc/custom.csv\"\r\n}\r\n",
+    )
+    .unwrap();
+    fs::write(
+        wt_root.join("lang/ThirdPartyLoc/custom.csv"),
+        "<ID|readonly|noverify>;<Chinese>\nk;v\n",
+    )
+    .unwrap();
+
+    let empty_sights = tmp.path().join("EmptyUserSights");
+    fs::create_dir_all(&empty_sights).unwrap();
+
+    let data_root = tmp.path().join("WT-Wingman-Data");
+    let data_paths = DataPaths::from_root(data_root.clone());
+    let proc_checker = ToggleProcessChecker::default();
+    let mut core =
+        WingmanCore::open_with_process_checker(data_paths, proc_checker.clone()).unwrap();
+    core.set_game_dir(wt_root.clone()).unwrap();
+    core.set_user_sights_dir(Some(empty_sights));
+    core.set_deploy_strategy(DeployStrategy::AlwaysCopy)
+        .unwrap();
+
+    // Verify empty legacy adopt does NOT rewrite `library.json` when nothing was adopted.
+    let lib_json = data_root.join("library.json");
+    assert!(!lib_json.exists());
+    assert!(core.adopt_existing_user_sights().unwrap().is_empty());
+    assert!(
+        !lib_json.exists(),
+        "adopt_existing_user_sights must not write library.json when adopted is empty"
+    );
+
+    // Create an inactive playset to enable adopted mods into without disturbing <WT_ROOT>
+    let ps = core.create_playset("Adopted Playset").unwrap();
+
+    // Stage 1: read-only scan across all surfaces
+    let scan = core.scan_local_surfaces(None).unwrap();
+    let selected: Vec<String> = scan
+        .candidates
+        .iter()
+        .filter(|c| c.selected_by_default && c.source_path.starts_with(&wt_root))
+        .map(|c| c.id.clone())
+        .collect();
+    assert_eq!(selected.len(), 5); // 2 Skins (player_private_skin + MyLocalSkin) + 1 Sound + 1 Mission + 1 Loc
+
+    // Stage 2: commit & enable in inactive playset
+    let commit = core
+        .commit_adopt_candidates(selected, Some(ps.id.clone()))
+        .unwrap();
+    assert_eq!(commit.adopted.len(), 4); // 2 Skins + 1 Sound + 1 Mission
+    assert_eq!(commit.loc_candidates.len(), 1);
+    assert_eq!(
+        commit.enabled_in_playset_id.as_deref(),
+        Some(ps.id.as_str())
+    );
+    assert!(commit.reconcile_report.is_none()); // inactive playset -> no deploy
+
+    let snap = core.snapshot_for_playset(Some(&ps.id));
+    assert_eq!(snap.skins.items.len(), 2);
+    assert!(snap.skins.items.iter().all(|s| s.enabled));
+    assert_eq!(snap.sounds.items.len(), 1);
+    assert!(snap.sounds.items[0].enabled);
+    assert_eq!(snap.missions.items.len(), 1);
+    assert!(snap.missions.items[0].enabled);
+}

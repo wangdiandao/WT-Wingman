@@ -36,12 +36,13 @@ pub use wingman_loc::{
     has_special_loc_chars, materialize_row_handle, query_workspace_handles,
 };
 pub use wingman_mods::{
-    ArchiveFormat, BankConflict, ContentOverlap, DdsTextureInfo, DuplicateMatchReason,
-    EffectiveBankEntry, ExistingModMatch, ExtractedLocPackForDiff, HangarDetails, ImportPlan,
-    ImportReport, ImportVariant, ImportedMod, IncompleteReason, MissionDetails, ModKind,
-    ReconcileReport, RejectedReason, SavedPreview, SightDetails, SightPatchReport, SkinDetails,
-    SkinExtensionMismatch, SkinFixReport, SniffOutcome, SniffResult, SniffWarning, SurfaceMask,
-    UnsupportedKind, VariantMetadata, classify_bank_domain, classify_bank_domains,
-    detect_existing_matches, is_sound_version_stale, major_minor_version, normalize_sight_scope,
-    thumb_rel_path,
+    AdoptCandidate, AdoptCandidateMetadata, AdoptCommitOptions, AdoptCommitReport, AdoptSkipReason,
+    AdoptSkippedItem, AdoptWarning, AdoptedLocCandidate, ArchiveFormat, BankConflict,
+    ContentOverlap, DdsTextureInfo, DuplicateMatchReason, EffectiveBankEntry, ExistingModMatch,
+    ExtractedLocPackForDiff, HangarDetails, ImportPlan, ImportReport, ImportVariant, ImportedMod,
+    IncompleteReason, LocalScanReport, MissionDetails, ModKind, ReconcileReport, RejectedReason,
+    SavedPreview, SightDetails, SightPatchReport, SkinDetails, SkinExtensionMismatch,
+    SkinFixReport, SniffOutcome, SniffResult, SniffWarning, SurfaceMask, UnsupportedKind,
+    VariantMetadata, classify_bank_domain, classify_bank_domains, detect_existing_matches,
+    is_sound_version_stale, major_minor_version, normalize_sight_scope, thumb_rel_path,
 };

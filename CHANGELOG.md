@@ -21,6 +21,9 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 ### Skins, Sounds & Sights
 
+- Upgraded resource sniffing and import confirmation for multi-category/nested bundles (`.zip`/`.rar`/`.7z` with single-level nested archives, content-fingerprinted `IdenticalContent` deduplication, per-variant duplicate matching, FMOD `.bank` header validation, binary `.blk` warnings, and category-grouped `ImportSheet`).
+- Added a unified two-stage local surface scanner and `AdoptSheet` confirmation drawer covering all 6 official War Thunder customization surfaces (`UserSkins/`, `sound/mod/`, all per-UID & legacy `UserSights/`, `UserMissions/`, root custom hangar `.blk`s, and third-party Paradigm A `lang/localization.blk` overlays) with selective adoption, duplicate/template notices, and optional post-adopt playset enabling.
+
 - Added a unified external preview image system for all 5 asset categories (Skins, Sounds, Sights, Hangars, Missions) stored strictly outside `<WT_ROOT>` under `<data_root>/previews/<kind>/<mod_id>.webp` (max `1600px` long-edge WebP + `640px` HiDPI `.thumb.webp` list thumbnail), with archive/folder auto-extraction (`preview.*`/`cover.*`/`screenshot.*`), optional 2D preview generation from a skin's main DDS texture, and 1-second replacement via clipboard `Ctrl+V`, drag-and-drop, or file picker.
 - Added duplicate/update detection during import allowing in-place replacement of an existing mod (preserving cover preview, favorite status, custom tags, source URL, and playset bindings) or importing as a new entry.
 - Added Duplicate Playset support cloning enabled mod bindings, sound ordering, disabled `.bank` overrides, active hangar, and per-Playset localization workspace overrides.

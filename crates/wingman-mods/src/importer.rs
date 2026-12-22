@@ -1634,22 +1634,22 @@ fn copy_mapped_payload(
     Ok(total_bytes)
 }
 
-fn existing_skin_ids(lib: &ModLibrary) -> BTreeSet<String> {
+pub(crate) fn existing_skin_ids(lib: &ModLibrary) -> BTreeSet<String> {
     lib.skins.iter().map(|r| r.id.clone()).collect()
 }
 
-fn existing_skin_deploy_folders(lib: &ModLibrary) -> BTreeSet<String> {
+pub(crate) fn existing_skin_deploy_folders(lib: &ModLibrary) -> BTreeSet<String> {
     lib.skins
         .iter()
         .map(|r| r.effective_deploy_folder().to_ascii_lowercase())
         .collect()
 }
 
-fn existing_sound_ids(lib: &ModLibrary) -> BTreeSet<String> {
+pub(crate) fn existing_sound_ids(lib: &ModLibrary) -> BTreeSet<String> {
     lib.sounds.iter().map(|r| r.id.clone()).collect()
 }
 
-fn existing_sight_ids(lib: &ModLibrary) -> BTreeSet<String> {
+pub(crate) fn existing_sight_ids(lib: &ModLibrary) -> BTreeSet<String> {
     lib.sights.iter().map(|r| r.id.clone()).collect()
 }
 
@@ -1657,15 +1657,19 @@ fn existing_loc_ids(lib: &ModLibrary) -> BTreeSet<String> {
     lib.locs.iter().map(|r| r.id.clone()).collect()
 }
 
-fn existing_hangar_ids(lib: &ModLibrary) -> BTreeSet<String> {
+pub(crate) fn existing_hangar_ids(lib: &ModLibrary) -> BTreeSet<String> {
     lib.hangars.iter().map(|r| r.id.clone()).collect()
 }
 
-fn existing_mission_ids(lib: &ModLibrary) -> BTreeSet<String> {
+pub(crate) fn existing_mission_ids(lib: &ModLibrary) -> BTreeSet<String> {
     lib.missions.iter().map(|r| r.id.clone()).collect()
 }
 
-fn generate_unique_mod_id(prefix: &str, name: &str, existing: BTreeSet<String>) -> String {
+pub(crate) fn generate_unique_mod_id(
+    prefix: &str,
+    name: &str,
+    existing: BTreeSet<String>,
+) -> String {
     let mut slug = String::new();
     let mut last_dash = false;
     for ch in name.chars() {
