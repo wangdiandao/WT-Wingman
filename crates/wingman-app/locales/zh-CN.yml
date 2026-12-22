@@ -620,6 +620,7 @@ adopt:
     invalid_bank: "无效 .bank (%{count})"
     nested_bank: "嵌套 .bank (%{count})"
     sight_no_match: "缺 matchExpClass"
+    template_sight: "官方模板"
     binary_blk: "二进制 .blk (%{count})"
   skip:
     managed: "已纳管"

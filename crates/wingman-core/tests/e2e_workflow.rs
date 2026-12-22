@@ -410,6 +410,7 @@ fn e2e_hangars_and_missions_real_samples_deploy_switch_and_vanilla_rollback() {
         WingmanCore::open_with_process_checker(data_paths, proc_checker.clone()).unwrap();
 
     core.set_game_dir(wt_root.clone()).unwrap();
+    core.set_user_sights_dir(Some(wt_root.join("UserSights")));
     core.set_deploy_strategy(DeployStrategy::AlwaysCopy)
         .unwrap();
 
@@ -747,6 +748,7 @@ fn running_game_locks_active_playset_while_allowing_inactive_playset_edits_witho
         WingmanCore::open_with_process_checker(data_paths, proc_checker.clone()).unwrap();
 
     core.set_game_dir(wt_root.clone()).unwrap();
+    core.set_user_sights_dir(Some(wt_root.join("UserSights")));
     core.set_deploy_strategy(DeployStrategy::AlwaysCopy)
         .unwrap();
 
@@ -1065,6 +1067,7 @@ fn switch_playset_keeps_shared_mods_and_skips_config_rewrite() {
     let proc_checker = ToggleProcessChecker::default();
     let mut core = WingmanCore::open_with_process_checker(data_paths, proc_checker).unwrap();
     core.set_game_dir(wt_root.clone()).unwrap();
+    core.set_user_sights_dir(Some(wt_root.join("UserSights")));
     core.set_deploy_strategy(DeployStrategy::AlwaysCopy)
         .unwrap();
 
@@ -1279,6 +1282,7 @@ fn reorder_sound_in_playset_handles_active_inactive_disabled_and_running_lock() 
     let mut core =
         WingmanCore::open_with_process_checker(data_paths, proc_checker.clone()).unwrap();
     core.set_game_dir(wt_root.clone()).unwrap();
+    core.set_user_sights_dir(Some(wt_root.join("UserSights")));
     core.set_deploy_strategy(DeployStrategy::AlwaysCopy)
         .unwrap();
 
@@ -1845,6 +1849,7 @@ fn direct_csv_workspace_fuzzy_search_diff_apply_and_zero_game_pollution() {
     let mut core =
         WingmanCore::open_with_process_checker(data_paths, proc_checker.clone()).unwrap();
     core.set_game_dir(wt_root.clone()).unwrap();
+    core.set_user_sights_dir(Some(wt_root.join("UserSights")));
 
     let ps_active = core.create_playset("直编配置").unwrap();
     let ps_other = core.create_playset("备用配置").unwrap();

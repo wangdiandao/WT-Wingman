@@ -12,7 +12,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use wingman_blk::{BlkKind, classify_blk_bytes, read_config_switches};
+use wingman_blk::{BlkKind, SightBlkInfo, classify_blk_bytes, read_config_switches};
 use wingman_config::{
     DataPaths, DeploymentLedger, HangarRecord, ManagedSurface, MissionRecord, ModKind, ModLibrary,
     SightRecord, SightScope, SkinRecord, SoundDomainTag, SoundModRecord, normalize_ledger_key,
@@ -39,6 +39,10 @@ use crate::sound::{classify_bank_domain, classify_bank_domains, is_valid_fmod_ba
 /// Minimum number of unmanaged vehicle target folders inside a single `UserSights/` root that
 /// triggers aggregation into a single structured sight pack candidate.
 const MULTI_VEHICLE_SIGHT_PACK_THRESHOLD: usize = 3;
+
+/// Official War Thunder subdirectories inside `UserSights/` that store game-managed
+/// built-in sight presets rather than custom user sight reticles.
+const OFFICIAL_USER_SIGHTS_DIRS: &[&str] = &["tank_sight_presets"];
 
 /// Known official War Thunder root `.blk` filenames excluded from custom hangar scanning.
 const OFFICIAL_ROOT_BLK_FILES: &[&str] = &[
@@ -72,6 +76,9 @@ pub enum AdoptWarning {
     NestedSoundBankFiles { files: Vec<String> },
     /// Bare sight `.blk` file(s) lack a populated `matchExpClass` block.
     SightMissingMatchExpClass { blk_files: Vec<String> },
+    /// Sight file(s) match War Thunder's stock auto-generated grid sight template
+    /// (`sight_1.blk` with no custom drawing geometry).
+    TemplateSightFile,
     /// One or more binary (compiled) `.blk` files were encountered and skipped.
     BinaryBlkSkipped { files: Vec<String> },
 }
@@ -138,7 +145,8 @@ pub struct AdoptCandidate {
     /// Total number of files belonging to this candidate.
     pub file_count: usize,
     /// Whether this candidate should be pre-checked in the `AdoptSheet` confirmation UI.
-    /// Defaults to `false` for library duplicates and stock `template_*` skin folders.
+    /// Defaults to `false` for library duplicates, stock `template_*` skin folders, and
+    /// unmodified stock `sight_1.blk` templates.
     pub selected_by_default: bool,
     /// Real file-derived category metadata.
     pub metadata: AdoptCandidateMetadata,
@@ -1075,6 +1083,16 @@ fn scan_sights_surfaces(
                 continue;
             }
 
+            if is_official_user_sights_dir(name) {
+                report.skipped.push(AdoptSkippedItem {
+                    kind: ModKind::Sight,
+                    path: entry,
+                    reason: AdoptSkipReason::OfficialGameFile,
+                    detail: Some("built-in sight presets directory".to_owned()),
+                });
+                continue;
+            }
+
             let dir_rel = PathBuf::from("UserSights").join(name);
             if managed_sight_keys.contains(&normalize_ledger_key(&dir_rel)) {
                 report.skipped.push(AdoptSkippedItem {
@@ -1249,6 +1267,25 @@ struct ScannedSightBlk {
     full_path: PathBuf,
     byte_size: u64,
     missing_match_exp_class: bool,
+    is_stock_template: bool,
+}
+
+fn is_official_user_sights_dir(name: &str) -> bool {
+    OFFICIAL_USER_SIGHTS_DIRS
+        .iter()
+        .any(|reserved| name.eq_ignore_ascii_case(reserved))
+}
+
+fn is_stock_sight_template(path: &Path, info: &SightBlkInfo) -> bool {
+    let is_stock_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("sight_1.blk"));
+    is_stock_name
+        && info.line_count == 0
+        && info.circle_count == 0
+        && info.text_count == 0
+        && info.quad_count == 0
 }
 
 fn inspect_sight_blk_file(
@@ -1260,12 +1297,16 @@ fn inspect_sight_blk_file(
     let bytes = fs::read(full_path).ok()?;
     let byte_size = bytes.len() as u64;
     match classify_blk_bytes(&bytes, Some(rel_path)) {
-        BlkKind::Sight(info) => Some(ScannedSightBlk {
-            rel_path: rel_path.to_owned(),
-            full_path: full_path.to_path_buf(),
-            byte_size,
-            missing_match_exp_class: info.match_exp_classes.is_empty(),
-        }),
+        BlkKind::Sight(info) => {
+            let is_stock_template = is_stock_sight_template(full_path, &info);
+            Some(ScannedSightBlk {
+                rel_path: rel_path.to_owned(),
+                full_path: full_path.to_path_buf(),
+                byte_size,
+                missing_match_exp_class: info.match_exp_classes.is_empty(),
+                is_stock_template,
+            })
+        }
         BlkKind::Binary(_) => {
             report.skipped.push(AdoptSkippedItem {
                 kind: ModKind::Sight,
@@ -1333,6 +1374,9 @@ fn build_bare_sight_candidate(
     let is_duplicate = has_strong_duplicate(&existing_matches);
 
     let mut warnings = Vec::new();
+    if blk.is_stock_template {
+        warnings.push(AdoptWarning::TemplateSightFile);
+    }
     if scope == SightScope::AllTanks && blk.missing_match_exp_class {
         warnings.push(AdoptWarning::SightMissingMatchExpClass {
             blk_files: vec![fname.clone()],
@@ -1347,7 +1391,7 @@ fn build_bare_sight_candidate(
         extra_source_paths: vec![blk.full_path],
         byte_size: blk.byte_size,
         file_count: 1,
-        selected_by_default: !is_duplicate,
+        selected_by_default: !is_duplicate && !blk.is_stock_template,
         metadata: AdoptCandidateMetadata::Sight {
             blk_files: vec![fname],
             scope,
@@ -1423,6 +1467,12 @@ fn build_structured_sight_candidate(
     let existing_matches = detect_variant_matches(&probe_variant, Some(&display_name), library);
     let is_duplicate = has_strong_duplicate(&existing_matches);
 
+    let all_stock_templates = !blks.is_empty() && blks.iter().all(|b| b.is_stock_template);
+    let mut warnings = Vec::new();
+    if all_stock_templates {
+        warnings.push(AdoptWarning::TemplateSightFile);
+    }
+
     AdoptCandidate {
         id: format!("adopt-sight-{seq}"),
         kind: ModKind::Sight,
@@ -1431,7 +1481,7 @@ fn build_structured_sight_candidate(
         extra_source_paths: extra_paths,
         byte_size,
         file_count,
-        selected_by_default: !is_duplicate,
+        selected_by_default: !is_duplicate && !all_stock_templates,
         metadata: AdoptCandidateMetadata::Sight {
             blk_files,
             scope,
@@ -1440,7 +1490,7 @@ fn build_structured_sight_candidate(
             source_sights_root: sights_root.to_path_buf(),
             is_aggregated_pack,
         },
-        warnings: Vec::new(),
+        warnings,
         existing_matches,
         content_fingerprint: fp,
     }

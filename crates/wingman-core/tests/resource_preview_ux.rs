@@ -137,6 +137,7 @@ fn preview_lifecycle_metadata_dds_fallback_and_cleanup() {
         WingmanCore::open_with_process_checker(data_paths.clone(), MockProcessChecker::idle())
             .unwrap();
     core.set_game_dir(wt_root.clone()).unwrap();
+    core.set_user_sights_dir(Some(wt_root.join("UserSights")));
     let ps = core.create_playset("Combat").unwrap();
     core.switch_playset(Some(ps.id.clone())).unwrap();
 
@@ -291,6 +292,7 @@ fn duplicate_detection_in_place_replace_preserves_metadata_and_reconciles() {
         WingmanCore::open_with_process_checker(data_paths.clone(), MockProcessChecker::idle())
             .unwrap();
     core.set_game_dir(wt_root.clone()).unwrap();
+    core.set_user_sights_dir(Some(wt_root.join("UserSights")));
     let ps = core.create_playset("Main").unwrap();
     core.switch_playset(Some(ps.id.clone())).unwrap();
 
@@ -409,6 +411,7 @@ fn sound_domain_batch_toggle_sight_geometry_batch_ops_and_duplicate_playset() {
         WingmanCore::open_with_process_checker(data_paths.clone(), MockProcessChecker::idle())
             .unwrap();
     core.set_game_dir(wt_root.clone()).unwrap();
+    core.set_user_sights_dir(Some(wt_root.join("UserSights")));
     let ps = core.create_playset("Base").unwrap();
     core.switch_playset(Some(ps.id.clone())).unwrap();
 

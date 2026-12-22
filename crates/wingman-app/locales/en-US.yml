@@ -620,6 +620,7 @@ adopt:
     invalid_bank: "Invalid .bank (%{count})"
     nested_bank: "Nested .bank (%{count})"
     sight_no_match: "No matchExpClass"
+    template_sight: "Template"
     binary_blk: "Binary .blk (%{count})"
   skip:
     managed: "Managed"
