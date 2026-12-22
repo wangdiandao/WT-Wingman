@@ -590,6 +590,9 @@ mod tests {
             favorite: false,
             tags: vec![],
             source_url: None,
+            fmod_format_version: None,
+            locales: vec![],
+            has_masterbank: false,
         });
         store.library.upsert_sight(SightRecord {
             id: "sight-1".into(),
@@ -1059,6 +1062,9 @@ playsets = []
             favorite: false,
             tags: vec![],
             source_url: None,
+            fmod_format_version: None,
+            locales: vec![],
+            has_masterbank: false,
         });
         library.upsert_sight(SightRecord {
             id: "sight-idx".into(),

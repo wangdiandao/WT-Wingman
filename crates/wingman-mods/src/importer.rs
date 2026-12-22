@@ -402,6 +402,13 @@ pub fn import_from_extracted(
                         .unwrap_or((None, None)),
                 );
 
+                let fmod_format_version = bank_files.iter().find_map(|name| {
+                    crate::sound::inspect_fmod_bank_header(&dest_dir.join(name))
+                        .and_then(|info| info.format_version)
+                });
+                let locales = crate::sound::classify_bank_locales(bank_files);
+                let has_masterbank = crate::sound::has_masterbank(bank_files);
+
                 let rec = SoundModRecord {
                     id,
                     display_name,
@@ -419,6 +426,9 @@ pub fn import_from_extracted(
                         .map(|p| p.tags.clone())
                         .unwrap_or_default(),
                     source_url: existing.as_ref().and_then(|p| p.source_url.clone()),
+                    fmod_format_version,
+                    locales,
+                    has_masterbank,
                 };
                 library.upsert_sound(rec.clone());
                 ImportedMod::Sound(rec)
@@ -1072,6 +1082,12 @@ pub fn scan_and_adopt_sound_mods(
     }
     bank_files.sort_by_key(|b| b.to_ascii_lowercase());
     let domain_tags = crate::sound::classify_bank_domains(&bank_files);
+    let fmod_format_version = bank_files.iter().find_map(|name| {
+        crate::sound::inspect_fmod_bank_header(&dest_dir.join(name))
+            .and_then(|info| info.format_version)
+    });
+    let locales = crate::sound::classify_bank_locales(&bank_files);
+    let has_masterbank = crate::sound::has_masterbank(&bank_files);
     let rec = SoundModRecord {
         id,
         display_name,
@@ -1086,6 +1102,9 @@ pub fn scan_and_adopt_sound_mods(
         favorite: false,
         tags: Vec::new(),
         source_url: None,
+        fmod_format_version,
+        locales,
+        has_masterbank,
     };
     library.upsert_sound(rec.clone());
     Ok(vec![rec])
