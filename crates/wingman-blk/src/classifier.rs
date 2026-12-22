@@ -202,14 +202,15 @@ pub fn classify_blk_document(doc: &BlkDocument, file_name: Option<&str>) -> BlkK
         return BlkKind::Sight(info);
     }
 
-    // 4. Hangar
-    if let Some(info) = try_classify_hangar(doc) {
-        return BlkKind::Hangar(info);
-    }
-
-    // 5. Mission
+    // 4. Mission (check before Hangar so missions with `mission_settings` are never
+    //    misclassified as hangars when they also contain `unitPos` / `cameraPlanes`).
     if let Some(info) = try_classify_mission(doc) {
         return BlkKind::Mission(info);
+    }
+
+    // 5. Hangar
+    if let Some(info) = try_classify_hangar(doc) {
+        return BlkKind::Hangar(info);
     }
 
     BlkKind::Unknown
@@ -453,7 +454,7 @@ fn count_subblocks(doc: &BlkDocument, container_names: &[&str], child_name: &str
 }
 
 fn try_classify_hangar(doc: &BlkDocument) -> Option<HangarBlkInfo> {
-    let is_hangar = doc.properties().any(|prop| {
+    let is_hangar_prop = doc.properties().any(|prop| {
         let k = prop.key.as_str();
         k.eq_ignore_ascii_case("hangarMission")
             || k.eq_ignore_ascii_case("objectSphereDefaultScreenAspectRatio")
@@ -462,9 +463,21 @@ fn try_classify_hangar(doc: &BlkDocument) -> Option<HangarBlkInfo> {
             || k.eq_ignore_ascii_case("additionalHangarCameraBias")
             || k.eq_ignore_ascii_case("objectSphereTankYFactor")
             || k.eq_ignore_ascii_case("objectSphereAirplaneYFactor")
+            || k.eq_ignore_ascii_case("cameraTargetPos")
+            || k.eq_ignore_ascii_case("unitPos")
+            || k.eq_ignore_ascii_case("dof_near_amount")
+            || k.eq_ignore_ascii_case("dof_far_amount")
     });
 
-    if !is_hangar {
+    let is_hangar_block = doc.blocks().any(|block| {
+        let n = block.name.as_str();
+        n.eq_ignore_ascii_case("hangar_field")
+            || n.eq_ignore_ascii_case("hangar_camera")
+            || n.eq_ignore_ascii_case("backgroundModel")
+            || n.eq_ignore_ascii_case("modelPos")
+    });
+
+    if !is_hangar_prop && !is_hangar_block {
         return None;
     }
 

@@ -89,6 +89,9 @@ pub struct ExtractedSource {
     pub files: Vec<ExtractedFile>,
     pub stripped_executables: Vec<String>,
     pub unwrapped_nested_archive: Option<String>,
+    /// All nested archives unwrapped at depth 1 (populated when 1 or more inner archives were
+    /// extracted from an outer archive or raw directory).
+    pub unwrapped_nested_archives: Vec<String>,
 }
 
 impl ExtractedSource {
@@ -320,7 +323,29 @@ fn extract_source_inner(
     depth: usize,
 ) -> Result<ExtractedSource, ModsError> {
     match format {
-        ArchiveFormat::Directory => scan_raw_directory(path, budget),
+        ArchiveFormat::Directory => {
+            let scanned = scan_raw_directory(path, budget)?;
+            if depth < budget.max_nested_depth && !has_direct_mod_payload(&scanned.files) {
+                let nested_archives: Vec<&ExtractedFile> = scanned
+                    .files
+                    .iter()
+                    .filter(|f| is_archive_file_by_magic(&f.disk_path))
+                    .collect();
+                if !nested_archives.is_empty() {
+                    return unwrap_nested_archives(
+                        path,
+                        ArchiveFormat::Directory,
+                        &scanned.files,
+                        &nested_archives,
+                        scanned.stripped_executables.clone(),
+                        staging_parent,
+                        budget,
+                        depth,
+                    );
+                }
+            }
+            Ok(scanned)
+        }
         ArchiveFormat::SingleFile => stage_single_file(path, staging_parent),
         ArchiveFormat::Zip | ArchiveFormat::Rar | ArchiveFormat::SevenZip => {
             let temp_dir = create_staging_temp_dir(staging_parent, path)?;
@@ -363,32 +388,26 @@ fn extract_source_inner(
             extracted_files.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
             stripped_executables.sort();
 
-            // Single-level nested archive inspection (e.g. `#9603` `莉莉丝文本包v1.0.zip` -> `莉莉丝文本包.zip` + README.txt)
+            // Single-level nested archive inspection (depth <= max_nested_depth):
+            // supports BOTH single inner archive (e.g. `#9603`) and multi-archive bundles,
+            // preserving any outer preview images as fallback covers.
             if depth < budget.max_nested_depth && !has_direct_mod_payload(&extracted_files) {
                 let nested_archives: Vec<&ExtractedFile> = extracted_files
                     .iter()
                     .filter(|f| is_archive_file_by_magic(&f.disk_path))
                     .collect();
 
-                if nested_archives.len() == 1 {
-                    let inner = nested_archives[0];
-                    let inner_name = inner.relative_path.clone();
-                    let inner_format = detect_source_format(&inner.disk_path)?;
-                    let mut inner_source = extract_source_inner(
-                        &inner.disk_path,
-                        inner_format,
+                if !nested_archives.is_empty() {
+                    return unwrap_nested_archives(
+                        path,
+                        format,
+                        &extracted_files,
+                        &nested_archives,
+                        stripped_executables,
                         staging_parent,
                         budget,
-                        depth + 1,
-                    )?;
-                    inner_source.source_path = path.to_path_buf();
-                    inner_source.format = format;
-                    inner_source
-                        .stripped_executables
-                        .extend(stripped_executables);
-                    inner_source.stripped_executables.sort();
-                    inner_source.unwrapped_nested_archive = Some(inner_name);
-                    return Ok(inner_source);
+                        depth,
+                    );
                 }
             }
 
@@ -401,8 +420,208 @@ fn extract_source_inner(
                 files: extracted_files,
                 stripped_executables,
                 unwrapped_nested_archive: None,
+                unwrapped_nested_archives: Vec::new(),
             })
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn unwrap_nested_archives(
+    outer_path: &Path,
+    outer_format: ArchiveFormat,
+    outer_files: &[ExtractedFile],
+    nested_archives: &[&ExtractedFile],
+    mut outer_stripped: Vec<String>,
+    staging_parent: Option<&Path>,
+    budget: ExtractBudget,
+    depth: usize,
+) -> Result<ExtractedSource, ModsError> {
+    let outer_previews: Vec<&ExtractedFile> = outer_files
+        .iter()
+        .filter(|f| is_preview_image_filename(&f.relative_path))
+        .collect();
+
+    if nested_archives.len() == 1 {
+        let inner = nested_archives[0];
+        let inner_name = inner.relative_path.clone();
+        let inner_format = detect_source_format(&inner.disk_path)?;
+        let mut inner_source = extract_source_inner(
+            &inner.disk_path,
+            inner_format,
+            staging_parent,
+            budget,
+            depth + 1,
+        )?;
+        // Preserve outer preview image as a fallback cover when the inner archive has none.
+        let inner_has_preview = inner_source
+            .files
+            .iter()
+            .any(|f| is_preview_image_filename(&f.relative_path));
+        if !inner_has_preview
+            && let Some(preview) = outer_previews.first()
+            && let Some(fname) = preview.relative_path.rsplit('/').next()
+        {
+            let dst = inner_source.root_dir.join(fname);
+            if !dst.exists()
+                && let Ok(copied) = fs::copy(&preview.disk_path, &dst)
+            {
+                inner_source.files.push(ExtractedFile {
+                    relative_path: fname.to_owned(),
+                    disk_path: dst,
+                    byte_size: copied,
+                });
+                inner_source
+                    .files
+                    .sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
+            }
+        }
+
+        inner_source.source_path = outer_path.to_path_buf();
+        inner_source.format = outer_format;
+        inner_source.stripped_executables.extend(outer_stripped);
+        inner_source.stripped_executables.sort();
+        inner_source.unwrapped_nested_archive = Some(inner_name.clone());
+        inner_source.unwrapped_nested_archives = vec![inner_name];
+        return Ok(inner_source);
+    }
+
+    // Multiple nested archives: extract each into `<combined_root>/<inner_stem>/...` under the
+    // shared security budget so each archive remains an isolated variant/subtree.
+    let combined_temp = create_staging_temp_dir(staging_parent, outer_path)?;
+    let combined_root = combined_temp.path().to_path_buf();
+    let mut combined_files: Vec<ExtractedFile> = Vec::new();
+    let mut unwrapped_names: Vec<String> = Vec::with_capacity(nested_archives.len());
+    let mut used_stems: HashSet<String> = HashSet::new();
+    let mut remaining_files = budget.max_files;
+    let mut remaining_bytes = budget.max_total_bytes;
+
+    for (idx, inner) in nested_archives.iter().enumerate() {
+        let inner_format = detect_source_format(&inner.disk_path)?;
+        let sub_budget = ExtractBudget {
+            max_files: remaining_files,
+            max_total_bytes: remaining_bytes,
+            max_nested_depth: depth + 1,
+        };
+        let sub_stem_raw = Path::new(&inner.relative_path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("archive");
+        let mut sub_stem = sub_stem_raw.to_owned();
+        if !used_stems.insert(sub_stem.to_ascii_lowercase()) {
+            sub_stem = format!("{sub_stem_raw}_{idx}");
+            used_stems.insert(sub_stem.to_ascii_lowercase());
+        }
+
+        let sub_dest = combined_root.join(&sub_stem);
+        fs::create_dir_all(&sub_dest).map_err(|e| ModsError::io(&sub_dest, e))?;
+        let mut sub_files = Vec::new();
+        let mut sub_stripped = Vec::new();
+
+        match inner_format {
+            ArchiveFormat::Zip => extract_zip(
+                &inner.disk_path,
+                &sub_dest,
+                sub_budget,
+                &mut sub_files,
+                &mut sub_stripped,
+            )?,
+            ArchiveFormat::Rar => extract_rar(
+                &inner.disk_path,
+                &sub_dest,
+                sub_budget,
+                &mut sub_files,
+                &mut sub_stripped,
+            )?,
+            ArchiveFormat::SevenZip => extract_7z(
+                &inner.disk_path,
+                &sub_dest,
+                sub_budget,
+                &mut sub_files,
+                &mut sub_stripped,
+            )?,
+            _ => continue,
+        }
+
+        let sub_bytes: u64 = sub_files.iter().map(|f| f.byte_size).sum();
+        remaining_files = remaining_files.saturating_sub(sub_files.len());
+        remaining_bytes = remaining_bytes.saturating_sub(sub_bytes);
+        outer_stripped.extend(sub_stripped);
+        unwrapped_names.push(inner.relative_path.clone());
+
+        for f in sub_files {
+            combined_files.push(ExtractedFile {
+                relative_path: format!("{sub_stem}/{}", f.relative_path),
+                disk_path: f.disk_path,
+                byte_size: f.byte_size,
+            });
+        }
+    }
+
+    // Carry over outer preview image if none of the inner archives supplied one.
+    let combined_has_preview = combined_files
+        .iter()
+        .any(|f| is_preview_image_filename(&f.relative_path));
+    if !combined_has_preview
+        && let Some(preview) = outer_previews.first()
+        && let Some(fname) = preview.relative_path.rsplit('/').next()
+    {
+        let dst = combined_root.join(fname);
+        if !dst.exists()
+            && let Ok(copied) = fs::copy(&preview.disk_path, &dst)
+        {
+            combined_files.push(ExtractedFile {
+                relative_path: fname.to_owned(),
+                disk_path: dst,
+                byte_size: copied,
+            });
+        }
+    }
+
+    combined_files.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
+    outer_stripped.sort();
+
+    Ok(ExtractedSource {
+        _temp_dir: Some(combined_temp),
+        loc_pack_cache: OnceLock::new(),
+        root_dir: combined_root,
+        source_path: outer_path.to_path_buf(),
+        format: outer_format,
+        files: combined_files,
+        stripped_executables: outer_stripped,
+        unwrapped_nested_archive: unwrapped_names.first().cloned(),
+        unwrapped_nested_archives: unwrapped_names,
+    })
+}
+
+fn is_preview_image_filename(rel: &str) -> bool {
+    let lower = rel.rsplit('/').next().unwrap_or(rel).to_ascii_lowercase();
+    lower.ends_with(".png")
+        || lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg")
+        || lower.ends_with(".webp")
+}
+
+fn classify_archive_error(path: &Path, message: String) -> ModsError {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("password")
+        || lower.contains("encrypted")
+        || lower.contains("bad password")
+        || lower.contains("wrong password")
+    {
+        return ModsError::PasswordProtected(path.to_path_buf());
+    }
+    if lower.contains("missing volume")
+        || lower.contains("next volume")
+        || lower.contains("multi-volume")
+        || lower.contains("part") && lower.contains("volume")
+    {
+        return ModsError::MultiVolumeIncomplete(path.to_path_buf());
+    }
+    ModsError::ArchiveCorrupt {
+        path: path.to_path_buf(),
+        message,
     }
 }
 
@@ -454,6 +673,7 @@ fn stage_single_file(
             files: Vec::new(),
             stripped_executables: vec![normalized],
             unwrapped_nested_archive: None,
+            unwrapped_nested_archives: Vec::new(),
         });
     }
 
@@ -474,6 +694,7 @@ fn stage_single_file(
         }],
         stripped_executables: Vec::new(),
         unwrapped_nested_archive: None,
+        unwrapped_nested_archives: Vec::new(),
     })
 }
 
@@ -503,6 +724,7 @@ fn scan_raw_directory(root: &Path, budget: ExtractBudget) -> Result<ExtractedSou
         files,
         stripped_executables,
         unwrapped_nested_archive: None,
+        unwrapped_nested_archives: Vec::new(),
     })
 }
 
@@ -615,20 +837,17 @@ fn extract_zip(
     stripped_executables: &mut Vec<String>,
 ) -> Result<(), ModsError> {
     let file = File::open(archive_path).map_err(|e| ModsError::io(archive_path, e))?;
-    let mut archive = zip::ZipArchive::new(file).map_err(|e| ModsError::ArchiveCorrupt {
-        path: archive_path.to_path_buf(),
-        message: e.to_string(),
-    })?;
+    let mut archive = zip::ZipArchive::new(file)
+        .map_err(|e| classify_archive_error(archive_path, e.to_string()))?;
 
     let mut total_bytes = 0u64;
     let mut created_dirs: HashSet<PathBuf> = HashSet::new();
     created_dirs.insert(dest_root.to_path_buf());
 
     for i in 0..archive.len() {
-        let mut entry = archive.by_index(i).map_err(|e| ModsError::ArchiveCorrupt {
-            path: archive_path.to_path_buf(),
-            message: e.to_string(),
-        })?;
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| classify_archive_error(archive_path, e.to_string()))?;
 
         let decoded_name = decode_zip_entry_name(&entry);
 
@@ -698,10 +917,7 @@ fn extract_rar(
 ) -> Result<(), ModsError> {
     let mut cursor = unrar::Archive::new(archive_path)
         .open_for_processing()
-        .map_err(|e| ModsError::ArchiveCorrupt {
-            path: archive_path.to_path_buf(),
-            message: e.to_string(),
-        })?;
+        .map_err(|e| classify_archive_error(archive_path, e.to_string()))?;
 
     let mut total_bytes = 0u64;
     let mut created_dirs: HashSet<PathBuf> = HashSet::new();
@@ -709,10 +925,7 @@ fn extract_rar(
 
     while let Some(header_cursor) = cursor
         .read_header()
-        .map_err(|e| ModsError::ArchiveCorrupt {
-            path: archive_path.to_path_buf(),
-            message: e.to_string(),
-        })?
+        .map_err(|e| classify_archive_error(archive_path, e.to_string()))?
     {
         let entry = header_cursor.entry();
         let raw_name = entry.filename.to_string_lossy().into_owned();
@@ -786,10 +999,7 @@ fn extract_rar(
 
         cursor = header_cursor
             .extract_to(&out_path)
-            .map_err(|e| ModsError::ArchiveCorrupt {
-                path: archive_path.to_path_buf(),
-                message: e.to_string(),
-            })?;
+            .map_err(|e| classify_archive_error(archive_path, e.to_string()))?;
 
         let actual_size = fs::metadata(&out_path)
             .map(|m| m.len())
@@ -918,10 +1128,7 @@ fn extract_7z(
         return Err(err);
     }
 
-    res.map_err(|e| ModsError::ArchiveCorrupt {
-        path: archive_path.to_path_buf(),
-        message: e.to_string(),
-    })?;
+    res.map_err(|e| classify_archive_error(archive_path, e.to_string()))?;
 
     Ok(())
 }
