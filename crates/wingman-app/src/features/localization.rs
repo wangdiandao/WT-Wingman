@@ -22,21 +22,23 @@ use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Anchor, AnyElement, App, AppContext as _, Context, Entity, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, Render, Role, ScrollHandle, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Task, UniformListScrollHandle, Window, div,
-    px, uniform_list,
+    Anchor, AnyElement, App, AppContext as _, Context, Entity, Hsla, InteractiveElement,
+    IntoElement, MouseButton, ParentElement, PathPromptOptions, Render, Role, ScrollHandle,
+    SharedString, StatefulInteractiveElement, Styled, Subscription, Task,
+    UniformListScrollHandle, Window, div, px, uniform_list,
 };
 use gpui_material::theme::ColorRole;
 use gpui_material::{
-    Button, ButtonVariant, Checkbox, CheckboxState, Chip, ControlSize, Dialog, DialogState,
-    Divider, EmptyView, IconButton, Menu, MenuItem, MenuItemStyle, MenuSurfaceStyle, Scrollbar,
-    SemanticTone, SplitButton, Text, TextField, TextFieldEvent, TextFieldState, Tooltip,
+    Banner, Button, ButtonVariant, Checkbox, CheckboxState, Chip, ControlSize, Dialog,
+    DialogState, Divider, EmptyView, IconButton, Menu, MenuItem, MenuItemStyle, MenuSurfaceStyle,
+    Scrollbar, SemanticTone, Sheet, SheetEdge, SheetMode, SheetPlacement, SplitButton, Text,
+    TextField, TextFieldEvent, TextFieldState, Tooltip,
 };
 use gpui_material_symbols::Symbol;
 use wingman_core::{
     LocBaseCatalog, LocDiffApplyItem, LocDiffKind, LocPackDiffPreview, LocQueryParams,
-    LocQueryScope, LocRowHandle, LocRowView, LocSourceKind, LocSourceSummary, LocWorkspace,
+    LocQueryScope, LocRowHandle, LocRowView, LocSourceKind, LocSourceSummary, LocValidationIssue,
+    LocValidationKind, LocValidationSeverity, LocWorkspace, extract_color_tags,
     materialize_row_handle, query_workspace_handles,
 };
 use wingman_editor::{CodeEditor, EditorLanguage, EditorState, create_editor_state};
@@ -45,7 +47,7 @@ use crate::components::import_sheet::loc_paradigm_label;
 use crate::components::{TOOLBAR_CONTROL_HEIGHT_PX, render_toolbar_search_field, tonal_pill};
 use crate::icons::{symbol_icon, symbol_icon_filled};
 use crate::store::{AppStore, discard_staged_on_core, format_core_error, lock_and_run_for_manage};
-use crate::theme::role_color;
+use crate::theme::{argb_hsla, role_color};
 
 const SIDEBAR_WIDTH_PX: f32 = 204.0;
 const AUTO_COLLAPSE_VIEWPORT_PX: f32 = 960.0;
@@ -326,6 +328,7 @@ pub struct LocalizationView {
     search_input: Entity<TextFieldState>,
     language_menu_open: bool,
     sources_menu_open: bool,
+    more_menu_open: bool,
 
     // Virtualized handle-based table cache (zero per-row String allocations) + async search
     catalog_snapshot: Arc<LocBaseCatalog>,
@@ -339,10 +342,19 @@ pub struct LocalizationView {
     cached_total: usize,
     table_scroll: UniformListScrollHandle,
 
-    // Inline instant-auto-save cell editing
+    // Inline instant-auto-save cell editing + real-time validation
     editing_cell: Option<(String, String, String, String)>, // (csv, key, lang, initial_value)
     inline_input: Entity<TextFieldState>,
     inline_focus_pending: bool,
+    inline_validation_issues: Vec<LocValidationIssue>,
+
+    // Detail edit drawer with live validation & color swatches
+    detail_sheet: Entity<DialogState>,
+    detail_row: Option<LocRowView>,
+    detail_input: Entity<TextFieldState>,
+    detail_issues: Vec<LocValidationIssue>,
+    detail_colors: Vec<String>,
+    detail_scroll: ScrollHandle,
 
     // Raw CSV syntax-highlighted preview via wingman-editor
     csv_source_mode: bool,
@@ -352,6 +364,15 @@ pub struct LocalizationView {
 
     // Global Reset confirmation dialog
     reset_all_dialog: Entity<DialogState>,
+
+    // Copy language column dialog
+    copy_lang_dialog: Entity<DialogState>,
+    copy_from_lang: String,
+    copy_to_lang: String,
+    copy_only_empty: bool,
+    copy_from_menu_open: bool,
+    copy_to_menu_open: bool,
+    exporting_pack: bool,
 
     // Full-width Import Diff Review session
     diff_session: Option<LocDiffSession>,
@@ -370,8 +391,11 @@ impl LocalizationView {
     ) -> Self {
         let search_input = cx.new(|cx| TextFieldState::new(window, cx));
         let inline_input = cx.new(|cx| TextFieldState::new(window, cx));
+        let detail_input = cx.new(|cx| TextFieldState::new(window, cx));
         let diff_search_input = cx.new(|cx| TextFieldState::new(window, cx));
         let reset_all_dialog = cx.new(DialogState::new);
+        let detail_sheet = cx.new(DialogState::new);
+        let copy_lang_dialog = cx.new(DialogState::new);
 
         let default_lang = {
             let s = store.read(cx);
@@ -413,10 +437,24 @@ impl LocalizationView {
             &inline_input,
             window,
             |this, _, ev: &TextFieldEvent, window, cx| match ev {
+                TextFieldEvent::Change => {
+                    this.refresh_inline_validation(cx);
+                    cx.notify();
+                }
                 TextFieldEvent::PressEnter { .. } | TextFieldEvent::Blur => {
                     this.commit_inline_edit(window, cx);
                 }
                 _ => {}
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &detail_input,
+            window,
+            |this, _, ev: &TextFieldEvent, _window, cx| {
+                if matches!(ev, TextFieldEvent::Change) {
+                    this.refresh_detail_validation(cx);
+                    cx.notify();
+                }
             },
         ));
 
@@ -427,11 +465,12 @@ impl LocalizationView {
             sidebar_user_toggled: false,
             sidebar_scroll: ScrollHandle::new(),
             scope: LocQueryScope::AllFiles,
-            selected_language: default_lang,
+            selected_language: default_lang.clone(),
             source_filter: None,
             search_input,
             language_menu_open: false,
             sources_menu_open: false,
+            more_menu_open: false,
             catalog_snapshot: Arc::new(LocBaseCatalog::default()),
             workspace_snapshot: Arc::new(LocWorkspace::new("vanilla")),
             query_cache_key: None,
@@ -445,11 +484,25 @@ impl LocalizationView {
             editing_cell: None,
             inline_input,
             inline_focus_pending: false,
+            inline_validation_issues: Vec::new(),
+            detail_sheet,
+            detail_row: None,
+            detail_input,
+            detail_issues: Vec::new(),
+            detail_colors: Vec::new(),
+            detail_scroll: ScrollHandle::new(),
             csv_source_mode: false,
             csv_source_editor: None,
             csv_source_cache_key: None,
             csv_source_task: None,
             reset_all_dialog,
+            copy_lang_dialog,
+            copy_from_lang: String::new(),
+            copy_to_lang: default_lang,
+            copy_only_empty: true,
+            copy_from_menu_open: false,
+            copy_to_menu_open: false,
+            exporting_pack: false,
             diff_session: None,
             diff_search_input,
             _subscriptions: subscriptions,
@@ -733,6 +786,240 @@ impl LocalizationView {
         self.csv_source_cache_key = Some(key);
     }
 
+    fn validate_entry_text(
+        &self,
+        target_csv: &str,
+        key: &str,
+        language: &str,
+        edited: &str,
+        cx: &App,
+    ) -> Vec<LocValidationIssue> {
+        let core = self.store.read(cx).core_handle();
+        let guard = core.lock().expect("WingmanCore mutex poisoned");
+        guard.validate_loc_entry_text(target_csv, key, language, edited)
+    }
+
+    fn refresh_inline_validation(&mut self, cx: &App) {
+        if let Some((csv, key, lang, _)) = self.editing_cell.clone() {
+            let val = self.inline_input.read(cx).value().to_string();
+            self.inline_validation_issues =
+                self.validate_entry_text(&csv, &key, &lang, &val, cx);
+        } else {
+            self.inline_validation_issues.clear();
+        }
+    }
+
+    fn refresh_detail_validation(&mut self, cx: &App) {
+        if let Some(row) = self.detail_row.clone() {
+            let val = self.detail_input.read(cx).value().to_string();
+            self.detail_issues =
+                self.validate_entry_text(&row.target_csv, &row.key, &row.language, &val, cx);
+            self.detail_colors = extract_color_tags(&val);
+        } else {
+            self.detail_issues.clear();
+            self.detail_colors.clear();
+        }
+    }
+
+    fn open_detail_drawer(
+        &mut self,
+        row: LocRowView,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.editing_cell = None;
+        self.inline_validation_issues.clear();
+        let val = row.current_value.clone();
+        self.detail_input
+            .update(cx, |input, cx| input.set_value(val.clone(), window, cx));
+        self.detail_issues =
+            self.validate_entry_text(&row.target_csv, &row.key, &row.language, &val, cx);
+        self.detail_colors = extract_color_tags(&val);
+        self.detail_row = Some(row);
+        self.detail_sheet.update(cx, |d, cx| d.open(window, cx));
+        cx.notify();
+    }
+
+    fn save_detail_drawer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(row) = self.detail_row.clone() else {
+            return;
+        };
+        let next_value = self.detail_input.read(cx).value().to_string();
+        if next_value != row.current_value {
+            self.save_loc_entry(
+                row.target_csv.clone(),
+                row.key.clone(),
+                row.language.clone(),
+                next_value,
+                window,
+                cx,
+            );
+        }
+        self.detail_sheet.update(cx, |d, cx| d.close(window, cx));
+        cx.notify();
+    }
+
+    fn run_export_paradigm_a_pack(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.exporting_pack {
+            return;
+        }
+        let (core, playset_id, pack_name) = {
+            let s = self.store.read(cx);
+            let name = s
+                .manage_playset_name()
+                .map(str::to_owned)
+                .unwrap_or_else(|| "wingman_loc_pack".to_string());
+            (
+                s.core_handle(),
+                s.manage_playset_id().map(str::to_owned),
+                name,
+            )
+        };
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(
+                rust_i18n::t!("loc_editor.export_pack_pick_prompt")
+                    .into_owned()
+                    .into(),
+            ),
+        });
+        let on_toast = Rc::clone(&self.callbacks.on_toast);
+
+        cx.spawn_in(window, async move |weak, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(out_dir) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = weak.update(cx, |view, cx| {
+                view.exporting_pack = true;
+                cx.notify();
+            });
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let guard = core.lock().expect("WingmanCore mutex poisoned");
+                    guard
+                        .export_loc_workspace_as_pack(playset_id.as_deref(), &pack_name, &out_dir)
+                        .map_err(Box::new)
+                })
+                .await;
+
+            let _ = cx.update(|window, cx| {
+                let _ = weak.update(cx, |view, cx| {
+                    view.exporting_pack = false;
+                    cx.notify();
+                });
+                let msg = match res {
+                    Ok(report) => rust_i18n::t!(
+                        "loc_editor.export_pack_done",
+                        count = report.total_entries_written,
+                        pack = report.pack_dir_name
+                    )
+                    .into_owned(),
+                    Err(err) => format_core_error(&err),
+                };
+                on_toast(msg.into(), window, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn open_copy_lang_dialog(
+        &mut self,
+        available_langs: &[String],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if available_langs.len() < 2 {
+            return;
+        }
+        self.copy_to_lang = self.selected_language.clone();
+        self.copy_from_lang = available_langs
+            .iter()
+            .find(|l| !l.eq_ignore_ascii_case(&self.copy_to_lang))
+            .cloned()
+            .unwrap_or_else(|| available_langs[0].clone());
+        self.copy_only_empty = true;
+        self.copy_from_menu_open = false;
+        self.copy_to_menu_open = false;
+        self.copy_lang_dialog.update(cx, |d, cx| d.open(window, cx));
+        cx.notify();
+    }
+
+    fn confirm_copy_language_column(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.copy_from_lang.is_empty()
+            || self.copy_to_lang.is_empty()
+            || self.copy_from_lang.eq_ignore_ascii_case(&self.copy_to_lang)
+        {
+            return false;
+        }
+        let (core, playset_id, is_locked) = {
+            let s = self.store.read(cx);
+            (
+                s.core_handle(),
+                s.manage_playset_id().map(str::to_owned),
+                s.is_manage_playset_locked(),
+            )
+        };
+        let Some(playset_id) = playset_id else {
+            return true;
+        };
+        if is_locked {
+            return true;
+        }
+
+        let from_lang = self.copy_from_lang.clone();
+        let to_lang = self.copy_to_lang.clone();
+        let only_empty = self.copy_only_empty;
+        let from_toast = from_lang.clone();
+        let to_toast = to_lang.clone();
+        let store = self.store.clone();
+        let on_toast = Rc::clone(&self.callbacks.on_toast);
+
+        cx.spawn_in(window, async move |weak, cx| {
+            let (res, active_snap, manage_snap) = cx
+                .background_executor()
+                .spawn(async move {
+                    let manage_id = Some(playset_id.clone());
+                    lock_and_run_for_manage(&core, manage_id, |c| {
+                        c.copy_loc_language_column(
+                            Some(&playset_id),
+                            &from_lang,
+                            &to_lang,
+                            only_empty,
+                        )
+                        .map_err(Box::new)
+                    })
+                })
+                .await;
+
+            let _ = cx.update(|window, cx| {
+                store.update(cx, |s, cx| s.apply_snapshots(active_snap, manage_snap, cx));
+                let _ = weak.update(cx, |view, cx| {
+                    view.invalidate_cache();
+                    cx.notify();
+                });
+                let msg = match res {
+                    Ok(count) => rust_i18n::t!(
+                        "loc_editor.copy_lang.done",
+                        count = count,
+                        from = from_toast,
+                        to = to_toast
+                    )
+                    .into_owned(),
+                    Err(err) => format_core_error(&err),
+                };
+                on_toast(msg.into(), window, cx);
+            });
+        })
+        .detach();
+        true
+    }
+
     fn begin_inline_edit(&mut self, row: &LocRowView, window: &mut Window, cx: &mut Context<Self>) {
         self.editing_cell = Some((
             row.target_csv.clone(),
@@ -744,6 +1031,7 @@ impl LocalizationView {
         self.inline_input.update(cx, |input, cx| {
             input.set_value(val, window, cx);
         });
+        self.refresh_inline_validation(cx);
         self.inline_focus_pending = true;
         cx.notify();
     }
@@ -752,6 +1040,7 @@ impl LocalizationView {
         let Some((target_csv, key, language, initial_value)) = self.editing_cell.take() else {
             return;
         };
+        self.inline_validation_issues.clear();
         let next_value = self.inline_input.read(cx).value().to_string();
         if next_value == initial_value {
             cx.notify();
@@ -1462,6 +1751,56 @@ impl LocalizationView {
         );
 
         let weak_toggle = weak.clone();
+        let weak_more_open = weak.clone();
+        let weak_export = weak.clone();
+        let weak_copy = weak.clone();
+        let langs_for_copy = available_langs.to_vec();
+        let more_items = vec![
+            MenuItem::new(
+                "loc-action-export-pack",
+                rust_i18n::t!("loc_editor.export_pack_btn").into_owned(),
+            )
+            .leading(|| symbol_icon(Symbol::FILE_DOWNLOAD).size(px(18.)))
+            .disabled(modified_entry_count == 0 || self.exporting_pack)
+            .on_activate(move |window, cx| {
+                let _ = weak_export.update(cx, |v, cx| {
+                    v.more_menu_open = false;
+                    v.run_export_paradigm_a_pack(window, cx);
+                });
+            }),
+            MenuItem::new(
+                "loc-action-copy-lang",
+                rust_i18n::t!("loc_editor.copy_lang.menu_btn").into_owned(),
+            )
+            .leading(|| symbol_icon(Symbol::CONTENT_COPY).size(px(18.)))
+            .disabled(is_read_only || available_langs.len() < 2)
+            .on_activate(move |window, cx| {
+                let langs = langs_for_copy.clone();
+                let _ = weak_copy.update(cx, |v, cx| {
+                    v.more_menu_open = false;
+                    v.open_copy_lang_dialog(&langs, window, cx);
+                });
+            }),
+        ];
+        let more_menu = Menu::new(
+            "loc-more-menu",
+            IconButton::standard(
+                "loc-more-trigger",
+                rust_i18n::t!("loc_editor.more_actions_tip").into_owned(),
+                symbol_icon(Symbol::MORE_VERT),
+            )
+            .size(ControlSize::Small),
+            more_items,
+        )
+        .anchor(Anchor::TopRight)
+        .open(self.more_menu_open)
+        .on_open_change(move |open, _, cx| {
+            let _ = weak_more_open.update(cx, |view, cx| {
+                view.more_menu_open = open;
+                cx.notify();
+            });
+        });
+
         div()
             .w_full()
             .flex()
@@ -1539,7 +1878,8 @@ impl LocalizationView {
                         .menu_anchor(Anchor::TopRight)
                         .leading_icon(symbol_icon(Symbol::UPLOAD))
                         .on_activate(move |window, cx| on_files_primary(window, cx)),
-                    ),
+                    )
+                    .child(more_menu),
             )
     }
 
@@ -1813,7 +2153,7 @@ impl LocalizationView {
             })
             .when(!can_show_csv_toggle, |row| {
                 row.child(
-                    div().w(px(64.)).flex_shrink_0().flex().justify_end().child(
+                    div().w(px(88.)).flex_shrink_0().flex().justify_end().child(
                         Text::label_small(self.cached_total.to_string())
                             .monospace(true)
                             .color(ColorRole::OnSurfaceVariant),
@@ -1873,6 +2213,7 @@ impl LocalizationView {
                     let fav_add_tip = rust_i18n::t!("loc_editor.favorite_add_tip").into_owned();
                     let fav_remove_tip =
                         rust_i18n::t!("loc_editor.favorite_remove_tip").into_owned();
+                    let detail_tip = rust_i18n::t!("loc_editor.detail_drawer_tip").into_owned();
                     let reset_tip = rust_i18n::t!("loc_editor.reset_row_tip").into_owned();
                     let weak = cx.entity().downgrade();
 
@@ -1890,12 +2231,14 @@ impl LocalizationView {
                                     c == &row.target_csv && k == &row.key && l == &row.language
                                 });
                             let row_for_edit = row.clone();
+                            let row_for_detail = row.clone();
                             let csv_fav = row.target_csv.clone();
                             let key_fav = row.key.clone();
                             let csv_rev = row.target_csv.clone();
                             let key_rev = row.key.clone();
                             let lang_rev = row.language.clone();
                             let weak_edit = weak.clone();
+                            let weak_detail = weak.clone();
                             let weak_fav = weak.clone();
                             let weak_rev = weak.clone();
                             let is_fav = handle.is_favorite;
@@ -1911,21 +2254,59 @@ impl LocalizationView {
                             };
 
                             let current_cell: AnyElement = if is_editing {
+                                let has_issues = !view.inline_validation_issues.is_empty();
+                                let has_error = view
+                                    .inline_validation_issues
+                                    .iter()
+                                    .any(|i| i.severity == LocValidationSeverity::Error);
+                                let issue_tip = view
+                                    .inline_validation_issues
+                                    .iter()
+                                    .map(format_validation_issue)
+                                    .collect::<Vec<_>>()
+                                    .join(" · ");
                                 div()
                                     .flex_1()
                                     .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation()
                                     })
                                     .child(
-                                        TextField::outlined(
-                                            SharedString::from(format!("loc-inline-input-{ix}")),
-                                            row.key.clone(),
-                                            &view.inline_input,
-                                        )
-                                        .show_label(false)
-                                        .min_height(px(32.)),
+                                        div().flex_1().min_w_0().child(
+                                            TextField::outlined(
+                                                SharedString::from(format!("loc-inline-input-{ix}")),
+                                                row.key.clone(),
+                                                &view.inline_input,
+                                            )
+                                            .show_label(false)
+                                            .when(has_issues, |tf| tf.error(""))
+                                            .min_height(px(32.)),
+                                        ),
                                     )
+                                    .when(has_issues, |d| {
+                                        d.child(Tooltip::plain(
+                                            SharedString::from(format!(
+                                                "loc-inline-issue-tip-{ix}"
+                                            )),
+                                            div()
+                                                .flex_shrink_0()
+                                                .flex()
+                                                .items_center()
+                                                .child(
+                                                    symbol_icon(if has_error {
+                                                        Symbol::ERROR
+                                                    } else {
+                                                        Symbol::WARNING
+                                                    })
+                                                    .size(px(16.))
+                                                    .color_override(warn_col),
+                                                ),
+                                            issue_tip,
+                                        ))
+                                    })
                                     .into_any_element()
                             } else {
                                 gpui_base::Button::new(SharedString::from(format!(
@@ -2026,12 +2407,28 @@ impl LocalizationView {
                                 .child(current_cell)
                                 .child(
                                     div()
-                                        .w(px(64.))
+                                        .w(px(88.))
                                         .flex_shrink_0()
                                         .flex()
                                         .items_center()
                                         .justify_end()
                                         .gap(px(2.))
+                                        .child(Tooltip::plain(
+                                            SharedString::from(format!("loc-detail-tip-{ix}")),
+                                            IconButton::standard(
+                                                SharedString::from(format!("loc-detail-btn-{ix}")),
+                                                detail_tip.clone(),
+                                                symbol_icon(Symbol::EDIT_NOTE),
+                                            )
+                                            .size(ControlSize::ExtraSmall)
+                                            .on_activate(move |window, cx| {
+                                                let row_clone = row_for_detail.clone();
+                                                let _ = weak_detail.update(cx, |v, cx| {
+                                                    v.open_detail_drawer(row_clone, window, cx);
+                                                });
+                                            }),
+                                            detail_tip.clone(),
+                                        ))
                                         .child(Tooltip::plain(
                                             SharedString::from(format!("loc-fav-tip-{ix}")),
                                             IconButton::standard(
@@ -3081,6 +3478,451 @@ impl LocalizationView {
             )
             .into_any_element()
     }
+
+    fn render_detail_sheet(
+        &self,
+        is_read_only: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let weak = cx.entity().downgrade();
+        let surface_bg = role_color(ColorRole::SurfaceContainerLow, window, cx);
+        let err_bg = role_color(ColorRole::ErrorContainer, window, cx);
+        let err_fg = role_color(ColorRole::OnErrorContainer, window, cx);
+        let warn_bg = role_color(ColorRole::TertiaryContainer, window, cx);
+        let warn_fg = role_color(ColorRole::OnTertiaryContainer, window, cx);
+
+        let body: AnyElement = if let Some(row) = &self.detail_row {
+            let base_colors = extract_color_tags(&row.base_value);
+            let mut content = div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap(px(6.))
+                        .child(tonal_pill(
+                            &row.target_csv,
+                            ColorRole::SurfaceContainerHigh,
+                            ColorRole::OnSurfaceVariant,
+                            true,
+                            window,
+                            cx,
+                        ))
+                        .child(tonal_pill(
+                            &row.language,
+                            ColorRole::SecondaryContainer,
+                            ColorRole::OnSecondaryContainer,
+                            false,
+                            window,
+                            cx,
+                        )),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(
+                            Text::label_small(rust_i18n::t!("loc_editor.col_key").into_owned())
+                                .color(ColorRole::OnSurfaceVariant),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .px(px(10.))
+                                .py(px(8.))
+                                .rounded(px(10.))
+                                .bg(surface_bg)
+                                .child(
+                                    Text::body_small(row.key.clone())
+                                        .monospace(true)
+                                        .color(ColorRole::OnSurface),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(
+                            Text::label_small(rust_i18n::t!("loc_editor.col_base").into_owned())
+                                .color(ColorRole::OnSurfaceVariant),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .px(px(10.))
+                                .py(px(8.))
+                                .rounded(px(10.))
+                                .bg(surface_bg)
+                                .child(
+                                    Text::body_small(if row.base_value.is_empty() {
+                                        "—".to_string()
+                                    } else {
+                                        row.base_value.clone()
+                                    })
+                                    .color(ColorRole::OnSurfaceVariant),
+                                ),
+                        )
+                        .when(!base_colors.is_empty(), |col| {
+                            col.child(render_color_swatches_row(
+                                "loc-detail-base-color",
+                                &base_colors,
+                                window,
+                                cx,
+                            ))
+                        }),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(
+                            Text::label_small(rust_i18n::t!("loc_editor.col_current").into_owned())
+                                .color(ColorRole::OnSurfaceVariant),
+                        )
+                        .child(
+                            TextField::outlined(
+                                "loc-detail-value-input",
+                                rust_i18n::t!("loc_editor.col_current").into_owned(),
+                                &self.detail_input,
+                            )
+                            .show_label(false)
+                            .disabled(is_read_only)
+                            .when(!self.detail_issues.is_empty(), |tf| tf.error("")),
+                        )
+                        .when(!self.detail_colors.is_empty(), |col| {
+                            col.child(render_color_swatches_row(
+                                "loc-detail-edit-color",
+                                &self.detail_colors,
+                                window,
+                                cx,
+                            ))
+                        }),
+                );
+
+            if !self.detail_issues.is_empty() {
+                let mut issues_col = div().w_full().flex().flex_col().gap(px(6.)).child(
+                    Text::label_small(
+                        rust_i18n::t!("loc_editor.validation.title").into_owned(),
+                    )
+                    .color(ColorRole::Error),
+                );
+                for (idx, issue) in self.detail_issues.iter().enumerate() {
+                    let is_err = issue.severity == LocValidationSeverity::Error;
+                    let (bg, fg, sym) = if is_err {
+                        (err_bg, err_fg, Symbol::ERROR)
+                    } else {
+                        (warn_bg, warn_fg, Symbol::WARNING)
+                    };
+                    issues_col = issues_col.child(
+                        div()
+                            .id(SharedString::from(format!("loc-detail-issue-{idx}")))
+                            .w_full()
+                            .px(px(10.))
+                            .py(px(7.))
+                            .rounded(px(10.))
+                            .bg(bg)
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(symbol_icon(sym).size(px(16.)).color_override(fg))
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    Text::body_small(format_validation_issue(issue))
+                                        .color_override(fg),
+                                ),
+                            ),
+                    );
+                }
+                content = content.child(issues_col);
+            }
+
+            div()
+                .relative()
+                .size_full()
+                .child(
+                    div()
+                        .id("loc-detail-scroll")
+                        .size_full()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.detail_scroll)
+                        .child(content),
+                )
+                .child(Scrollbar::vertical(
+                    "loc-detail-scrollbar",
+                    &self.detail_scroll,
+                ))
+                .into_any_element()
+        } else {
+            div().into_any_element()
+        };
+
+        let weak_save = weak.clone();
+        let weak_revert = weak.clone();
+        let weak_close = weak.clone();
+        let weak_closed = weak;
+        let is_modified = self.detail_row.as_ref().is_some_and(|r| r.is_modified);
+        let revert_target = self
+            .detail_row
+            .as_ref()
+            .map(|r| (r.target_csv.clone(), r.key.clone(), r.language.clone()));
+
+        let footer = div()
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .child(
+                div().flex().items_center().gap(px(6.)).when(
+                    is_modified && !is_read_only,
+                    |d| {
+                        let target = revert_target.clone();
+                        let w_rev = weak_revert.clone();
+                        d.child(
+                            Button::outlined(
+                                "loc-detail-revert-btn",
+                                rust_i18n::t!("loc_editor.reset_row_tip").into_owned(),
+                            )
+                            .size(ControlSize::Small)
+                            .leading_icon(symbol_icon(Symbol::UNDO))
+                            .on_activate(move |window, cx| {
+                                if let Some((csv, key, lang)) = target.clone() {
+                                    let _ = w_rev.update(cx, |v, cx| {
+                                        v.revert_single_entry(csv, key, lang, window, cx);
+                                        v.detail_sheet.update(cx, |s, cx| s.close(window, cx));
+                                    });
+                                }
+                            }),
+                        )
+                    },
+                ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        Button::text(
+                            "loc-detail-close-btn",
+                            rust_i18n::t!("manage.detail_close").into_owned(),
+                        )
+                        .size(ControlSize::Small)
+                        .on_activate(move |window, cx| {
+                            let _ = weak_close.update(cx, |v, cx| {
+                                v.detail_sheet.update(cx, |s, cx| s.close(window, cx));
+                            });
+                        }),
+                    )
+                    .child(
+                        Button::filled(
+                            "loc-detail-save-btn",
+                            rust_i18n::t!("loc_editor.detail_save_btn").into_owned(),
+                        )
+                        .size(ControlSize::Small)
+                        .disabled(is_read_only)
+                        .on_activate(move |window, cx| {
+                            let _ = weak_save.update(cx, |v, cx| {
+                                v.save_detail_drawer(window, cx);
+                            });
+                        }),
+                    ),
+            );
+
+        Sheet::new(
+            "loc-detail-edit-sheet",
+            &self.detail_sheet,
+            rust_i18n::t!("loc_editor.detail_drawer_title").into_owned(),
+            body,
+        )
+        .edge(SheetEdge::End)
+        .mode(SheetMode::Modal)
+        .placement(SheetPlacement::Docked)
+        .extent(px(432.))
+        .max_width(px(448.))
+        .show_close(true)
+        .footer(footer)
+        .on_closed(move |_, _, cx| {
+            let _ = weak_closed.update(cx, |v, cx| {
+                v.detail_row = None;
+                v.detail_issues.clear();
+                v.detail_colors.clear();
+                cx.notify();
+            });
+        })
+    }
+
+    fn render_copy_lang_dialog(
+        &self,
+        available_langs: &[String],
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let weak = cx.entity().downgrade();
+        let selected_style = MenuItemStyle {
+            container: Some(ColorRole::SecondaryContainer),
+            content: Some(ColorRole::OnSecondaryContainer),
+            ..MenuItemStyle::default()
+        };
+
+        let from_items: Vec<MenuItem> = available_langs
+            .iter()
+            .map(|lang| {
+                let l = lang.clone();
+                let w = weak.clone();
+                let is_sel = lang.eq_ignore_ascii_case(&self.copy_from_lang);
+                let mut item =
+                    MenuItem::new(SharedString::from(format!("loc-copy-from-{lang}")), lang.clone())
+                        .on_activate(move |_, cx| {
+                            let _ = w.update(cx, |v, cx| {
+                                v.copy_from_lang = l.clone();
+                                cx.notify();
+                            });
+                        });
+                if is_sel {
+                    item = item.appearance(selected_style);
+                }
+                item
+            })
+            .collect();
+
+        let to_items: Vec<MenuItem> = available_langs
+            .iter()
+            .map(|lang| {
+                let l = lang.clone();
+                let w = weak.clone();
+                let is_sel = lang.eq_ignore_ascii_case(&self.copy_to_lang);
+                let mut item =
+                    MenuItem::new(SharedString::from(format!("loc-copy-to-{lang}")), lang.clone())
+                        .on_activate(move |_, cx| {
+                            let _ = w.update(cx, |v, cx| {
+                                v.copy_to_lang = l.clone();
+                                cx.notify();
+                            });
+                        });
+                if is_sel {
+                    item = item.appearance(selected_style);
+                }
+                item
+            })
+            .collect();
+
+        let w_from_open = weak.clone();
+        let w_to_open = weak.clone();
+        let w_only_empty = weak.clone();
+        let w_confirm = weak;
+
+        let from_menu = Menu::new(
+            "loc-copy-from-menu",
+            Button::tonal("loc-copy-from-trigger", self.copy_from_lang.clone())
+                .size(ControlSize::Small)
+                .trailing_icon(symbol_icon(Symbol::ARROW_DROP_DOWN)),
+            from_items,
+        )
+        .anchor(Anchor::TopLeft)
+        .open(self.copy_from_menu_open)
+        .on_open_change(move |open, _, cx| {
+            let _ = w_from_open.update(cx, |v, cx| {
+                v.copy_from_menu_open = open;
+                cx.notify();
+            });
+        });
+
+        let to_menu = Menu::new(
+            "loc-copy-to-menu",
+            Button::tonal("loc-copy-to-trigger", self.copy_to_lang.clone())
+                .size(ControlSize::Small)
+                .trailing_icon(symbol_icon(Symbol::ARROW_DROP_DOWN)),
+            to_items,
+        )
+        .anchor(Anchor::TopLeft)
+        .open(self.copy_to_menu_open)
+        .on_open_change(move |open, _, cx| {
+            let _ = w_to_open.update(cx, |v, cx| {
+                v.copy_to_menu_open = open;
+                cx.notify();
+            });
+        });
+
+        let body = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .pt(px(4.))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        Text::body_medium(
+                            rust_i18n::t!("loc_editor.copy_lang.from_label").into_owned(),
+                        )
+                        .color(ColorRole::OnSurface),
+                    )
+                    .child(from_menu),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        Text::body_medium(
+                            rust_i18n::t!("loc_editor.copy_lang.to_label").into_owned(),
+                        )
+                        .color(ColorRole::OnSurface),
+                    )
+                    .child(to_menu),
+            )
+            .child(
+                Checkbox::new(
+                    "loc-copy-only-empty-cb",
+                    rust_i18n::t!("loc_editor.copy_lang.only_empty").into_owned(),
+                    CheckboxState::from(self.copy_only_empty),
+                )
+                .on_change(move |state, _, cx| {
+                    let _ = w_only_empty.update(cx, |v, cx| {
+                        v.copy_only_empty = state.is_checked();
+                        cx.notify();
+                    });
+                }),
+            );
+
+        Dialog::new(
+            "loc-copy-lang-dialog",
+            &self.copy_lang_dialog,
+            rust_i18n::t!("loc_editor.copy_lang.title").into_owned(),
+        )
+        .width(px(420.))
+        .icon(symbol_icon(Symbol::CONTENT_COPY).size(px(24.)))
+        .body(body)
+        .confirm(
+            rust_i18n::t!("loc_editor.copy_lang.confirm").into_owned(),
+            move |window, cx| {
+                w_confirm
+                    .update(cx, |v, cx| v.confirm_copy_language_column(window, cx))
+                    .unwrap_or(true)
+            },
+        )
+    }
 }
 
 impl Render for LocalizationView {
@@ -3248,6 +4090,25 @@ impl Render for LocalizationView {
                 .flex()
                 .flex_col()
                 .gap(px(12.))
+                .when(loc.base_stale, |col| {
+                    let weak_refresh = weak.clone();
+                    col.child(
+                        Banner::new(
+                            "loc-base-stale-banner",
+                            rust_i18n::t!("loc_editor.base_stale_banner").into_owned(),
+                        )
+                        .tone(SemanticTone::Warning)
+                        .icon(symbol_icon(Symbol::HISTORY))
+                        .action(
+                            rust_i18n::t!("loc_editor.refresh_lang_btn").into_owned(),
+                            move |window, cx| {
+                                let _ = weak_refresh.update(cx, |v, cx| {
+                                    v.run_refresh_lang(window, cx);
+                                });
+                            },
+                        ),
+                    )
+                })
                 .child(toolbar)
                 .child(
                     div()
@@ -3284,6 +4145,9 @@ impl Render for LocalizationView {
             },
         );
 
+        let detail_sheet = self.render_detail_sheet(is_read_only, window, cx);
+        let copy_lang_dialog = self.render_copy_lang_dialog(&loc.languages, cx);
+
         div()
             .relative()
             .size_full()
@@ -3291,6 +4155,109 @@ impl Render for LocalizationView {
             .flex_col()
             .child(main_content)
             .child(reset_dialog)
+            .child(copy_lang_dialog)
+            .child(detail_sheet)
             .into_any_element()
     }
+}
+
+fn format_validation_issue(issue: &LocValidationIssue) -> String {
+    match &issue.kind {
+        LocValidationKind::UnclosedColorTag { tag } => {
+            rust_i18n::t!("loc_editor.validation.unclosed_color", tag = tag).into_owned()
+        }
+        LocValidationKind::StrayClosingColorTag => {
+            rust_i18n::t!("loc_editor.validation.stray_closing_color").into_owned()
+        }
+        LocValidationKind::InvalidColorFormat { raw } => {
+            rust_i18n::t!("loc_editor.validation.invalid_color", raw = raw).into_owned()
+        }
+        LocValidationKind::MissingPlaceholder {
+            token,
+            expected,
+            actual,
+        } => rust_i18n::t!(
+            "loc_editor.validation.missing_placeholder",
+            token = token,
+            expected = expected,
+            actual = actual
+        )
+        .into_owned(),
+        LocValidationKind::ExtraPlaceholder {
+            token,
+            expected,
+            actual,
+        } => rust_i18n::t!(
+            "loc_editor.validation.extra_placeholder",
+            token = token,
+            expected = expected,
+            actual = actual
+        )
+        .into_owned(),
+    }
+}
+
+fn parse_loc_hex_color(raw: &str) -> Option<Hsla> {
+    let hex = raw.strip_prefix('#')?;
+    let argb = match hex.len() {
+        3 => {
+            let r = u32::from_str_radix(&hex[0..1], 16).ok()? * 17;
+            let g = u32::from_str_radix(&hex[1..2], 16).ok()? * 17;
+            let b = u32::from_str_radix(&hex[2..3], 16).ok()? * 17;
+            0xFF00_0000 | (r << 16) | (g << 8) | b
+        }
+        6 => {
+            let rgb = u32::from_str_radix(hex, 16).ok()?;
+            0xFF00_0000 | rgb
+        }
+        8 => u32::from_str_radix(hex, 16).ok()?,
+        _ => return None,
+    };
+    Some(argb_hsla(argb))
+}
+
+fn render_color_swatches_row(
+    id_prefix: &'static str,
+    colors: &[String],
+    window: &Window,
+    cx: &App,
+) -> impl IntoElement {
+    let pill_bg = role_color(ColorRole::SurfaceContainerHigh, window, cx);
+    let border_col = role_color(ColorRole::OutlineVariant, window, cx);
+
+    let mut row = div().w_full().flex().items_center().flex_wrap().gap(px(6.));
+    for (idx, raw) in colors.iter().enumerate() {
+        let swatch = if let Some(hsla) = parse_loc_hex_color(raw) {
+            div()
+                .size(px(12.))
+                .rounded_full()
+                .bg(hsla)
+                .border_1()
+                .border_color(border_col)
+                .flex_shrink_0()
+                .into_any_element()
+        } else {
+            symbol_icon(Symbol::PALETTE)
+                .size(px(12.))
+                .into_any_element()
+        };
+        row = row.child(
+            div()
+                .id(SharedString::from(format!("{id_prefix}-{idx}")))
+                .px(px(8.))
+                .py(px(3.))
+                .rounded_full()
+                .bg(pill_bg)
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .child(swatch)
+                .child(
+                    Text::label_small(raw.clone())
+                        .monospace(true)
+                        .color(ColorRole::OnSurface),
+                ),
+        );
+    }
+    row
 }
