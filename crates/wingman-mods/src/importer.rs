@@ -1183,6 +1183,206 @@ pub fn scan_and_adopt_user_missions(
     Ok(adopted)
 }
 
+/// Inspects `<game_root>/config.blk` for an active custom `hangarBlk` setting, locates
+/// `<game_root>/<hangar>.blk` (plus optional referenced `hangarMission` `.blk`, `customLevelMap`,
+/// and `content/pkg_local/` files if present), and safely copies them into
+/// `<library_root>/hangars/<id>/` without modifying `<game_root>`.
+///
+/// Returns `Ok(None)` when no custom `hangarBlk` is configured, the referenced `.blk` does not
+/// exist, or an equivalent hangar (`entry_blk` match) is already registered in `existing_library`.
+pub fn scan_and_adopt_hangar(
+    game_root: &Path,
+    library_root: &Path,
+    existing_library: &ModLibrary,
+) -> Result<Option<HangarRecord>, ModsError> {
+    let config_blk_path = game_root.join("config.blk");
+    if !config_blk_path.is_file() {
+        return Ok(None);
+    }
+
+    let raw_cfg = fs::read(&config_blk_path).map_err(|e| ModsError::io(&config_blk_path, e))?;
+    let Ok(decoded_cfg) = wingman_blk::decode_blk_bytes(&raw_cfg) else {
+        return Ok(None);
+    };
+    let Ok(switches) = wingman_blk::read_config_switches(&decoded_cfg.text) else {
+        return Ok(None);
+    };
+    let Some(raw_hangar_blk) = switches
+        .hangar_blk
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+
+    let normalized_entry = raw_hangar_blk.replace('\\', "/");
+    let Ok(clean_entry_rel) = wingman_config::validate_relative_path(Path::new(&normalized_entry))
+    else {
+        return Ok(None);
+    };
+    let entry_blk_rel = path_to_forward(&clean_entry_rel);
+    let entry_src = game_root.join(&clean_entry_rel);
+    if !entry_src.is_file() {
+        return Ok(None);
+    }
+
+    if existing_library
+        .hangars
+        .iter()
+        .any(|h| h.entry_blk.eq_ignore_ascii_case(&entry_blk_rel))
+    {
+        return Ok(None);
+    }
+
+    let mut files_to_copy: BTreeMap<String, (PathBuf, String)> = BTreeMap::new();
+    files_to_copy.insert(
+        entry_blk_rel.to_ascii_lowercase(),
+        (entry_src.clone(), entry_blk_rel.clone()),
+    );
+
+    let mut mission_blk: Option<String> = None;
+    if let Ok(entry_bytes) = fs::read(&entry_src)
+        && let wingman_blk::BlkKind::Hangar(info) =
+            wingman_blk::classify_blk_bytes(&entry_bytes, Some(&entry_blk_rel))
+    {
+        if let Some(raw_mission) = info
+            .hangar_mission
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let norm = raw_mission.replace('\\', "/");
+            if let Ok(clean_rel) = wingman_config::validate_relative_path(Path::new(&norm)) {
+                let mission_src = game_root.join(&clean_rel);
+                if mission_src.is_file() {
+                    let rel_str = path_to_forward(&clean_rel);
+                    mission_blk = Some(rel_str.clone());
+                    files_to_copy.insert(rel_str.to_ascii_lowercase(), (mission_src, rel_str));
+                }
+            }
+        }
+
+        if let Some(raw_level) = info
+            .level
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let norm = raw_level.replace('\\', "/");
+            if norm.to_ascii_lowercase().starts_with("content/pkg_local/")
+                && let Ok(clean_rel) = wingman_config::validate_relative_path(Path::new(&norm))
+            {
+                let level_src = game_root.join(&clean_rel);
+                if level_src.is_file() {
+                    let rel_str = path_to_forward(&clean_rel);
+                    files_to_copy.insert(rel_str.to_ascii_lowercase(), (level_src, rel_str));
+                }
+            }
+        }
+
+        if let Some(raw_map) = info
+            .custom_level_map
+            .as_deref()
+            .map(|s| s.trim().trim_end_matches('*'))
+            .filter(|s| !s.is_empty())
+        {
+            let norm = raw_map.replace('\\', "/");
+            if let Ok(clean_rel) = wingman_config::validate_relative_path(Path::new(&norm)) {
+                let map_src = game_root.join(&clean_rel);
+                if map_src.is_file() {
+                    let rel_str = path_to_forward(&clean_rel);
+                    files_to_copy.insert(rel_str.to_ascii_lowercase(), (map_src, rel_str));
+                }
+            }
+        }
+    }
+
+    // Include any custom `content/pkg_local/` assets present inside `<WT_ROOT>` without mutating it.
+    let pkg_local_dir = game_root.join("content").join("pkg_local");
+    if pkg_local_dir.is_dir() {
+        let mut pkg_files = Vec::new();
+        collect_adopt_files_recursive(&pkg_local_dir, &mut pkg_files)?;
+        for src in pkg_files {
+            if let Ok(rel) = src.strip_prefix(game_root) {
+                let rel_str = path_to_forward(rel);
+                files_to_copy
+                    .entry(rel_str.to_ascii_lowercase())
+                    .or_insert((src, rel_str));
+            }
+        }
+    }
+
+    let display_name = clean_entry_rel
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&entry_blk_rel)
+        .to_owned();
+
+    let id = generate_unique_mod_id(
+        "hangar",
+        &display_name,
+        existing_hangar_ids(existing_library),
+    );
+    let dest_dir = library_root.join("hangars").join(&id);
+    fs::create_dir_all(&dest_dir).map_err(|e| ModsError::io(&dest_dir, e))?;
+
+    let mut created_dirs: HashSet<PathBuf> = HashSet::new();
+    created_dirs.insert(dest_dir.clone());
+    let mut byte_size = 0u64;
+    let mut file_count = 0usize;
+    let mut has_custom_content = false;
+
+    for (src, rel_str) in files_to_copy.into_values() {
+        if rel_str.to_ascii_lowercase().starts_with("content/") {
+            has_custom_content = true;
+        }
+        let dst = dest_dir.join(rel_str.replace('/', std::path::MAIN_SEPARATOR_STR));
+        if let Some(parent) = dst.parent() {
+            ensure_parent_dir(parent, &mut created_dirs)?;
+        }
+        let copied = fs::copy(&src, &dst).map_err(|e| ModsError::io(&dst, e))?;
+        byte_size = byte_size.saturating_add(copied);
+        file_count += 1;
+    }
+
+    Ok(Some(HangarRecord {
+        id,
+        display_name,
+        stored_path: dest_dir,
+        byte_size,
+        imported_at: unix_timestamp_secs(),
+        entry_blk: entry_blk_rel,
+        mission_blk,
+        has_custom_content,
+        file_count,
+        preview_image: None,
+        preview_dimensions: None,
+        favorite: false,
+        tags: Vec::new(),
+        source_url: None,
+    }))
+}
+
+fn collect_adopt_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), ModsError> {
+    let mut entries: Vec<PathBuf> = fs::read_dir(dir)
+        .map_err(|e| ModsError::io(dir, e))?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .collect();
+    entries.sort();
+    for path in entries {
+        let meta = fs::symlink_metadata(&path).map_err(|e| ModsError::io(&path, e))?;
+        if meta.is_dir() {
+            collect_adopt_files_recursive(&path, out)?;
+        } else if meta.is_file() {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
 fn build_loc_overlay(
     id: &str,
     display_name: &str,
@@ -1640,4 +1840,110 @@ pub(crate) fn unix_timestamp_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn scan_and_adopt_hangar_adopts_entry_mission_and_pkg_local_without_mutating_game_root() {
+        let tmp = TempDir::new().unwrap();
+        let game_root = tmp.path().join("wt");
+        let library_root = tmp.path().join("data/library");
+        fs::create_dir_all(game_root.join("content/pkg_local/levels")).unwrap();
+        fs::create_dir_all(&library_root).unwrap();
+
+        let cfg = "hangarBlk:t=\"island_hangar.blk\"\n";
+        fs::write(game_root.join("config.blk"), cfg).unwrap();
+
+        let entry_blk = r#"
+level:t = "content/pkg_local/levels/island.bin"
+hangarMission:t = "island_hangar_mission.blk"
+cameraPlanes:p2 = 0.1, 1000.0
+"#;
+        fs::write(game_root.join("island_hangar.blk"), entry_blk).unwrap();
+        fs::write(
+            game_root.join("island_hangar_mission.blk"),
+            "mission_settings {}",
+        )
+        .unwrap();
+        fs::write(
+            game_root.join("content/pkg_local/levels/island.bin"),
+            b"LEVEL_BIN_BYTES",
+        )
+        .unwrap();
+
+        let mut lib = ModLibrary::default();
+        let adopted = scan_and_adopt_hangar(&game_root, &library_root, &lib)
+            .unwrap()
+            .expect("should adopt configured custom hangar");
+
+        assert_eq!(adopted.entry_blk, "island_hangar.blk");
+        assert_eq!(
+            adopted.mission_blk.as_deref(),
+            Some("island_hangar_mission.blk")
+        );
+        assert!(adopted.has_custom_content);
+        assert_eq!(adopted.file_count, 3);
+        assert!(adopted.stored_path.starts_with(library_root.join("hangars")));
+        assert!(adopted.stored_path.join("island_hangar.blk").is_file());
+        assert!(
+            adopted
+                .stored_path
+                .join("island_hangar_mission.blk")
+                .is_file()
+        );
+        assert!(
+            adopted
+                .stored_path
+                .join("content/pkg_local/levels/island.bin")
+                .is_file()
+        );
+
+        // Game root files must remain completely untouched.
+        assert_eq!(fs::read_to_string(game_root.join("config.blk")).unwrap(), cfg);
+        assert!(game_root.join("island_hangar.blk").is_file());
+        assert!(game_root.join("island_hangar_mission.blk").is_file());
+        assert!(game_root.join("content/pkg_local/levels/island.bin").is_file());
+
+        // Idempotency: once registered in library, adopting again returns None.
+        lib.upsert_hangar(adopted);
+        let second = scan_and_adopt_hangar(&game_root, &library_root, &lib).unwrap();
+        assert!(second.is_none());
+    }
+
+    #[test]
+    fn scan_and_adopt_hangar_returns_none_when_unset_or_missing_or_unsafe() {
+        let tmp = TempDir::new().unwrap();
+        let game_root = tmp.path().join("wt");
+        let library_root = tmp.path().join("data/library");
+        fs::create_dir_all(&game_root).unwrap();
+        fs::create_dir_all(&library_root).unwrap();
+        let lib = ModLibrary::default();
+
+        // Missing config.blk -> None
+        assert!(
+            scan_and_adopt_hangar(&game_root, &library_root, &lib)
+                .unwrap()
+                .is_none()
+        );
+
+        // No hangarBlk key -> None
+        fs::write(game_root.join("config.blk"), "sound { enable_mod:b=no }\n").unwrap();
+        assert!(
+            scan_and_adopt_hangar(&game_root, &library_root, &lib)
+                .unwrap()
+                .is_none()
+        );
+
+        // Path traversal attempt -> safely ignored (None)
+        fs::write(game_root.join("config.blk"), "hangarBlk:t=\"../escape.blk\"\n").unwrap();
+        assert!(
+            scan_and_adopt_hangar(&game_root, &library_root, &lib)
+                .unwrap()
+                .is_none()
+        );
+    }
 }
