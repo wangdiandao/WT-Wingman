@@ -791,11 +791,15 @@ fn skin_resolution_summary_and_duplicate_match_detection() {
             height: 8192,
             format: "BC7".into(),
             byte_size: 64_000_000,
+            mipmap_count: 14,
         }],
         tga_texture_count: 0,
         missing_textures: vec![],
         extension_mismatches: vec![],
         total_replacements: 1,
+        missing_mipmap_textures: vec![],
+        orphan_textures: vec![],
+        orphan_bytes: 0,
     };
     assert_eq!(
         details.resolution_format_summary().as_deref(),
