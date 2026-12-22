@@ -172,7 +172,15 @@ fn game_paths_enforces_strict_surface_whitelist() {
         )
     );
 
-    // Disallowed game engine paths & traversal attempts.
+    // Disallowed game engine paths, surface root dirs themselves, & traversal attempts.
+    assert!(!paths.is_within_allowed_surface(&paths.user_skins_dir()));
+    assert!(!paths.is_within_allowed_surface(&paths.user_sights_dir()));
+    assert!(!paths.is_within_allowed_surface(&paths.user_missions_dir()));
+    assert!(!paths.is_within_allowed_surface(&paths.lang_dir()));
+    assert!(!paths.is_within_allowed_surface(&paths.sound_mod_dir()));
+    assert!(!paths.is_within_allowed_surface(&paths.content_pkg_local_dir()));
+    assert!(!paths.is_within_allowed_surface(&paths.user_skins_dir().join(".")));
+    assert!(!paths.is_within_allowed_surface(&paths.sound_mod_dir().join(".")));
     assert!(!paths.is_within_allowed_surface(&root.join("win64/aces.exe")));
     assert!(!paths.is_within_allowed_surface(&root.join("content/pkg_main.ver")));
     assert!(!paths.is_within_allowed_surface(&root.join("content/pkg_main/levels/a.bin")));
@@ -298,7 +306,9 @@ fn config_blk_manager_enforces_process_guard_readonly_and_backup() {
 fn discover_installations_and_user_sights_smoke() {
     let dir = TempDir::new().unwrap();
     let saves = dir.path().join("Saves");
-    fs::create_dir_all(saves.join("12345678").join("production").join("UserSights")).unwrap();
+    for uid in ["99999999", "12345678", "55555555"] {
+        fs::create_dir_all(saves.join(uid).join("production").join("UserSights")).unwrap();
+    }
     fs::create_dir_all(
         saves
             .join("not_a_uid")
@@ -310,17 +320,13 @@ fn discover_installations_and_user_sights_smoke() {
     fs::create_dir_all(game_root.join("UserSights")).unwrap();
 
     let sights = wingman_game::discover_user_sights_in(&[saves], Some(&game_root));
-    assert_eq!(sights.len(), 2);
-    assert!(
-        sights
-            .iter()
-            .any(|loc| loc.account_uid.as_deref() == Some("12345678") && !loc.is_legacy_game_dir)
+    assert_eq!(sights.len(), 4);
+    let uids: Vec<Option<&str>> = sights.iter().map(|s| s.account_uid.as_deref()).collect();
+    assert_eq!(
+        uids,
+        vec![Some("12345678"), Some("55555555"), Some("99999999"), None]
     );
-    assert!(
-        sights
-            .iter()
-            .any(|loc| loc.is_legacy_game_dir && loc.account_uid.is_none())
-    );
+    assert!(sights[3].is_legacy_game_dir);
 
     // Smoke test live discovery does not panic regardless of whether WT is installed.
     let _found = wingman_game::discover_installations();

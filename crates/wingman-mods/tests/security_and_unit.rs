@@ -1927,3 +1927,686 @@ fn multi_paradigm_a_loc_variant_selection_extracts_chosen_blk_for_diff_and_impor
         .map(String::as_str);
     assert_eq!(imported_val, Some("開始遊戲"));
 }
+
+#[test]
+fn ledger_stays_intact_on_mid_reconcile_error_and_config_blk_skips_none_false_rewrite() {
+    let tmp = TempDir::new().unwrap();
+    let wt_root = tmp.path().join("WT");
+    fs::create_dir_all(&wt_root).unwrap();
+    // config.blk has NO `enable_mod` key at all (`enable_sound_mod == None`).
+    let config_path = wt_root.join("config.blk");
+    fs::write(&config_path, "video{\n  mode:t=\"fullscreen\"\n}\n").unwrap();
+    let sentinel_time =
+        std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_650_000_000);
+    {
+        let f = fs::OpenOptions::new()
+            .write(true)
+            .open(&config_path)
+            .unwrap();
+        f.set_modified(sentinel_time).unwrap();
+    }
+
+    let lib_root = tmp.path().join("lib");
+    let skin_dir = lib_root.join("skins/s1");
+    let snd_dir = lib_root.join("sounds/snd1");
+    fs::create_dir_all(&skin_dir).unwrap();
+    fs::create_dir_all(&snd_dir).unwrap();
+    fs::write(skin_dir.join("a.blk"), b"skin").unwrap();
+    fs::write(snd_dir.join("crew.bank"), b"BANK").unwrap();
+
+    let mut library = ModLibrary::default();
+    library.upsert_skin(SkinRecord {
+        id: "s1".into(),
+        display_name: "Skin 1".into(),
+        stored_path: skin_dir,
+        byte_size: 4,
+        imported_at: 1,
+        deploy_folder_name: None,
+        vehicle_ids: vec!["a".into()],
+        blk_files: vec!["a.blk".into()],
+        missing_textures: vec![],
+        preview_image: None,
+        preview_dimensions: None,
+        favorite: false,
+        tags: vec![],
+        source_url: None,
+        dds_summary: None,
+    });
+    library.upsert_sound(SoundModRecord {
+        id: "snd1".into(),
+        display_name: "Sound 1".into(),
+        stored_path: snd_dir,
+        byte_size: 4,
+        imported_at: 2,
+        bank_files: vec!["crew.bank".into()],
+        domain_tags: vec![SoundDomainTag::Crew],
+        verified_game_version: None,
+        fmod_format_version: None,
+        has_masterbank: false,
+        locales: vec![],
+        preview_image: None,
+        preview_dimensions: None,
+        favorite: false,
+        tags: vec![],
+        source_url: None,
+    });
+
+    let game_paths = GamePaths::new(wt_root.clone());
+    let idle = MockProcessChecker::idle();
+    let mut ledger = DeploymentLedger::default();
+
+    // 1. Reconcile playset with Skin1 only (no sound mods) when config.blk has no `enable_mod`:
+    // must NOT rewrite config.blk or create a backup!
+    let mut ps = Playset::new("ps1", "Test");
+    ps.set_skin_enabled("s1", true);
+    let rep = reconcile_playset(
+        Some(&ps),
+        &game_paths,
+        &library,
+        &mut ledger,
+        &idle,
+        &ReconcileOptions {
+            strategy: DeployStrategy::AlwaysCopy,
+            surfaces: SurfaceMask::USER_SKINS | SurfaceMask::SOUND_MOD,
+            ..ReconcileOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(!rep.config_blk_updated);
+    assert!(!game_paths.config_blk_backup().exists());
+    assert_eq!(
+        fs::metadata(&config_path).unwrap().modified().unwrap(),
+        sentinel_time
+    );
+    assert_eq!(ledger.entries.len(), 1);
+
+    // 2. Make config.blk read-only and enable Sound1 -> file deploys to disk, config.blk step fails,
+    // and `ledger.entries` MUST NOT be wiped empty (must track BOTH s1 and crew.bank!).
+    let mut perms = fs::metadata(&config_path).unwrap().permissions();
+    perms.set_readonly(true);
+    fs::set_permissions(&config_path, perms).unwrap();
+
+    ps.set_sound_enabled("snd1", true);
+    let err = reconcile_playset(
+        Some(&ps),
+        &game_paths,
+        &library,
+        &mut ledger,
+        &idle,
+        &ReconcileOptions {
+            strategy: DeployStrategy::AlwaysCopy,
+            surfaces: SurfaceMask::SOUND_MOD,
+            ..ReconcileOptions::default()
+        },
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().to_lowercase().contains("read-only") || matches!(err, ModsError::Game(_))
+    );
+    assert_eq!(
+        ledger.entries.len(),
+        2,
+        "ledger must retain untouched skin entry AND newly deployed sound bank on config.blk error"
+    );
+    assert!(ledger.is_managed_path(std::path::Path::new("UserSkins/s1")));
+    assert!(ledger.is_managed_path(std::path::Path::new("sound/mod/crew.bank")));
+
+    // Clear read-only before TempDir cleanup.
+    let mut perms = fs::metadata(&config_path).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    perms.set_readonly(false);
+    fs::set_permissions(&config_path, perms).unwrap();
+}
+
+#[test]
+fn cross_game_dir_switch_never_deletes_unmanaged_files_in_new_game_dir() {
+    let tmp = TempDir::new().unwrap();
+    let wt_old = tmp.path().join("WT_Old");
+    let wt_new = tmp.path().join("WT_New");
+    fs::create_dir_all(&wt_old).unwrap();
+    fs::create_dir_all(wt_new.join("UserSkins/s1")).unwrap();
+    fs::create_dir_all(wt_new.join("sound/mod")).unwrap();
+
+    // Unmanaged player files in WT_New with identical relative paths to WT_Old's managed mods!
+    fs::write(wt_new.join("UserSkins/s1/player.blk"), b"PLAYER_SKIN").unwrap();
+    fs::write(wt_new.join("sound/mod/crew.bank"), b"PLAYER_BANK").unwrap();
+
+    let lib_root = tmp.path().join("lib");
+    let skin_dir = lib_root.join("skins/s1");
+    let snd_dir = lib_root.join("sounds/snd1");
+    fs::create_dir_all(&skin_dir).unwrap();
+    fs::create_dir_all(&snd_dir).unwrap();
+    fs::write(skin_dir.join("a.blk"), b"MANAGED_SKIN").unwrap();
+    fs::write(snd_dir.join("crew.bank"), b"MANAGED_BANK").unwrap();
+
+    let mut library = ModLibrary::default();
+    library.upsert_skin(SkinRecord {
+        id: "s1".into(),
+        display_name: "Skin 1".into(),
+        stored_path: skin_dir,
+        byte_size: 12,
+        imported_at: 1,
+        deploy_folder_name: None,
+        vehicle_ids: vec!["a".into()],
+        blk_files: vec!["a.blk".into()],
+        missing_textures: vec![],
+        preview_image: None,
+        preview_dimensions: None,
+        favorite: false,
+        tags: vec![],
+        source_url: None,
+        dds_summary: None,
+    });
+    library.upsert_sound(SoundModRecord {
+        id: "snd1".into(),
+        display_name: "Sound 1".into(),
+        stored_path: snd_dir,
+        byte_size: 12,
+        imported_at: 2,
+        bank_files: vec!["crew.bank".into()],
+        domain_tags: vec![SoundDomainTag::Crew],
+        verified_game_version: None,
+        fmod_format_version: None,
+        has_masterbank: false,
+        locales: vec![],
+        preview_image: None,
+        preview_dimensions: None,
+        favorite: false,
+        tags: vec![],
+        source_url: None,
+    });
+
+    let mut ps = Playset::new("ps1", "Test");
+    ps.set_skin_enabled("s1", true);
+    ps.set_sound_enabled("snd1", true);
+
+    let idle = MockProcessChecker::idle();
+    let mut ledger = DeploymentLedger::default();
+    let opts = ReconcileOptions {
+        strategy: DeployStrategy::AlwaysCopy,
+        sync_config_blk: false,
+        ..ReconcileOptions::default()
+    };
+
+    // Deploy to WT_Old first.
+    reconcile_playset(
+        Some(&ps),
+        &GamePaths::new(wt_old.clone()),
+        &library,
+        &mut ledger,
+        &idle,
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(ledger.game_dir.as_deref(), Some(wt_old.as_path()));
+    assert_eq!(ledger.entries.len(), 2);
+
+    // Now reconcile Vanilla against WT_New: WT_New's unmanaged files must NEVER be deleted!
+    let rep_vanilla = reconcile_playset(
+        None,
+        &GamePaths::new(wt_new.clone()),
+        &library,
+        &mut ledger,
+        &idle,
+        &opts,
+    )
+    .unwrap();
+    assert!(rep_vanilla.removed_paths.is_empty());
+    assert_eq!(
+        fs::read(wt_new.join("UserSkins/s1/player.blk")).unwrap(),
+        b"PLAYER_SKIN"
+    );
+    assert_eq!(
+        fs::read(wt_new.join("sound/mod/crew.bank")).unwrap(),
+        b"PLAYER_BANK"
+    );
+    // And WT_Old's files were not touched either (detached).
+    assert!(wt_old.join("sound/mod/crew.bank").is_file());
+    assert_eq!(ledger.game_dir.as_deref(), Some(wt_new.as_path()));
+    assert!(ledger.entries.is_empty());
+
+    // Now reconcile active playset against WT_New: unmanaged files in WT_New must be skipped with warnings!
+    let rep_active = reconcile_playset(
+        Some(&ps),
+        &GamePaths::new(wt_new.clone()),
+        &library,
+        &mut ledger,
+        &idle,
+        &opts,
+    )
+    .unwrap();
+    assert!(rep_active.deployed_paths.is_empty());
+    assert!(
+        rep_active.warnings.len() >= 2,
+        "expected collision warnings for both skin and sound, got {:?}",
+        rep_active.warnings
+    );
+    assert_eq!(
+        fs::read(wt_new.join("UserSkins/s1/player.blk")).unwrap(),
+        b"PLAYER_SKIN"
+    );
+    assert_eq!(
+        fs::read(wt_new.join("sound/mod/crew.bank")).unwrap(),
+        b"PLAYER_BANK"
+    );
+}
+
+#[test]
+fn unmanaged_collision_guards_protect_player_sights_and_sounds() {
+    let tmp = TempDir::new().unwrap();
+    let wt_root = tmp.path().join("WT");
+    fs::create_dir_all(wt_root.join("sound/mod")).unwrap();
+    fs::create_dir_all(wt_root.join("UserSights/all_tanks")).unwrap();
+    fs::create_dir_all(wt_root.join("UserSights/tank_a")).unwrap();
+
+    // Pre-existing unmanaged player files across sounds + all 3 sight file layouts.
+    fs::write(wt_root.join("sound/mod/crew.bank"), b"PLAYER_BANK").unwrap();
+    fs::write(
+        wt_root.join("UserSights/all_tanks/bare.blk"),
+        b"PLAYER_BARE",
+    )
+    .unwrap();
+    fs::write(wt_root.join("UserSights/loose.blk"), b"PLAYER_LOOSE").unwrap();
+    fs::write(
+        wt_root.join("UserSights/tank_a/struct.blk"),
+        b"PLAYER_STRUCT",
+    )
+    .unwrap();
+
+    let lib_root = tmp.path().join("lib");
+    let snd_dir = lib_root.join("sounds/snd1");
+    let bare_sight_dir = lib_root.join("sights/bare");
+    let struct_sight_dir = lib_root.join("sights/struct");
+    fs::create_dir_all(&snd_dir).unwrap();
+    fs::create_dir_all(&bare_sight_dir).unwrap();
+    fs::create_dir_all(struct_sight_dir.join("tank_a")).unwrap();
+
+    fs::write(snd_dir.join("crew.bank"), b"MOD_BANK").unwrap();
+    fs::write(snd_dir.join("music.bank"), b"MOD_MUSIC").unwrap();
+    fs::write(bare_sight_dir.join("bare.blk"), b"MOD_BARE").unwrap();
+    fs::write(bare_sight_dir.join("bare_ok.blk"), b"MOD_BARE_OK").unwrap();
+    fs::write(struct_sight_dir.join("loose.blk"), b"MOD_LOOSE").unwrap();
+    fs::write(struct_sight_dir.join("tank_a/struct.blk"), b"MOD_STRUCT").unwrap();
+    fs::write(
+        struct_sight_dir.join("tank_a/struct_ok.blk"),
+        b"MOD_STRUCT_OK",
+    )
+    .unwrap();
+
+    let mut library = ModLibrary::default();
+    library.upsert_sound(SoundModRecord {
+        id: "snd1".into(),
+        display_name: "Sound 1".into(),
+        stored_path: snd_dir,
+        byte_size: 16,
+        imported_at: 1,
+        bank_files: vec!["crew.bank".into(), "music.bank".into()],
+        domain_tags: vec![SoundDomainTag::Crew, SoundDomainTag::Music],
+        verified_game_version: None,
+        fmod_format_version: None,
+        has_masterbank: false,
+        locales: vec![],
+        preview_image: None,
+        preview_dimensions: None,
+        favorite: false,
+        tags: vec![],
+        source_url: None,
+    });
+    library.upsert_sight(SightRecord {
+        id: "bare".into(),
+        display_name: "Bare Sight".into(),
+        stored_path: bare_sight_dir,
+        byte_size: 16,
+        imported_at: 2,
+        blk_files: vec!["bare.blk".into(), "bare_ok.blk".into()],
+        scope: SightScope::AllTanks,
+        has_usersights_structure: false,
+        selected_targets: None,
+        preview_image: None,
+        preview_dimensions: None,
+        favorite: false,
+        tags: vec![],
+        source_url: None,
+    });
+    library.upsert_sight(SightRecord {
+        id: "struct".into(),
+        display_name: "Struct Sight".into(),
+        stored_path: struct_sight_dir,
+        byte_size: 24,
+        imported_at: 3,
+        blk_files: vec![
+            "loose.blk".into(),
+            "struct.blk".into(),
+            "struct_ok.blk".into(),
+        ],
+        scope: SightScope::AllTanks,
+        has_usersights_structure: true,
+        selected_targets: None,
+        preview_image: None,
+        preview_dimensions: None,
+        favorite: false,
+        tags: vec![],
+        source_url: None,
+    });
+
+    let mut ps = Playset::new("ps1", "Collision Test");
+    ps.set_sound_enabled("snd1", true);
+    ps.set_sight_enabled("bare", true);
+    ps.set_sight_enabled("struct", true);
+
+    let game_paths = GamePaths::new(wt_root.clone());
+    let idle = MockProcessChecker::idle();
+    let mut ledger = DeploymentLedger::default();
+    let rep = reconcile_playset(
+        Some(&ps),
+        &game_paths,
+        &library,
+        &mut ledger,
+        &idle,
+        &ReconcileOptions {
+            strategy: DeployStrategy::AlwaysCopy,
+            sync_config_blk: false,
+            ..ReconcileOptions::default()
+        },
+    )
+    .unwrap();
+
+    // All 4 unmanaged files must remain untouched!
+    assert_eq!(
+        fs::read(wt_root.join("sound/mod/crew.bank")).unwrap(),
+        b"PLAYER_BANK"
+    );
+    assert_eq!(
+        fs::read(wt_root.join("UserSights/all_tanks/bare.blk")).unwrap(),
+        b"PLAYER_BARE"
+    );
+    assert_eq!(
+        fs::read(wt_root.join("UserSights/loose.blk")).unwrap(),
+        b"PLAYER_LOOSE"
+    );
+    assert_eq!(
+        fs::read(wt_root.join("UserSights/tank_a/struct.blk")).unwrap(),
+        b"PLAYER_STRUCT"
+    );
+
+    // Non-colliding files must still deploy cleanly!
+    assert_eq!(
+        fs::read(wt_root.join("sound/mod/music.bank")).unwrap(),
+        b"MOD_MUSIC"
+    );
+    assert_eq!(
+        fs::read(wt_root.join("UserSights/all_tanks/bare_ok.blk")).unwrap(),
+        b"MOD_BARE_OK"
+    );
+    assert_eq!(
+        fs::read(wt_root.join("UserSights/tank_a/struct_ok.blk")).unwrap(),
+        b"MOD_STRUCT_OK"
+    );
+
+    assert_eq!(
+        rep.warnings.len(),
+        4,
+        "expected 4 collision warnings: {:?}",
+        rep.warnings
+    );
+}
+
+#[test]
+fn hangar_ownership_usermissions_prune_cross_surface_content_and_mission_junction_transition() {
+    let tmp = TempDir::new().unwrap();
+    let wt_root = tmp.path().join("WT");
+    fs::create_dir_all(wt_root.join("UserMissions")).unwrap();
+    let config_path = wt_root.join("config.blk");
+    fs::write(
+        &config_path,
+        "hangarBlk:t=\"manual_player_hangar.blk\"\nsound{\n  enable_mod:b=no\n}\n",
+    )
+    .unwrap();
+
+    let lib_root = tmp.path().join("lib");
+    let hangar_dir = lib_root.join("hangars/h1");
+    let mission_shared_dir = lib_root.join("missions/m_shared");
+    let mission_junc_dir = lib_root.join("missions/m_junc");
+    let mission_collide_dir = lib_root.join("missions/m_collide");
+
+    fs::create_dir_all(hangar_dir.join("content/pkg_local/levels")).unwrap();
+    fs::create_dir_all(hangar_dir.join("UserMissions")).unwrap();
+    fs::write(hangar_dir.join("custom_hangar.blk"), b"HANGAR_BLK").unwrap();
+    fs::write(
+        hangar_dir.join("UserMissions/hangar_bg.blk"),
+        b"HANGAR_MISSION",
+    )
+    .unwrap();
+    fs::write(
+        hangar_dir.join("content/pkg_local/levels/shared.bin"),
+        b"HANGAR_BIN",
+    )
+    .unwrap();
+
+    fs::create_dir_all(mission_shared_dir.join("content/pkg_local/levels")).unwrap();
+    fs::write(mission_shared_dir.join("test_flight.blk"), b"MISSION_BLK").unwrap();
+    fs::write(
+        mission_shared_dir.join("content/pkg_local/levels/shared.bin"),
+        b"MISSION_BIN",
+    )
+    .unwrap();
+
+    fs::create_dir_all(&mission_junc_dir).unwrap();
+    fs::write(mission_junc_dir.join("drive.blk"), b"DRIVE_BLK").unwrap();
+
+    fs::create_dir_all(mission_collide_dir.join("content/pkg_local/levels")).unwrap();
+    fs::write(mission_collide_dir.join("collide.blk"), b"COLLIDE_BLK").unwrap();
+    fs::write(
+        mission_collide_dir.join("content/pkg_local/levels/unmanaged.bin"),
+        b"MOD_BIN",
+    )
+    .unwrap();
+
+    // Place an unmanaged file that mission_collide will hit in content/.
+    fs::create_dir_all(wt_root.join("content/pkg_local/levels")).unwrap();
+    fs::write(
+        wt_root.join("content/pkg_local/levels/unmanaged.bin"),
+        b"PLAYER_BIN",
+    )
+    .unwrap();
+
+    let mut library = ModLibrary::default();
+    library.upsert_hangar(HangarRecord {
+        id: "h1".into(),
+        display_name: "Custom Hangar".into(),
+        stored_path: hangar_dir,
+        byte_size: 32,
+        imported_at: 1,
+        entry_blk: "custom_hangar.blk".into(),
+        mission_blk: Some("UserMissions/hangar_bg.blk".into()),
+        has_custom_content: true,
+        file_count: 3,
+        preview_image: None,
+        preview_dimensions: None,
+        favorite: false,
+        tags: vec![],
+        source_url: None,
+    });
+    library.upsert_mission(MissionRecord {
+        id: "m_shared".into(),
+        display_name: "Shared Content Mission".into(),
+        stored_path: mission_shared_dir,
+        byte_size: 24,
+        imported_at: 2,
+        mission_blks: vec!["test_flight.blk".into()],
+        has_loc_csv: false,
+        has_custom_content: true,
+        file_count: 2,
+        preview_image: None,
+        preview_dimensions: None,
+        favorite: false,
+        tags: vec![],
+        source_url: None,
+    });
+    library.upsert_mission(MissionRecord {
+        id: "m_junc".into(),
+        display_name: "Junction Mission".into(),
+        stored_path: mission_junc_dir,
+        byte_size: 9,
+        imported_at: 3,
+        mission_blks: vec!["drive.blk".into()],
+        has_loc_csv: false,
+        has_custom_content: false,
+        file_count: 1,
+        preview_image: None,
+        preview_dimensions: None,
+        favorite: false,
+        tags: vec![],
+        source_url: None,
+    });
+    library.upsert_mission(MissionRecord {
+        id: "m_collide".into(),
+        display_name: "Colliding Mission".into(),
+        stored_path: mission_collide_dir,
+        byte_size: 20,
+        imported_at: 4,
+        mission_blks: vec!["collide.blk".into()],
+        has_loc_csv: false,
+        has_custom_content: true,
+        file_count: 2,
+        preview_image: None,
+        preview_dimensions: None,
+        favorite: false,
+        tags: vec![],
+        source_url: None,
+    });
+
+    let game_paths = GamePaths::new(wt_root.clone());
+    let idle = MockProcessChecker::idle();
+    let mut ledger = DeploymentLedger::default();
+
+    // 1. Vanilla reconcile with `hangar_blk_managed == false` must NOT strip manual `hangarBlk`!
+    reconcile_playset(
+        None,
+        &game_paths,
+        &library,
+        &mut ledger,
+        &idle,
+        &ReconcileOptions::default(),
+    )
+    .unwrap();
+    assert!(!ledger.hangar_blk_managed);
+    assert!(
+        fs::read_to_string(&config_path)
+            .unwrap()
+            .contains("manual_player_hangar.blk"),
+        "pre-existing manual hangarBlk must not be stripped when hangar_blk_managed is false"
+    );
+
+    // 2. Deploy Hangar h1 + content-free Mission m_junc (junction) + m_collide (must abort atomically!).
+    let mut ps = Playset::new("ps1", "Full");
+    ps.set_hangar_enabled("h1", true);
+    ps.set_mission_enabled("m_junc", true);
+    ps.set_mission_enabled("m_collide", true);
+
+    let rep1 = reconcile_playset(
+        Some(&ps),
+        &game_paths,
+        &library,
+        &mut ledger,
+        &idle,
+        &ReconcileOptions::default(),
+    )
+    .unwrap();
+    assert!(ledger.hangar_blk_managed);
+    assert!(
+        fs::read_to_string(&config_path)
+            .unwrap()
+            .contains("custom_hangar.blk")
+    );
+    // m_collide must be skipped atomically: neither its UserMissions/m_collide/collide.blk nor content/ deployed!
+    assert!(!wt_root.join("UserMissions/m_collide/collide.blk").exists());
+    assert_eq!(
+        fs::read(wt_root.join("content/pkg_local/levels/unmanaged.bin")).unwrap(),
+        b"PLAYER_BIN"
+    );
+    assert!(
+        rep1.warnings
+            .iter()
+            .any(|w| w.contains("Colliding Mission"))
+    );
+
+    // 3. Scoped USER_MISSIONS reconcile with m_shared (shares content/pkg_local/levels/shared.bin with Hangar h1):
+    // must recognize cross-surface ownership (warn cleanly, do NOT clobber Hangar's file!).
+    ps.set_mission_enabled("m_shared", true);
+    let rep_scoped = reconcile_playset(
+        Some(&ps),
+        &game_paths,
+        &library,
+        &mut ledger,
+        &idle,
+        &ReconcileOptions {
+            surfaces: SurfaceMask::USER_MISSIONS,
+            ..ReconcileOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        fs::read(wt_root.join("content/pkg_local/levels/shared.bin")).unwrap(),
+        b"HANGAR_BIN"
+    );
+    assert!(
+        rep_scoped
+            .warnings
+            .iter()
+            .any(|w| w.contains("already managed by active Hangar")),
+        "expected cross-surface warning, got {:?}",
+        rep_scoped.warnings
+    );
+
+    // 4. Transition m_junc from Junction (AutoHardlink) -> File-Level (AlwaysCopy):
+    // must NOT trigger false unmanaged self-collision!
+    ps.set_mission_enabled("m_shared", false);
+    ps.set_mission_enabled("m_collide", false);
+    let rep_copy = reconcile_playset(
+        Some(&ps),
+        &game_paths,
+        &library,
+        &mut ledger,
+        &idle,
+        &ReconcileOptions {
+            strategy: DeployStrategy::AlwaysCopy,
+            surfaces: SurfaceMask::USER_MISSIONS,
+            ..ReconcileOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        rep_copy.warnings.is_empty(),
+        "junction->file transition must not emit self-collision warnings: {:?}",
+        rep_copy.warnings
+    );
+    assert!(!is_directory_junction(&wt_root.join("UserMissions/m_junc")));
+    assert_eq!(
+        fs::read(wt_root.join("UserMissions/m_junc/drive.blk")).unwrap(),
+        b"DRIVE_BLK"
+    );
+
+    // 5. Switch to Vanilla: strips managed `hangarBlk`, resets `hangar_blk_managed`,
+    // and pruning Hangar's `UserMissions/hangar_bg.blk` must NEVER delete `<WT_ROOT>/UserMissions`!
+    reconcile_playset(
+        None,
+        &game_paths,
+        &library,
+        &mut ledger,
+        &idle,
+        &ReconcileOptions::default(),
+    )
+    .unwrap();
+    assert!(!ledger.hangar_blk_managed);
+    assert!(
+        !fs::read_to_string(&config_path)
+            .unwrap()
+            .contains("hangarBlk"),
+        "managed hangarBlk must be stripped on Vanilla rollback"
+    );
+    assert!(
+        wt_root.join("UserMissions").is_dir(),
+        "<WT_ROOT>/UserMissions root directory must never be deleted when pruning Hangar files"
+    );
+}

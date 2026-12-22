@@ -263,6 +263,7 @@ struct FileDeployHint {
 
 #[derive(Debug, Clone)]
 struct RemoveTask {
+    key: String,
     full_path: PathBuf,
     relative_path: PathBuf,
     surface: ManagedSurface,
@@ -316,6 +317,10 @@ pub fn reconcile_playset<P: ProcessChecker>(
         .clone()
         .unwrap_or_else(|| game_paths.user_sights_dir());
 
+    let ledger_has_different_game_dir = ledger
+        .game_dir
+        .as_deref()
+        .is_some_and(|prev| prev != game_paths.root());
     let same_game_dir = ledger.game_dir.as_deref() == Some(game_paths.root());
     let same_sights_dir = ledger
         .user_sights_dir
@@ -334,20 +339,54 @@ pub fn reconcile_playset<P: ProcessChecker>(
     let mut deployed_paths = Vec::new();
     let mut kept_paths = Vec::new();
 
-    // 2. Partition previous ledger entries: untouched surfaces pass straight through verbatim.
-    let previous_entries = std::mem::take(&mut ledger.entries);
-    let previous_managed_blk = std::mem::take(&mut ledger.managed_blk_entries);
-    let previous_loc_mod_ids = std::mem::take(&mut ledger.managed_loc_mod_ids);
-    let previous_loc_fingerprints = std::mem::take(&mut ledger.managed_loc_fingerprints);
-    let previous_loc_overrides_fingerprint = ledger.loc_overrides_fingerprint.take();
+    // 2. Snapshot previous ledger entries WITHOUT mutating `ledger` before disk mutations succeed.
+    // When `ledger.game_dir` belongs to a different War Thunder installation, detach all entries
+    // from that old directory so we NEVER resolve them against `game_paths.root()` to delete
+    // unmanaged files in the new game directory or suppress unmanaged-file collision checks.
+    let (
+        previous_entries,
+        previous_managed_blk,
+        previous_loc_mod_ids,
+        previous_loc_fingerprints,
+        previous_loc_overrides_fingerprint,
+        previous_hangar_blk_managed,
+    ) = if ledger_has_different_game_dir {
+        if !ledger.entries.is_empty() || !ledger.managed_blk_entries.is_empty() {
+            warnings.push(format!(
+                "Detached {} ledger entries from previous game directory {} before reconciling {}",
+                ledger.entries.len(),
+                ledger
+                    .game_dir
+                    .as_deref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default(),
+                game_paths.root().display()
+            ));
+        }
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), None, false)
+    } else {
+        (
+            ledger.entries.clone(),
+            ledger.managed_blk_entries.clone(),
+            ledger.managed_loc_mod_ids.clone(),
+            ledger.managed_loc_fingerprints.clone(),
+            ledger.loc_overrides_fingerprint.clone(),
+            ledger.hangar_blk_managed,
+        )
+    };
 
-    let mut final_entries: Vec<DeployedEntry> = Vec::with_capacity(previous_entries.len());
+    let mut untouched_entries: Vec<DeployedEntry> = Vec::new();
+    let mut untouched_non_lang: BTreeMap<String, DeployedEntry> = BTreeMap::new();
     let mut existing_non_lang: BTreeMap<String, DeployedEntry> = BTreeMap::new();
     let mut existing_lang: Vec<DeployedEntry> = Vec::new();
     for entry in previous_entries {
         if !surfaces.contains_surface(entry.surface) {
             kept_paths.push(entry.relative_path.clone());
-            final_entries.push(entry);
+            if entry.surface != ManagedSurface::Lang {
+                untouched_non_lang
+                    .insert(normalize_ledger_key(&entry.relative_path), entry.clone());
+            }
+            untouched_entries.push(entry);
         } else if entry.surface == ManagedSurface::Lang {
             existing_lang.push(entry);
         } else {
@@ -446,6 +485,18 @@ pub fn reconcile_playset<P: ProcessChecker>(
                 let dst = game_paths.root().join(&rel);
                 ensure_allowed_game_path(game_paths, &dst)?;
                 let key = normalize_ledger_key(&rel);
+
+                // Never clobber an unmanaged pre-existing player sound bank with the same name.
+                if !existing_non_lang.contains_key(&key)
+                    && (dst.exists() || dst.symlink_metadata().is_ok())
+                {
+                    warnings.push(format!(
+                        "Skipped sound bank {} because an unmanaged file already exists at {}",
+                        bank.bank_name,
+                        dst.display()
+                    ));
+                    continue;
+                }
 
                 desired_map.insert(
                     key,
@@ -573,6 +624,7 @@ pub fn reconcile_playset<P: ProcessChecker>(
                     hangar,
                     game_paths,
                     &existing_non_lang,
+                    &untouched_non_lang,
                     &mut desired_map,
                     &mut warnings,
                 )?;
@@ -592,6 +644,7 @@ pub fn reconcile_playset<P: ProcessChecker>(
                         game_paths,
                         link_strategy,
                         &existing_non_lang,
+                        &untouched_non_lang,
                         &mut desired_map,
                         &mut warnings,
                     )?;
@@ -605,9 +658,15 @@ pub fn reconcile_playset<P: ProcessChecker>(
     }
 
     // 4. Diff `existing_non_lang` vs `desired_map`: keep unchanged, remove stale, deploy delta.
+    let has_desired_sound = desired_map
+        .values()
+        .any(|d| d.surface == ManagedSurface::SoundMod);
     let mut kept_keys: BTreeSet<String> = BTreeSet::new();
     let mut to_deploy_dirs: Vec<DesiredEntry> = Vec::new();
     let mut to_deploy_files: Vec<DesiredEntry> = Vec::new();
+    // Tracks the exact set of scoped non-Lang entries currently present on disk so any
+    // mid-reconcile I/O error can reconstruct `ledger.entries` accurately without data loss.
+    let mut live_non_lang: BTreeMap<String, DeployedEntry> = existing_non_lang.clone();
 
     for (key, desired) in desired_map {
         if let Some(existing) = existing_non_lang.get(&key)
@@ -621,7 +680,6 @@ pub fn reconcile_playset<P: ProcessChecker>(
         {
             kept_keys.insert(key);
             kept_paths.push(existing.relative_path.clone());
-            final_entries.push(existing.clone());
         } else if desired.is_dir {
             to_deploy_dirs.push(desired);
         } else {
@@ -654,6 +712,7 @@ pub fn reconcile_playset<P: ProcessChecker>(
             continue;
         };
         remove_tasks.push(RemoveTask {
+            key,
             full_path,
             relative_path: entry.relative_path,
             surface: entry.surface,
@@ -663,18 +722,34 @@ pub fn reconcile_playset<P: ProcessChecker>(
     }
 
     if !remove_tasks.is_empty() {
-        let removed_flags = remove_managed_paths_batch(&remove_tasks)?;
+        let (removed_results, remove_err) = remove_managed_paths_batch_partial(&remove_tasks);
         let mut prune_candidates: BTreeSet<(PathBuf, ManagedSurface, Option<PathBuf>)> =
             BTreeSet::new();
-        for (task, was_removed) in remove_tasks.into_iter().zip(removed_flags) {
-            if was_removed {
-                removed_paths.push(task.relative_path);
-            }
-            if let Some(parent) = task.full_path.parent() {
-                prune_candidates.insert((parent.to_path_buf(), task.surface, task.sights_root));
+        for (task, res) in remove_tasks.into_iter().zip(removed_results) {
+            if let Some(was_removed) = res {
+                live_non_lang.remove(&task.key);
+                if was_removed {
+                    removed_paths.push(task.relative_path);
+                }
+                if let Some(parent) = task.full_path.parent() {
+                    prune_candidates.insert((parent.to_path_buf(), task.surface, task.sights_root));
+                }
             }
         }
         prune_empty_parents_batch(&prune_candidates, game_paths, &old_sights_dir);
+        if let Some(err) = remove_err {
+            persist_partial_ledger(
+                ledger,
+                &untouched_entries,
+                &live_non_lang,
+                &existing_lang,
+                game_paths.root(),
+                &effective_sights_dir,
+                surfaces,
+                ledger_has_different_game_dir,
+            );
+            return Err(err);
+        }
     }
 
     // 6. Deploy ONLY new / changed non-Lang entries.
@@ -733,24 +808,43 @@ pub fn reconcile_playset<P: ProcessChecker>(
                 }
             };
 
-            let method = deploy_directory_with_junction_hint(
+            let method = match deploy_directory_with_junction_hint(
                 &task.src_path,
                 &task.dst_path,
                 link_strategy,
                 allow_junction,
-            )?;
+            ) {
+                Ok(m) => m,
+                Err(err) => {
+                    persist_partial_ledger(
+                        ledger,
+                        &untouched_entries,
+                        &live_non_lang,
+                        &existing_lang,
+                        game_paths.root(),
+                        &effective_sights_dir,
+                        surfaces,
+                        ledger_has_different_game_dir,
+                    );
+                    return Err(err.into());
+                }
+            };
             deployed_paths.push(task.relative_path.clone());
-            final_entries.push(DeployedEntry {
-                relative_path: task.relative_path,
-                surface: task.surface,
-                mod_id: task.mod_id,
-                method: map_deploy_method(method),
-                byte_size: task.src_len,
-                deployed_at: now,
-                is_dir: true,
-                source_path: Some(task.src_path),
-                source_mtime_secs: task.src_mtime_secs,
-            });
+            let key = normalize_ledger_key(&task.relative_path);
+            live_non_lang.insert(
+                key,
+                DeployedEntry {
+                    relative_path: task.relative_path,
+                    surface: task.surface,
+                    mod_id: task.mod_id,
+                    method: map_deploy_method(method),
+                    byte_size: task.src_len,
+                    deployed_at: now,
+                    is_dir: true,
+                    source_path: Some(task.src_path),
+                    source_mtime_secs: task.src_mtime_secs,
+                },
+            );
         }
     }
 
@@ -765,7 +859,19 @@ pub fn reconcile_playset<P: ProcessChecker>(
             }
         }
         for parent in unique_parents {
-            fs::create_dir_all(parent).map_err(|e| ModsError::io(parent, e))?;
+            if let Err(e) = fs::create_dir_all(parent) {
+                persist_partial_ledger(
+                    ledger,
+                    &untouched_entries,
+                    &live_non_lang,
+                    &existing_lang,
+                    game_paths.root(),
+                    &effective_sights_dir,
+                    surfaces,
+                    ledger_has_different_game_dir,
+                );
+                return Err(ModsError::io(parent, e));
+            }
         }
 
         let mut game_root_symlink_ok: Option<bool> = None;
@@ -836,34 +942,68 @@ pub fn reconcile_playset<P: ProcessChecker>(
         }
 
         for parent in &cache_parents {
-            fs::create_dir_all(parent).map_err(|e| ModsError::io(parent, e))?;
+            if let Err(e) = fs::create_dir_all(parent) {
+                persist_partial_ledger(
+                    ledger,
+                    &untouched_entries,
+                    &live_non_lang,
+                    &existing_lang,
+                    game_paths.root(),
+                    &effective_sights_dir,
+                    surfaces,
+                    ledger_has_different_game_dir,
+                );
+                return Err(ModsError::io(parent, e));
+            }
         }
 
-        let deployed_methods = deploy_files_batch(&to_deploy_files, &hints, link_strategy)?;
+        let (deploy_results, deploy_err) =
+            deploy_files_batch_partial(&to_deploy_files, &hints, link_strategy);
 
-        for (task, method) in to_deploy_files.into_iter().zip(deployed_methods) {
-            deployed_paths.push(task.relative_path.clone());
-            final_entries.push(DeployedEntry {
-                relative_path: task.relative_path,
-                surface: task.surface,
-                mod_id: task.mod_id,
-                method: map_deploy_method(method),
-                byte_size: task.src_len,
-                deployed_at: now,
-                is_dir: false,
-                source_path: Some(task.src_path),
-                source_mtime_secs: task.src_mtime_secs,
-            });
+        for (task, res) in to_deploy_files.into_iter().zip(deploy_results) {
+            if let Some(method) = res {
+                deployed_paths.push(task.relative_path.clone());
+                let key = normalize_ledger_key(&task.relative_path);
+                live_non_lang.insert(
+                    key,
+                    DeployedEntry {
+                        relative_path: task.relative_path,
+                        surface: task.surface,
+                        mod_id: task.mod_id,
+                        method: map_deploy_method(method),
+                        byte_size: task.src_len,
+                        deployed_at: now,
+                        is_dir: false,
+                        source_path: Some(task.src_path),
+                        source_mtime_secs: task.src_mtime_secs,
+                    },
+                );
+            }
+        }
+
+        if let Some(err) = deploy_err {
+            persist_partial_ledger(
+                ledger,
+                &untouched_entries,
+                &live_non_lang,
+                &existing_lang,
+                game_paths.root(),
+                &effective_sights_dir,
+                surfaces,
+                ledger_has_different_game_dir,
+            );
+            return Err(err);
         }
     }
 
     // 7. Diff-based Localization overlay handling (skip completely if LANG not in SurfaceMask!).
-    if !surfaces.contains(SurfaceMask::LANG) {
-        ledger.set_managed_blk_entries(previous_managed_blk);
-        ledger.managed_loc_mod_ids = previous_loc_mod_ids;
-        ledger.managed_loc_fingerprints = previous_loc_fingerprints;
-        ledger.loc_overrides_fingerprint = previous_loc_overrides_fingerprint;
-    } else {
+    let mut final_lang_entries: Vec<DeployedEntry> = Vec::new();
+    let mut next_managed_blk = previous_managed_blk.clone();
+    let mut next_loc_mod_ids = previous_loc_mod_ids.clone();
+    let mut next_loc_fingerprints = previous_loc_fingerprints.clone();
+    let mut next_loc_overrides_fingerprint = previous_loc_overrides_fingerprint.clone();
+
+    if surfaces.contains(SurfaceMask::LANG) {
         let desired_loc_ids: Vec<String> = desired_locs.iter().map(|l| l.mod_id.clone()).collect();
         let desired_loc_fingerprints: Vec<String> =
             desired_locs.iter().map(|l| l.fingerprint.clone()).collect();
@@ -884,12 +1024,8 @@ pub fn reconcile_playset<P: ProcessChecker>(
         if loc_unchanged {
             for entry in existing_lang {
                 kept_paths.push(entry.relative_path.clone());
-                final_entries.push(entry);
+                final_lang_entries.push(entry);
             }
-            ledger.set_managed_blk_entries(previous_managed_blk);
-            ledger.managed_loc_mod_ids = previous_loc_mod_ids;
-            ledger.managed_loc_fingerprints = previous_loc_fingerprints;
-            ledger.loc_overrides_fingerprint = previous_loc_overrides_fingerprint;
         } else if desired_locs.len() == 1
             && let Some(ws) = desired_locs[0].workspace.as_deref()
             && game_paths.localization_blk().is_file()
@@ -902,22 +1038,41 @@ pub fn reconcile_playset<P: ProcessChecker>(
                 format!("lang/{WINGMAN_MODULAR_DIR}/{ws_safe_id}/").to_ascii_lowercase();
 
             let mut existing_ws_keys: HashSet<String> = HashSet::new();
+            let mut live_lang_map: BTreeMap<String, DeployedEntry> = BTreeMap::new();
             let mut stale_other_lang: Vec<RemoveTask> = Vec::new();
             for entry in existing_lang {
                 let norm_key = normalize_ledger_key(&entry.relative_path);
+                live_lang_map.insert(norm_key.clone(), entry.clone());
                 if norm_key.starts_with(&ws_dir_prefix) {
                     existing_ws_keys.insert(norm_key);
                 } else {
-                    let Some((full_path, resolved_root)) = resolve_ledger_entry_path(
+                    let Some((full_path, resolved_root)) = (match resolve_ledger_entry_path(
                         &entry,
                         game_paths,
                         &effective_sights_dir,
                         &extra_sights_by_tag,
-                    )?
-                    else {
+                    ) {
+                        Ok(p) => p,
+                        Err(err) => {
+                            let remaining_lang: Vec<DeployedEntry> =
+                                live_lang_map.into_values().collect();
+                            persist_partial_ledger(
+                                ledger,
+                                &untouched_entries,
+                                &live_non_lang,
+                                &remaining_lang,
+                                game_paths.root(),
+                                &effective_sights_dir,
+                                surfaces,
+                                ledger_has_different_game_dir,
+                            );
+                            return Err(err);
+                        }
+                    }) else {
                         continue;
                     };
                     stale_other_lang.push(RemoveTask {
+                        key: norm_key,
                         full_path,
                         relative_path: entry.relative_path,
                         surface: ManagedSurface::Lang,
@@ -928,30 +1083,64 @@ pub fn reconcile_playset<P: ProcessChecker>(
             }
 
             if !stale_other_lang.is_empty() {
-                let removed_flags = remove_managed_paths_batch(&stale_other_lang)?;
+                let (removed_results, remove_err) =
+                    remove_managed_paths_batch_partial(&stale_other_lang);
                 let mut lang_prune: BTreeSet<(PathBuf, ManagedSurface, Option<PathBuf>)> =
                     BTreeSet::new();
-                for (task, was_removed) in stale_other_lang.into_iter().zip(removed_flags) {
-                    if was_removed {
-                        removed_paths.push(task.relative_path);
-                    }
-                    if let Some(parent) = task.full_path.parent() {
-                        lang_prune.insert((
-                            parent.to_path_buf(),
-                            ManagedSurface::Lang,
-                            task.sights_root,
-                        ));
+                for (task, res) in stale_other_lang.into_iter().zip(removed_results) {
+                    if let Some(was_removed) = res {
+                        live_lang_map.remove(&task.key);
+                        if was_removed {
+                            removed_paths.push(task.relative_path);
+                        }
+                        if let Some(parent) = task.full_path.parent() {
+                            lang_prune.insert((
+                                parent.to_path_buf(),
+                                ManagedSurface::Lang,
+                                task.sights_root,
+                            ));
+                        }
                     }
                 }
                 prune_empty_parents_batch(&lang_prune, game_paths, &effective_sights_dir);
+                if let Some(err) = remove_err {
+                    let remaining_lang: Vec<DeployedEntry> = live_lang_map.into_values().collect();
+                    persist_partial_ledger(
+                        ledger,
+                        &untouched_entries,
+                        &live_non_lang,
+                        &remaining_lang,
+                        game_paths.root(),
+                        &effective_sights_dir,
+                        surfaces,
+                        ledger_has_different_game_dir,
+                    );
+                    return Err(err);
+                }
             }
 
-            let loc_report = deploy_workspace_modular(
+            let loc_report = match deploy_workspace_modular(
                 &game_paths.lang_dir(),
                 ws,
                 &previous_managed_blk,
                 options.dirty_loc_csvs.as_ref(),
-            )?;
+            ) {
+                Ok(rep) => rep,
+                Err(err) => {
+                    let remaining_lang: Vec<DeployedEntry> = live_lang_map.into_values().collect();
+                    persist_partial_ledger(
+                        ledger,
+                        &untouched_entries,
+                        &live_non_lang,
+                        &remaining_lang,
+                        game_paths.root(),
+                        &effective_sights_dir,
+                        surfaces,
+                        ledger_has_different_game_dir,
+                    );
+                    return Err(err.into());
+                }
+            };
 
             let mut active_keys: HashSet<String> =
                 HashSet::with_capacity(loc_report.written_relative_paths.len());
@@ -960,7 +1149,7 @@ pub fn reconcile_playset<P: ProcessChecker>(
                 let norm_key = normalize_ledger_key(rel);
                 let full = game_paths.root().join(rel);
                 let byte_size = fs::metadata(&full).map(|m| m.len()).unwrap_or(0);
-                final_entries.push(DeployedEntry {
+                final_lang_entries.push(DeployedEntry {
                     relative_path: rel.clone(),
                     surface: ManagedSurface::Lang,
                     mod_id: "localization".to_string(),
@@ -992,41 +1181,94 @@ pub fn reconcile_playset<P: ProcessChecker>(
                 }
             }
 
-            ledger.set_managed_blk_entries(loc_report.mounted_blk_entries);
-            ledger.managed_loc_mod_ids = desired_loc_ids;
-            ledger.managed_loc_fingerprints = desired_loc_fingerprints;
-            ledger.loc_overrides_fingerprint = desired_loc_overrides_fingerprint;
+            next_managed_blk = loc_report.mounted_blk_entries;
+            next_loc_mod_ids = desired_loc_ids;
+            next_loc_fingerprints = desired_loc_fingerprints;
+            next_loc_overrides_fingerprint = desired_loc_overrides_fingerprint;
         } else {
             // Remove stale compiled localization CSV files first.
             let mut lang_prune: BTreeSet<(PathBuf, ManagedSurface, Option<PathBuf>)> =
                 BTreeSet::new();
+            let mut remaining_lang: Vec<DeployedEntry> = existing_lang.clone();
             for entry in existing_lang {
-                let Some((full_path, resolved_root)) = resolve_ledger_entry_path(
+                let Some((full_path, resolved_root)) = (match resolve_ledger_entry_path(
                     &entry,
                     game_paths,
                     &effective_sights_dir,
                     &extra_sights_by_tag,
-                )?
-                else {
+                ) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        persist_partial_ledger(
+                            ledger,
+                            &untouched_entries,
+                            &live_non_lang,
+                            &remaining_lang,
+                            game_paths.root(),
+                            &effective_sights_dir,
+                            surfaces,
+                            ledger_has_different_game_dir,
+                        );
+                        return Err(err);
+                    }
+                }) else {
                     continue;
                 };
-                if remove_managed_path(&full_path, entry.is_dir)? {
-                    removed_paths.push(entry.relative_path.clone());
-                }
-                if let Some(parent) = full_path.parent() {
-                    lang_prune.insert((parent.to_path_buf(), ManagedSurface::Lang, resolved_root));
+                match remove_managed_path(&full_path, entry.is_dir) {
+                    Ok(was_removed) => {
+                        let key = normalize_ledger_key(&entry.relative_path);
+                        remaining_lang.retain(|e| normalize_ledger_key(&e.relative_path) != key);
+                        if was_removed {
+                            removed_paths.push(entry.relative_path.clone());
+                        }
+                        if let Some(parent) = full_path.parent() {
+                            lang_prune.insert((
+                                parent.to_path_buf(),
+                                ManagedSurface::Lang,
+                                resolved_root,
+                            ));
+                        }
+                    }
+                    Err(err) => {
+                        prune_empty_parents_batch(&lang_prune, game_paths, &effective_sights_dir);
+                        persist_partial_ledger(
+                            ledger,
+                            &untouched_entries,
+                            &live_non_lang,
+                            &remaining_lang,
+                            game_paths.root(),
+                            &effective_sights_dir,
+                            surfaces,
+                            ledger_has_different_game_dir,
+                        );
+                        return Err(err);
+                    }
                 }
             }
             prune_empty_parents_batch(&lang_prune, game_paths, &effective_sights_dir);
 
             if desired_locs.is_empty() {
-                if !previous_managed_blk.is_empty() && game_paths.localization_blk().is_file() {
-                    undeploy_modular_overlays(&game_paths.lang_dir(), &previous_managed_blk)?;
+                if !previous_managed_blk.is_empty()
+                    && game_paths.localization_blk().is_file()
+                    && let Err(err) =
+                        undeploy_modular_overlays(&game_paths.lang_dir(), &previous_managed_blk)
+                {
+                    persist_partial_ledger(
+                        ledger,
+                        &untouched_entries,
+                        &live_non_lang,
+                        &remaining_lang,
+                        game_paths.root(),
+                        &effective_sights_dir,
+                        surfaces,
+                        ledger_has_different_game_dir,
+                    );
+                    return Err(err.into());
                 }
-                ledger.managed_blk_entries.clear();
-                ledger.managed_loc_mod_ids.clear();
-                ledger.managed_loc_fingerprints.clear();
-                ledger.loc_overrides_fingerprint = None;
+                next_managed_blk.clear();
+                next_loc_mod_ids.clear();
+                next_loc_fingerprints.clear();
+                next_loc_overrides_fingerprint = None;
             } else if game_paths.localization_blk().is_file() {
                 let mut enabled_overlays = Vec::with_capacity(desired_locs.len());
                 for loc in &desired_locs {
@@ -1036,19 +1278,49 @@ pub fn reconcile_playset<P: ProcessChecker>(
                             enabled_overlays.push(pure);
                         }
                     } else {
-                        enabled_overlays.push(LocOverlay::load_json(&loc.json_path)?);
+                        match LocOverlay::load_json(&loc.json_path) {
+                            Ok(ov) => enabled_overlays.push(ov),
+                            Err(err) => {
+                                persist_partial_ledger(
+                                    ledger,
+                                    &untouched_entries,
+                                    &live_non_lang,
+                                    &remaining_lang,
+                                    game_paths.root(),
+                                    &effective_sights_dir,
+                                    surfaces,
+                                    ledger_has_different_game_dir,
+                                );
+                                return Err(err.into());
+                            }
+                        }
                     }
                 }
                 // Single atomic update of localization.blk: unmounts previous entries & mounts new ones.
-                let loc_report = deploy_modular_overlays(
+                let loc_report = match deploy_modular_overlays(
                     &game_paths.lang_dir(),
                     &enabled_overlays,
                     &previous_managed_blk,
-                )?;
+                ) {
+                    Ok(rep) => rep,
+                    Err(err) => {
+                        persist_partial_ledger(
+                            ledger,
+                            &untouched_entries,
+                            &live_non_lang,
+                            &remaining_lang,
+                            game_paths.root(),
+                            &effective_sights_dir,
+                            surfaces,
+                            ledger_has_different_game_dir,
+                        );
+                        return Err(err.into());
+                    }
+                };
                 for rel in &loc_report.written_relative_paths {
                     let full = game_paths.root().join(rel);
                     let byte_size = fs::metadata(&full).map(|m| m.len()).unwrap_or(0);
-                    final_entries.push(DeployedEntry {
+                    final_lang_entries.push(DeployedEntry {
                         relative_path: rel.clone(),
                         surface: ManagedSurface::Lang,
                         mod_id: "localization".to_string(),
@@ -1061,20 +1333,42 @@ pub fn reconcile_playset<P: ProcessChecker>(
                     });
                     deployed_paths.push(rel.clone());
                 }
-                ledger.set_managed_blk_entries(loc_report.mounted_blk_entries);
-                ledger.managed_loc_mod_ids = desired_loc_ids;
-                ledger.managed_loc_fingerprints = desired_loc_fingerprints;
-                ledger.loc_overrides_fingerprint = desired_loc_overrides_fingerprint;
+                next_managed_blk = loc_report.mounted_blk_entries;
+                next_loc_mod_ids = desired_loc_ids;
+                next_loc_fingerprints = desired_loc_fingerprints;
+                next_loc_overrides_fingerprint = desired_loc_overrides_fingerprint;
             } else {
                 warnings.push(
                     "lang/localization.blk not found yet; enabled debug.testLocalization in config.blk so War Thunder generates lang/ on next launch.".to_string(),
                 );
-                ledger.managed_blk_entries.clear();
-                ledger.managed_loc_mod_ids.clear();
-                ledger.managed_loc_fingerprints.clear();
-                ledger.loc_overrides_fingerprint = None;
+                next_managed_blk.clear();
+                next_loc_mod_ids.clear();
+                next_loc_fingerprints.clear();
+                next_loc_overrides_fingerprint = None;
             }
         }
+    }
+
+    // Commit deployed filesystem state to `ledger` BEFORE syncing `config.blk`, so even if
+    // `config.blk` fails (e.g. read-only), every file currently on disk stays tracked in `ledger`.
+    let mut final_entries: Vec<DeployedEntry> = Vec::with_capacity(
+        untouched_entries.len() + live_non_lang.len() + final_lang_entries.len(),
+    );
+    final_entries.extend(untouched_entries);
+    final_entries.extend(live_non_lang.into_values());
+    final_entries.extend(final_lang_entries);
+    final_entries.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
+    ledger.replace_entries(final_entries)?;
+    ledger.set_managed_blk_entries(next_managed_blk);
+    ledger.managed_loc_mod_ids = next_loc_mod_ids;
+    ledger.managed_loc_fingerprints = next_loc_fingerprints;
+    ledger.loc_overrides_fingerprint = next_loc_overrides_fingerprint;
+    ledger.game_dir = Some(game_paths.root().to_path_buf());
+    if surfaces.contains(SurfaceMask::USER_SIGHTS) || ledger.user_sights_dir.is_none() {
+        ledger.user_sights_dir = Some(effective_sights_dir.clone());
+    }
+    if ledger_has_different_game_dir {
+        ledger.hangar_blk_managed = false;
     }
 
     // 8. Synchronize `config.blk` flags safely — skip completely unless SOUND_MOD | LANG | HANGAR
@@ -1089,18 +1383,31 @@ pub fn reconcile_playset<P: ProcessChecker>(
     {
         let req_sound = surfaces
             .contains(SurfaceMask::SOUND_MOD)
-            .then_some(!sound_conflicts.effective_banks.is_empty());
+            .then_some(has_desired_sound);
         let req_loc = surfaces
             .contains(SurfaceMask::LANG)
             .then_some(!desired_locs.is_empty());
-        let req_hangar = surfaces
-            .contains(SurfaceMask::HANGAR)
-            .then_some(desired_hangar_blk);
+        // Only strip `hangarBlk` if WT-Wingman itself previously set it (`hangar_blk_managed`),
+        // never clobbering a player's pre-existing manual `hangarBlk`.
+        let req_hangar = if surfaces.contains(SurfaceMask::HANGAR) {
+            if desired_hangar_blk.is_some() {
+                Some(desired_hangar_blk.clone())
+            } else if previous_hangar_blk_managed {
+                Some(None)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         // Process check was already verified at step 1; avoid duplicate OS process enumeration.
         let mgr = ConfigBlkManager::with_process_checker(game_paths.root(), AlreadyVerifiedIdle);
         let status = mgr.inspect()?;
-        let sound_matches = req_sound.is_none_or(|d| status.switches.enable_sound_mod == Some(d));
+        let sound_matches = req_sound.is_none_or(|d| {
+            status.switches.enable_sound_mod == Some(d)
+                || (!d && status.switches.enable_sound_mod.is_none())
+        });
         let loc_matches = req_loc.is_none_or(|d| status.switches.test_localization == Some(d));
         let hangar_matches = req_hangar
             .as_ref()
@@ -1118,15 +1425,13 @@ pub fn reconcile_playset<P: ProcessChecker>(
             config_blk_updated = outcome.changed;
             config_switches = Some(outcome.switches);
         }
+
+        if surfaces.contains(SurfaceMask::HANGAR) {
+            ledger.hangar_blk_managed = desired_hangar_blk.is_some();
+        }
     }
 
-    // 9. Persist updated ledger entries in O(N log N) time (eliminating O(N²) linear scans).
-    final_entries.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
-    ledger.replace_entries(final_entries)?;
-    ledger.game_dir = Some(game_paths.root().to_path_buf());
-    if surfaces.contains(SurfaceMask::USER_SIGHTS) || ledger.user_sights_dir.is_none() {
-        ledger.user_sights_dir = Some(effective_sights_dir.clone());
-    }
+    // 9. Record active playset ID once the entire reconcile completes.
     ledger.active_playset_id = playset.map(|p| p.id.clone());
 
     Ok(ReconcileReport {
@@ -1246,13 +1551,74 @@ fn can_keep_localization(
         .all(|entry| game_paths.root().join(&entry.relative_path).is_file())
 }
 
-fn remove_managed_paths_batch(tasks: &[RemoveTask]) -> Result<Vec<bool>, ModsError> {
-    if tasks.len() < PARALLEL_DEPLOY_THRESHOLD {
-        let mut results = Vec::with_capacity(tasks.len());
-        for task in tasks {
-            results.push(remove_managed_path(&task.full_path, task.is_dir)?);
+#[allow(clippy::too_many_arguments)]
+fn persist_partial_ledger(
+    ledger: &mut DeploymentLedger,
+    untouched_entries: &[DeployedEntry],
+    live_non_lang: &BTreeMap<String, DeployedEntry>,
+    live_lang: &[DeployedEntry],
+    game_root: &Path,
+    effective_sights_dir: &Path,
+    surfaces: SurfaceMask,
+    detached_from_old_game_dir: bool,
+) {
+    let mut reconstructed =
+        Vec::with_capacity(untouched_entries.len() + live_non_lang.len() + live_lang.len());
+    reconstructed.extend(untouched_entries.iter().cloned());
+    reconstructed.extend(live_non_lang.values().cloned());
+    reconstructed.extend(live_lang.iter().cloned());
+    reconstructed.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
+    if ledger.replace_entries(reconstructed).is_ok() {
+        ledger.game_dir = Some(game_root.to_path_buf());
+        if surfaces.contains(SurfaceMask::USER_SIGHTS) || ledger.user_sights_dir.is_none() {
+            ledger.user_sights_dir = Some(effective_sights_dir.to_path_buf());
         }
-        return Ok(results);
+        if detached_from_old_game_dir {
+            ledger.managed_blk_entries.clear();
+            ledger.managed_loc_mod_ids.clear();
+            ledger.managed_loc_fingerprints.clear();
+            ledger.loc_overrides_fingerprint = None;
+            ledger.hangar_blk_managed = false;
+        }
+    }
+}
+
+/// Returns `true` if `relative_path` is directly tracked in `existing_non_lang` OR lies beneath
+/// an already-managed directory entry (e.g. a directory junction transitioning to file-level deploy).
+fn is_owned_by_existing_entry(
+    relative_path: &Path,
+    existing_non_lang: &BTreeMap<String, DeployedEntry>,
+) -> bool {
+    let key = normalize_ledger_key(relative_path);
+    if existing_non_lang.contains_key(&key) {
+        return true;
+    }
+    let mut cur = relative_path.parent();
+    while let Some(parent) = cur {
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        let parent_key = normalize_ledger_key(parent);
+        if existing_non_lang.get(&parent_key).is_some_and(|e| e.is_dir) {
+            return true;
+        }
+        cur = parent.parent();
+    }
+    false
+}
+
+fn remove_managed_paths_batch_partial(
+    tasks: &[RemoveTask],
+) -> (Vec<Option<bool>>, Option<ModsError>) {
+    if tasks.len() < PARALLEL_DEPLOY_THRESHOLD {
+        let mut results = vec![None; tasks.len()];
+        for (idx, task) in tasks.iter().enumerate() {
+            match remove_managed_path(&task.full_path, task.is_dir) {
+                Ok(removed) => results[idx] = Some(removed),
+                Err(err) => return (results, Some(err)),
+            }
+        }
+        return (results, None);
     }
 
     let worker_count = std::thread::available_parallelism()
@@ -1299,27 +1665,32 @@ fn remove_managed_paths_batch(tasks: &[RemoveTask]) -> Result<Vec<bool>, ModsErr
     });
 
     let mut ordered: Vec<Option<bool>> = vec![None; tasks.len()];
+    let mut first_error: Option<ModsError> = None;
     for chunk in worker_outputs {
         for (idx, res) in chunk {
-            ordered[idx] = Some(res?);
+            match res {
+                Ok(removed) => ordered[idx] = Some(removed),
+                Err(err) => {
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                }
+            }
         }
     }
 
-    Ok(ordered
-        .into_iter()
-        .map(|v| v.expect("all remove tasks completed"))
-        .collect())
+    (ordered, first_error)
 }
 
-fn deploy_files_batch(
+fn deploy_files_batch_partial(
     tasks: &[DesiredEntry],
     hints: &[FileDeployHint],
     link_strategy: LinkStrategy,
-) -> Result<Vec<DeployedLinkMethod>, ModsError> {
+) -> (Vec<Option<DeployedLinkMethod>>, Option<ModsError>) {
     if tasks.len() < PARALLEL_DEPLOY_THRESHOLD {
-        let mut methods = Vec::with_capacity(tasks.len());
-        for (task, hint) in tasks.iter().zip(hints) {
-            let method = deploy_single_file_resolved(
+        let mut results = vec![None; tasks.len()];
+        for (idx, (task, hint)) in tasks.iter().zip(hints).enumerate() {
+            match deploy_single_file_resolved(
                 &task.src_path,
                 &task.dst_path,
                 link_strategy,
@@ -1328,10 +1699,12 @@ fn deploy_files_batch(
                 task.src_len,
                 task.src_mtime_secs,
                 hint.cache_path.as_deref(),
-            )?;
-            methods.push(method);
+            ) {
+                Ok(method) => results[idx] = Some(method),
+                Err(err) => return (results, Some(err)),
+            }
         }
-        return Ok(methods);
+        return (results, None);
     }
 
     let worker_count = std::thread::available_parallelism()
@@ -1389,16 +1762,21 @@ fn deploy_files_batch(
         });
 
     let mut ordered: Vec<Option<DeployedLinkMethod>> = vec![None; tasks.len()];
+    let mut first_error: Option<ModsError> = None;
     for chunk in worker_outputs {
         for (idx, res) in chunk {
-            ordered[idx] = Some(res?);
+            match res {
+                Ok(method) => ordered[idx] = Some(method),
+                Err(err) => {
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                }
+            }
         }
     }
 
-    Ok(ordered
-        .into_iter()
-        .map(|m| m.expect("all deploy tasks completed"))
-        .collect())
+    (ordered, first_error)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1764,6 +2142,16 @@ fn plan_all_sights(
                                 continue;
                             }
                             let dst = sights_root.join(sub_rel);
+                            if !is_owned_by_existing_entry(&ledger_rel, existing_non_lang)
+                                && (dst.exists() || dst.symlink_metadata().is_ok())
+                            {
+                                warnings.push(format!(
+                                    "Skipped sight file {} because an unmanaged file already exists at {}",
+                                    ledger_rel.display(),
+                                    dst.display()
+                                ));
+                                continue;
+                            }
                             desired_map.insert(
                                 key,
                                 DesiredEntry {
@@ -1794,6 +2182,16 @@ fn plan_all_sights(
                             continue;
                         }
                         let dst = sights_root.join(sub_rel);
+                        if !is_owned_by_existing_entry(&ledger_rel, existing_non_lang)
+                            && (dst.exists() || dst.symlink_metadata().is_ok())
+                        {
+                            warnings.push(format!(
+                                "Skipped sight file {} because an unmanaged file already exists at {}",
+                                ledger_rel.display(),
+                                dst.display()
+                            ));
+                            continue;
+                        }
                         desired_map.insert(
                             key,
                             DesiredEntry {
@@ -1836,6 +2234,16 @@ fn plan_all_sights(
                             continue;
                         }
                         let dst = sights_root.join(&sub_rel);
+                        if !is_owned_by_existing_entry(&ledger_rel, existing_non_lang)
+                            && (dst.exists() || dst.symlink_metadata().is_ok())
+                        {
+                            warnings.push(format!(
+                                "Skipped sight file {} because an unmanaged file already exists at {}",
+                                ledger_rel.display(),
+                                dst.display()
+                            ));
+                            continue;
+                        }
                         desired_map.insert(
                             key,
                             DesiredEntry {
@@ -1946,6 +2354,7 @@ fn plan_hangar_record(
     hangar: &HangarRecord,
     game_paths: &GamePaths,
     existing_non_lang: &BTreeMap<String, DeployedEntry>,
+    untouched_non_lang: &BTreeMap<String, DeployedEntry>,
     desired_map: &mut BTreeMap<String, DesiredEntry>,
     warnings: &mut Vec<String>,
 ) -> Result<Option<String>, ModsError> {
@@ -1977,8 +2386,29 @@ fn plan_hangar_record(
         ensure_allowed_game_path(game_paths, &dst)?;
         let key = normalize_ledger_key(&rel_buf);
 
-        if !existing_non_lang.contains_key(&key)
-            && !desired_map.contains_key(&key)
+        if let Some(other) = untouched_non_lang.get(&key) {
+            warnings.push(format!(
+                "Skipped hangar {} because {} is already managed by active {:?} mod {}",
+                hangar.display_name,
+                rel_buf.display(),
+                other.surface,
+                other.mod_id
+            ));
+            return Ok(None);
+        }
+
+        if let Some(other) = desired_map.get(&key) {
+            warnings.push(format!(
+                "Skipped hangar {} because {} is already claimed by active {:?} mod {}",
+                hangar.display_name,
+                rel_buf.display(),
+                other.surface,
+                other.mod_id
+            ));
+            return Ok(None);
+        }
+
+        if !is_owned_by_existing_entry(&rel_buf, existing_non_lang)
             && (dst.exists() || dst.symlink_metadata().is_ok())
         {
             warnings.push(format!(
@@ -2017,6 +2447,7 @@ fn plan_mission_record(
     game_paths: &GamePaths,
     link_strategy: LinkStrategy,
     existing_non_lang: &BTreeMap<String, DeployedEntry>,
+    untouched_non_lang: &BTreeMap<String, DeployedEntry>,
     desired_map: &mut BTreeMap<String, DesiredEntry>,
     warnings: &mut Vec<String>,
 ) -> Result<(), ModsError> {
@@ -2086,6 +2517,7 @@ fn plan_mission_record(
     let mut files = Vec::new();
     collect_all_files_with_meta(&mission.stored_path, &mut files)?;
 
+    let mut planned: Vec<(String, DesiredEntry)> = Vec::with_capacity(files.len());
     for (src, len, mtime) in files {
         let Ok(sub_rel) = src.strip_prefix(&mission.stored_path) else {
             continue;
@@ -2107,19 +2539,40 @@ fn plan_mission_record(
         ensure_allowed_game_path(game_paths, &dst)?;
         let key = normalize_ledger_key(&wt_rel);
 
-        if !existing_non_lang.contains_key(&key)
-            && !desired_map.contains_key(&key)
+        if let Some(other) = untouched_non_lang.get(&key) {
+            warnings.push(format!(
+                "Skipped mission {} because {} is already managed by active {:?} mod {}",
+                mission.display_name,
+                wt_rel.display(),
+                other.surface,
+                other.mod_id
+            ));
+            return Ok(());
+        }
+
+        if let Some(other) = desired_map.get(&key) {
+            warnings.push(format!(
+                "Skipped mission {} because {} is already claimed by active {:?} mod {}",
+                mission.display_name,
+                wt_rel.display(),
+                other.surface,
+                other.mod_id
+            ));
+            return Ok(());
+        }
+
+        if !is_owned_by_existing_entry(&wt_rel, existing_non_lang)
             && (dst.exists() || dst.symlink_metadata().is_ok())
         {
             warnings.push(format!(
-                "Skipped mission file {} because an unmanaged file already exists at {}",
-                wt_rel.display(),
+                "Skipped mission {} because an unmanaged file already exists at {}",
+                mission.display_name,
                 dst.display()
             ));
-            continue;
+            return Ok(());
         }
 
-        desired_map.insert(
+        planned.push((
             key,
             DesiredEntry {
                 relative_path: wt_rel,
@@ -2132,7 +2585,11 @@ fn plan_mission_record(
                 src_mtime_secs: mtime,
                 sights_root: None,
             },
-        );
+        ));
+    }
+
+    for (key, entry) in planned {
+        desired_map.insert(key, entry);
     }
 
     Ok(())
@@ -2296,8 +2753,11 @@ fn prune_empty_parents_batch(
             ManagedSurface::Lang => game_paths.lang_dir(),
             ManagedSurface::Hangar => {
                 let content_dir = game_paths.content_dir();
+                let user_missions_dir = game_paths.user_missions_dir();
                 if start_dir.starts_with(&content_dir) {
                     content_dir
+                } else if start_dir.starts_with(&user_missions_dir) {
+                    user_missions_dir
                 } else {
                     game_paths.root().to_path_buf()
                 }

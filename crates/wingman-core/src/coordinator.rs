@@ -310,6 +310,7 @@ impl<P: ProcessChecker> WingmanCore<P> {
         cleanup_orphaned_staging_dir(&store.local.backup_dir);
 
         let initial_lang = store.syncable.language;
+        let initial_sights_override = store.local.user_sights_dir_override.clone();
         let empty_names = VehicleNameCache::new();
         let empty_active_names = Arc::new(BTreeMap::new());
         let empty_preview_paths = PreviewPathCache::new();
@@ -346,7 +347,7 @@ impl<P: ProcessChecker> WingmanCore<P> {
             process_checker,
             discovered_installations: Vec::new(),
             discovered_user_sights: Vec::new(),
-            override_user_sights_dir: None,
+            override_user_sights_dir: initial_sights_override,
             cached_config_blk: None,
             cached_game_version: None,
             cached_game_fmod_version: None,
@@ -700,10 +701,13 @@ impl<P: ProcessChecker> WingmanCore<P> {
     }
 
     /// Sets an explicit `UserSights` deployment directory override (e.g. selecting a specific
-    /// account UID under `Saves/<UID>/production/UserSights`, or `None` for automatic resolution).
+    /// account UID under `Saves/<UID>/production/UserSights`, or `None` for automatic resolution)
+    /// and persists it to `local.toml`.
     pub fn set_user_sights_dir(&mut self, dir: Option<PathBuf>) {
-        self.override_user_sights_dir = dir;
-        self.rebuild_snapshot_domains(DomainMask::OVERVIEW);
+        self.override_user_sights_dir = dir.clone();
+        self.store.local.user_sights_dir_override = dir;
+        let _ = self.store.save_local();
+        self.rebuild_snapshot_domains(DomainMask::OVERVIEW | DomainMask::SETTINGS);
     }
 
     /// Configures additional `UserSights` directories that receive mirrored sight deployments
@@ -794,22 +798,38 @@ impl<P: ProcessChecker> WingmanCore<P> {
 
         // Pre-check game-running guard for any active replacement before mutating library files.
         let mut active_replace_flags = Vec::with_capacity(items.len());
-        for (plan, _, options) in &items {
+        for (plan, selected_variants, options) in &items {
             let replace_id = options
                 .replace_existing_id
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
             let replaced_was_active = if let Some(target_id) = replace_id {
-                let kind_opt = match &plan.outcome {
-                    SniffOutcome::Ready { kind, .. } => Some(*kind),
-                    _ => None,
+                let selected_kinds: Vec<ModKind> = match &plan.outcome {
+                    SniffOutcome::Ready { kind, variants, .. } => {
+                        let mut kinds: Vec<ModKind> = if selected_variants.is_empty() {
+                            variants
+                                .first()
+                                .map(|v| vec![v.kind])
+                                .unwrap_or_else(|| vec![*kind])
+                        } else {
+                            variants
+                                .iter()
+                                .filter(|v| selected_variants.iter().any(|id| id == &v.id))
+                                .map(|v| v.kind)
+                                .collect()
+                        };
+                        if kinds.is_empty() {
+                            kinds.push(*kind);
+                        }
+                        kinds
+                    }
+                    _ => Vec::new(),
                 };
-                let is_active_mod = kind_opt.is_some_and(|k| {
-                    self.store
-                        .syncable
-                        .active_playset()
-                        .is_some_and(|ps| ps.is_mod_enabled(k, target_id))
+                let is_active_mod = self.store.syncable.active_playset().is_some_and(|ps| {
+                    selected_kinds
+                        .iter()
+                        .any(|&k| ps.is_mod_enabled(k, target_id))
                 });
                 if is_active_mod {
                     self.ensure_game_not_running()?;
@@ -2736,6 +2756,17 @@ impl<P: ProcessChecker> WingmanCore<P> {
             .clone()
             .ok_or(CoreError::NoGameDirConfigured)?;
         let game_paths = GamePaths::new(game_dir);
+        let surfaces = if self
+            .store
+            .ledger
+            .game_dir
+            .as_deref()
+            .is_some_and(|prev| prev != game_paths.root())
+        {
+            SurfaceMask::ALL
+        } else {
+            surfaces
+        };
 
         let effective_sights = self.resolve_effective_user_sights_dir();
         let cached_loc_workspace = if surfaces.contains(SurfaceMask::LANG) {
@@ -2768,14 +2799,22 @@ impl<P: ProcessChecker> WingmanCore<P> {
         };
 
         let active_playset = self.store.syncable.active_playset().cloned();
-        let report = reconcile_playset(
+        let report = match reconcile_playset(
             active_playset.as_ref(),
             &game_paths,
             &self.store.library,
             &mut self.store.ledger,
             &self.process_checker,
             &options,
-        )?;
+        ) {
+            Ok(report) => report,
+            Err(err) => {
+                // Persist any partial on-disk state recorded in the ledger so deployed files
+                // are never orphaned after a mid-reconcile failure.
+                let _ = self.store.save_ledger();
+                return Err(err.into());
+            }
+        };
 
         self.store.save_ledger()?;
 

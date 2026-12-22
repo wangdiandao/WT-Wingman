@@ -170,32 +170,39 @@ impl GamePaths {
             || first_str.eq_ignore_ascii_case("UserMissions")
             || first_str.eq_ignore_ascii_case("lang")
         {
-            return true;
+            return has_normal_child(&mut comps);
         }
         if first_str.eq_ignore_ascii_case("sound")
             && let Some(second) = comps.next()
-        {
-            return second
+            && second
                 .as_os_str()
                 .to_string_lossy()
-                .eq_ignore_ascii_case("mod");
+                .eq_ignore_ascii_case("mod")
+        {
+            return has_normal_child(&mut comps);
         }
         if first_str.eq_ignore_ascii_case("content")
             && let Some(second) = comps.next()
         {
             let second_lower = second.as_os_str().to_string_lossy().to_ascii_lowercase();
-            // Always allow `content/pkg_local/...` (official local custom content package).
+            // Always allow `content/pkg_local/...` (official local custom content package),
+            // requiring at least one nested child component so the root directory itself
+            // can never be targeted for deletion.
             if second_lower == "pkg_local" {
-                return true;
+                return has_normal_child(&mut comps);
             }
             // For other `content/<pkg>/...` custom packages, require a nested path (blocking
             // top-level `content/*.ver` files) and reject official War Thunder content packages.
-            if comps.next().is_some() && !is_official_content_package(&second_lower) {
+            if has_normal_child(&mut comps) && !is_official_content_package(&second_lower) {
                 return true;
             }
         }
         false
     }
+}
+
+fn has_normal_child(comps: &mut std::path::Components<'_>) -> bool {
+    comps.any(|c| matches!(c, std::path::Component::Normal(seg) if !seg.is_empty()))
 }
 
 /// Discovered War Thunder `UserSights` directory (either per-UID modern path or legacy game root).
@@ -365,10 +372,12 @@ pub fn discover_user_sights_in(
     let mut seen: Vec<String> = Vec::new();
 
     for saves_dir in saves_bases {
-        let Ok(entries) = fs::read_dir(saves_dir) else {
+        let Ok(read_dir) = fs::read_dir(saves_dir) else {
             continue;
         };
-        for entry in entries.flatten() {
+        let mut entries: Vec<fs::DirEntry> = read_dir.flatten().collect();
+        entries.sort_by_key(fs::DirEntry::file_name);
+        for entry in entries {
             let uid_dir = entry.path();
             if !uid_dir.is_dir() {
                 continue;

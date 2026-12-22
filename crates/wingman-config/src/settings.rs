@@ -314,6 +314,10 @@ pub struct LocalMachineConfig {
     /// under `Saves/<UID>/production/UserSights`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_user_sights_dirs: Vec<PathBuf>,
+    /// Optional explicit `UserSights` deployment directory override (e.g. selecting a specific
+    /// account UID under `Saves/<UID>/production/UserSights`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_sights_dir_override: Option<PathBuf>,
 }
 
 impl Default for LocalMachineConfig {
@@ -333,6 +337,7 @@ impl LocalMachineConfig {
             window_geometry: None,
             ui_density: UiDensity::default(),
             extra_user_sights_dirs: Vec::new(),
+            user_sights_dir_override: None,
         }
     }
 
