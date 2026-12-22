@@ -13,8 +13,8 @@ use gpui_base::TestSupportExt as _;
 use gpui_material::foundation::{apply_corner_shape, current_material_theme};
 use gpui_material::theme::{ColorRole, CornerRole, LogicalEdges};
 use gpui_material::{
-    Banner, Button, Card, CardColors, ControlSize, Dialog, DialogState, Divider, Scrollbar,
-    SemanticTone, Text,
+    Banner, Button, Card, CardColors, ControlBorder, ControlSize, Dialog, DialogState, Divider,
+    Scrollbar, SemanticTone, Text,
 };
 use gpui_material_symbols::Symbol;
 use wingman_core::AppSnapshot;
@@ -305,6 +305,7 @@ impl Render for HomeView {
         let version_pill_bg = hero_palette.version_pill_bg;
         let version_pill_fg = hero_palette.version_pill_fg;
         let hero_status_accent = hero_palette.status_accent;
+        let hero_border = hero_palette.border;
 
         if ov.game_running && self.playset_menu_open {
             self.playset_menu_open = false;
@@ -487,6 +488,12 @@ impl Render for HomeView {
                 .shape(CornerRole::ExtraLarge.shape())
                 .content_padding(LogicalEdges::all(20.))
                 .gap(px(14.))
+                .when_some(hero_border, |card, border_color| {
+                    card.border(ControlBorder {
+                        width: px(1.),
+                        color: border_color,
+                    })
+                })
                 .colors(CardColors {
                     container: Some(hero_bg),
                     content: Some(hero_fg),

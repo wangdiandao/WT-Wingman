@@ -19,17 +19,17 @@ use gpui::{
     App, ElementId, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement, Role,
     Styled, Window, div, px,
 };
-use gpui_material::theme::{ColorRole, CornerShape, LogicalEdges, TypeRole};
+use gpui_material::theme::{ColorRole, CornerRole, LogicalEdges, TypeRole};
 use gpui_material::{Text, TextField, TextFieldColorOverrides, TextFieldColors, TextFieldState};
 use gpui_material_symbols::Symbol;
 
 use crate::icons::symbol_icon;
 use crate::theme::role_color;
 
-/// Unified visual height (`36px`) shared by all toolbar controls across Manage sub-pages so
-/// filter toggles, pill search boxes, dropdown triggers, buttons, and split buttons align flush
+/// Unified compact visual height (`32px`) shared by all toolbar controls across Manage sub-pages so
+/// filter toggles, search boxes, dropdown triggers, icon buttons, and split buttons align flush
 /// top-to-bottom without height jumps.
-pub const TOOLBAR_CONTROL_HEIGHT_PX: f32 = 36.0;
+pub const TOOLBAR_CONTROL_HEIGHT_PX: f32 = 32.0;
 
 /// Unified height (`44px`) shared by inline rename inputs and their paired Save buttons inside
 /// resource detail `SideSheet`s.
@@ -75,14 +75,14 @@ pub fn render_toolbar_search_field(
 
     let field = TextField::filled(id, label, state)
         .show_label(false)
-        .shape(CornerShape::Full)
+        .shape(CornerRole::Small.shape())
         .indicator_width(px(0.), px(0.))
         .colors(search_colors)
-        .content_padding(LogicalEdges::new(0., 8., 0., 12.))
+        .content_padding(LogicalEdges::new(0., 8., 0., 10.))
         .min_height(px(height_px))
         .placeholder(placeholder)
         .clearable(false)
-        .leading(symbol_icon(Symbol::SEARCH).size(px(18.)));
+        .leading(symbol_icon(Symbol::SEARCH).size(px(16.)));
 
     field.when(has_text, |f| {
         f.trailing(

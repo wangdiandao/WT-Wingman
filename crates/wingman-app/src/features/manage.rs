@@ -4512,13 +4512,13 @@ impl ManageView {
         };
 
         let filter_colors = ButtonColors {
-            container: Some(role_color(ColorRole::SurfaceContainerHigh, window, cx)),
+            container: Some(gpui::transparent_black()),
             content: Some(role_color(ColorRole::OnSurfaceVariant, window, cx)),
-            checked_container: Some(role_color(ColorRole::SecondaryContainer, window, cx)),
-            checked_content: Some(role_color(ColorRole::OnSecondaryContainer, window, cx)),
+            checked_container: Some(role_color(ColorRole::PrimaryContainer, window, cx)),
+            checked_content: Some(role_color(ColorRole::OnPrimaryContainer, window, cx)),
             ..ButtonColors::default()
         };
-        let filter_padding = LogicalEdges::new(0., 14., 0., 14.);
+        let filter_padding = LogicalEdges::new(0., 10., 0., 10.);
 
         let make_filter_btn = |id: &'static str,
                                label: String,
@@ -4526,14 +4526,11 @@ impl ManageView {
                                target: StatusFilter,
                                weak: gpui::WeakEntity<Self>| {
             ToggleButton::tonal(id, label, selected)
-                .size(ControlSize::Small)
+                .size(ControlSize::ExtraSmall)
                 .height(px(TOOLBAR_CONTROL_HEIGHT_PX))
-                .shape(ButtonShape::Round)
+                .shape(ButtonShape::Square)
                 .content_padding(filter_padding)
                 .colors(filter_colors)
-                .when(selected, |btn| {
-                    btn.leading_icon(symbol_icon(Symbol::CHECK).size(px(16.)))
-                })
                 .on_change(move |_, _, cx| {
                     let _ = weak.update(cx, |view, cx| {
                         if view.filter != target {
@@ -4623,48 +4620,65 @@ impl ManageView {
         let weak_select = cx.entity().downgrade();
         let fav_active = self.favorites_only;
         let star_color = warning_dot_color(window, cx);
+        let fav_label = rust_i18n::t!("detail_ux.filter_favorites").into_owned();
         let fav_icon = if fav_active {
             symbol_icon_filled(Symbol::STAR)
-                .size(px(16.))
+                .size(px(18.))
                 .color_override(star_color)
         } else {
-            symbol_icon(Symbol::STAR).size(px(16.))
+            symbol_icon(Symbol::STAR).size(px(18.))
         };
-        let fav_btn = ToggleButton::tonal(
-            "filter-favorites",
-            rust_i18n::t!("detail_ux.filter_favorites").into_owned(),
-            fav_active,
-        )
-        .size(ControlSize::Small)
-        .height(px(TOOLBAR_CONTROL_HEIGHT_PX))
-        .shape(ButtonShape::Round)
-        .content_padding(LogicalEdges::new(0., 12., 0., 12.))
-        .colors(filter_colors)
-        .leading_icon(fav_icon)
-        .on_change(move |_, _, cx| {
-            let _ = weak_fav.update(cx, |view, cx| {
-                view.favorites_only = !view.favorites_only;
-                view.clear_sound_drag();
-                view.reset_grid_scroll();
-                cx.notify();
-            });
-        });
+        let fav_btn = Tooltip::plain(
+            "filter-favorites-tip",
+            if fav_active {
+                IconButton::tonal("filter-favorites", fav_label.clone(), fav_icon)
+                    .size(ControlSize::ExtraSmall)
+                    .shape(ButtonShape::Square)
+                    .on_activate(move |_, cx| {
+                        let _ = weak_fav.update(cx, |view, cx| {
+                            view.favorites_only = !view.favorites_only;
+                            view.clear_sound_drag();
+                            view.reset_grid_scroll();
+                            cx.notify();
+                        });
+                    })
+            } else {
+                IconButton::standard("filter-favorites", fav_label.clone(), fav_icon)
+                    .size(ControlSize::ExtraSmall)
+                    .shape(ButtonShape::Square)
+                    .on_activate(move |_, cx| {
+                        let _ = weak_fav.update(cx, |view, cx| {
+                            view.favorites_only = !view.favorites_only;
+                            view.clear_sound_drag();
+                            view.reset_grid_scroll();
+                            cx.notify();
+                        });
+                    })
+            },
+            fav_label,
+        );
 
-        let sort_tip = rust_i18n::t!("detail_ux.sort_tooltip").into_owned();
+        let sort_tip = format!(
+            "{}: {}",
+            rust_i18n::t!("detail_ux.sort_tooltip"),
+            self.sort_order.label()
+        );
         let sort_btn = Tooltip::plain(
             "manage-sort-tip",
-            Button::tonal("manage-sort-cycle", self.sort_order.label())
-                .size(ControlSize::Small)
-                .height(px(TOOLBAR_CONTROL_HEIGHT_PX))
-                .shape(ButtonShape::Round)
-                .leading_icon(symbol_icon(Symbol::SORT).size(px(16.)))
-                .on_activate(move |_, cx| {
-                    let _ = weak_sort.update(cx, |view, cx| {
-                        view.sort_order = view.sort_order.next();
-                        view.reset_grid_scroll();
-                        cx.notify();
-                    });
-                }),
+            IconButton::standard(
+                "manage-sort-cycle",
+                sort_tip.clone(),
+                symbol_icon(Symbol::SORT).size(px(18.)),
+            )
+            .size(ControlSize::ExtraSmall)
+            .shape(ButtonShape::Square)
+            .on_activate(move |_, cx| {
+                let _ = weak_sort.update(cx, |view, cx| {
+                    view.sort_order = view.sort_order.next();
+                    view.reset_grid_scroll();
+                    cx.notify();
+                });
+            }),
             sort_tip,
         );
 
@@ -4674,30 +4688,45 @@ impl ManageView {
         } else {
             rust_i18n::t!("detail_ux.select_mode").into_owned()
         };
-        let select_btn = ToggleButton::tonal("manage-select-toggle", select_label, select_active)
-            .size(ControlSize::Small)
-            .height(px(TOOLBAR_CONTROL_HEIGHT_PX))
-            .shape(ButtonShape::Round)
-            .content_padding(LogicalEdges::new(0., 12., 0., 12.))
-            .colors(filter_colors)
-            .leading_icon(
-                symbol_icon(if select_active {
-                    Symbol::CHECK
-                } else {
-                    Symbol::CHECK_BOX
-                })
-                .size(px(16.)),
-            )
-            .on_change(move |_, _, cx| {
-                let _ = weak_select.update(cx, |view, cx| {
-                    view.multi_select_mode = !view.multi_select_mode;
-                    if !view.multi_select_mode {
-                        view.selected_ids.clear();
-                        view.batch_tag_open = false;
-                    }
-                    cx.notify();
-                });
-            });
+        let select_icon = symbol_icon(if select_active {
+            Symbol::CHECK
+        } else {
+            Symbol::CHECK_BOX
+        })
+        .size(px(18.));
+        let select_btn = Tooltip::plain(
+            "manage-select-tip",
+            if select_active {
+                IconButton::tonal("manage-select-toggle", select_label.clone(), select_icon)
+                    .size(ControlSize::ExtraSmall)
+                    .shape(ButtonShape::Square)
+                    .on_activate(move |_, cx| {
+                        let _ = weak_select.update(cx, |view, cx| {
+                            view.multi_select_mode = !view.multi_select_mode;
+                            if !view.multi_select_mode {
+                                view.selected_ids.clear();
+                                view.batch_tag_open = false;
+                            }
+                            cx.notify();
+                        });
+                    })
+            } else {
+                IconButton::standard("manage-select-toggle", select_label.clone(), select_icon)
+                    .size(ControlSize::ExtraSmall)
+                    .shape(ButtonShape::Square)
+                    .on_activate(move |_, cx| {
+                        let _ = weak_select.update(cx, |view, cx| {
+                            view.multi_select_mode = !view.multi_select_mode;
+                            if !view.multi_select_mode {
+                                view.selected_ids.clear();
+                                view.batch_tag_open = false;
+                            }
+                            cx.notify();
+                        });
+                    })
+            },
+            select_label,
+        );
 
         let search_field = render_toolbar_search_field(
             "manage-search-input",
@@ -4711,19 +4740,21 @@ impl ManageView {
             cx,
         );
 
+        let divider_color = role_color(ColorRole::OutlineVariant, window, cx);
+
         div()
             .w_full()
             .flex()
             .items_center()
             .justify_between()
             .flex_wrap()
-            .gap(px(12.))
+            .gap(px(10.))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .flex_wrap()
-                    .gap(px(8.))
+                    .gap(px(4.))
                     .child(make_filter_btn(
                         "filter-all",
                         all_label,
@@ -4745,15 +4776,24 @@ impl ManageView {
                         StatusFilter::Disabled,
                         weak_off,
                     ))
-                    .child(fav_btn)
-                    .when(!is_sounds, |row| row.child(sort_btn))
-                    .child(div().w(px(210.)).child(search_field)),
+                    .child(
+                        div()
+                            .w(px(1.))
+                            .h(px(16.))
+                            .mx(px(4.))
+                            .bg(divider_color)
+                            .flex_shrink_0(),
+                    )
+                    .child(fav_btn),
             )
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.))
+                    .flex_wrap()
+                    .gap(px(6.))
+                    .child(div().w(px(188.)).child(search_field))
+                    .when(!is_sounds, |row| row.child(sort_btn))
                     .when(can_select, |row| row.child(select_btn))
                     .when(is_sounds, |row| {
                         row.child(
@@ -4761,9 +4801,9 @@ impl ManageView {
                                 "manage-sound-effective-map",
                                 rust_i18n::t!("manage.sound_detail.effective_map_btn").into_owned(),
                             )
-                            .size(ControlSize::Small)
+                            .size(ControlSize::ExtraSmall)
                             .height(px(TOOLBAR_CONTROL_HEIGHT_PX))
-                            .leading_icon(symbol_icon(Symbol::GRAPHIC_EQ))
+                            .leading_icon(symbol_icon(Symbol::GRAPHIC_EQ).size(px(16.)))
                             .on_activate(move |window, cx| {
                                 let _ = weak_map.update(cx, |view, cx| {
                                     view.close_all_detail_sheets(window, cx);
@@ -4775,18 +4815,20 @@ impl ManageView {
                         )
                     })
                     .child(
-                        SplitButton::new(
-                            "manage-import-split",
-                            rust_i18n::t!("manage.import_action").into_owned(),
-                            rust_i18n::t!("manage.import_more_label").into_owned(),
-                            import_menu_items,
-                        )
-                        .variant(ButtonVariant::FilledTonal)
-                        .size(ControlSize::Small)
-                        .height(px(TOOLBAR_CONTROL_HEIGHT_PX))
-                        .menu_anchor(Anchor::TopRight)
-                        .leading_icon(symbol_icon(Symbol::UPLOAD))
-                        .on_activate(move |window, cx| on_files_primary(window, cx)),
+                        div().pl(px(2.)).child(
+                            SplitButton::new(
+                                "manage-import-split",
+                                rust_i18n::t!("manage.import_action").into_owned(),
+                                rust_i18n::t!("manage.import_more_label").into_owned(),
+                                import_menu_items,
+                            )
+                            .variant(ButtonVariant::Filled)
+                            .size(ControlSize::ExtraSmall)
+                            .height(px(TOOLBAR_CONTROL_HEIGHT_PX))
+                            .menu_anchor(Anchor::TopRight)
+                            .leading_icon(symbol_icon(Symbol::UPLOAD).size(px(16.)))
+                            .on_activate(move |window, cx| on_files_primary(window, cx)),
+                        ),
                     ),
             )
     }

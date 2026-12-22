@@ -9,8 +9,12 @@ use gpui_material::theme::{
 };
 use wingman_core::{DEFAULT_THEME_SEED, ThemeMode, UiDensity};
 
-/// Aviation steel-blue seed color (`#2B5E82`) for WT-Wingman's Material 3 palette.
+/// Avionics ice-blue seed color (`#4E9AF1`) for WT-Wingman's default palette.
 pub const DEFAULT_SEED_ARGB: u32 = DEFAULT_THEME_SEED;
+
+/// Legacy default seed color (`#2B5E82`) mapped onto the refined default slate + avionics blue
+/// palette so existing installations seamlessly inherit the updated surface ladder.
+const LEGACY_DEFAULT_SEED_ARGB: u32 = 0xFF2B_5E82;
 
 /// Curated Material 3 Expressive accent color swatch selectable in Settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,7 +29,7 @@ pub struct AccentColorPreset {
 pub const ACCENT_COLOR_PRESETS: [AccentColorPreset; 6] = [
     AccentColorPreset {
         id: "steel_blue",
-        argb: 0xFF2B_5E82,
+        argb: DEFAULT_SEED_ARGB,
     },
     AccentColorPreset {
         id: "olive_green",
@@ -49,37 +53,37 @@ pub const ACCENT_COLOR_PRESETS: [AccentColorPreset; 6] = [
     },
 ];
 
-/// Soft mist-sage light-green ("normal running") Home Hero Card background in light mode (`#C9E2D2`).
-pub const RUNNING_HERO_CONTAINER_LIGHT_ARGB: u32 = 0xFFC9_E2D2;
+/// Soft frost-teal ("normal running") Home Hero Card background in light mode (`#E6F5F3`).
+pub const RUNNING_HERO_CONTAINER_LIGHT_ARGB: u32 = 0xFFE6_F5F3;
 
-/// High-contrast deep forest charcoal foreground (`#163523`, ~9.5:1 WCAG AAA) on the light-mode
+/// High-contrast deep slate-teal foreground (`#0F2624`, WCAG AAA) on the light-mode
 /// running Hero Card.
-pub const RUNNING_HERO_CONTENT_LIGHT_ARGB: u32 = 0xFF16_3523;
+pub const RUNNING_HERO_CONTENT_LIGHT_ARGB: u32 = 0xFF0F_2624;
 
-/// Calm forest emerald status bar/dot accent on the light-mode running Hero Card (`#1E824C`).
-pub const RUNNING_HERO_ACCENT_LIGHT_ARGB: u32 = 0xFF1E_824C;
+/// Crisp avionics teal status bar/dot accent on the light-mode running Hero Card (`#0D9488`).
+pub const RUNNING_HERO_ACCENT_LIGHT_ARGB: u32 = 0xFF0D_9488;
 
-/// Glare-free deep sage ("normal running") Home Hero Card background in dark mode (`#1B3126`).
-pub const RUNNING_HERO_CONTAINER_DARK_ARGB: u32 = 0xFF1B_3126;
+/// Glare-free deep slate-teal ("normal running") Home Hero Card background in dark mode (`#142329`).
+pub const RUNNING_HERO_CONTAINER_DARK_ARGB: u32 = 0xFF14_2329;
 
-/// High-contrast crisp mint-white foreground (`#C9F0D8`, ~10.8:1 WCAG AAA) on the dark-mode
+/// High-contrast crisp ice-mint foreground (`#E6FFFA`, WCAG AAA) on the dark-mode
 /// running Hero Card.
-pub const RUNNING_HERO_CONTENT_DARK_ARGB: u32 = 0xFFC9_F0D8;
+pub const RUNNING_HERO_CONTENT_DARK_ARGB: u32 = 0xFFE6_FFFA;
 
-/// Calm luminous emerald status bar/dot accent on the dark-mode running Hero Card (`#4ADE80`).
-pub const RUNNING_HERO_ACCENT_DARK_ARGB: u32 = 0xFF4A_DE80;
+/// Crisp luminous teal status bar/dot accent on the dark-mode running Hero Card (`#2DD4BF`).
+pub const RUNNING_HERO_ACCENT_DARK_ARGB: u32 = 0xFF2D_D4BF;
 
-/// Neutral grey disabled trigger background on the running Home Hero Card in light mode.
-pub const HERO_DISABLED_TRIGGER_BG_LIGHT_ARGB: u32 = 0xFFCC_D1CE;
+/// Neutral cool-slate disabled trigger background on the running Home Hero Card in light mode.
+pub const HERO_DISABLED_TRIGGER_BG_LIGHT_ARGB: u32 = 0xFFE7_EEF0;
 
-/// Muted dark-sage disabled trigger background on the running Home Hero Card in dark mode.
-pub const HERO_DISABLED_TRIGGER_BG_DARK_ARGB: u32 = 0xFF27_3C31;
+/// Muted dark-slate disabled trigger background on the running Home Hero Card in dark mode.
+pub const HERO_DISABLED_TRIGGER_BG_DARK_ARGB: u32 = 0xFF1C_2933;
 
-/// Muted grey disabled trigger foreground on the running Home Hero Card in light mode.
-pub const HERO_DISABLED_TRIGGER_FG_ARGB: u32 = 0xFF52_5B56;
+/// Muted slate disabled trigger foreground on the running Home Hero Card in light mode.
+pub const HERO_DISABLED_TRIGGER_FG_ARGB: u32 = 0xFF70_828A;
 
-/// Muted sage disabled trigger foreground on the running Home Hero Card in dark mode.
-pub const HERO_DISABLED_TRIGGER_FG_DARK_ARGB: u32 = 0xFF96_B2A3;
+/// Muted cool-slate disabled trigger foreground on the running Home Hero Card in dark mode.
+pub const HERO_DISABLED_TRIGGER_FG_DARK_ARGB: u32 = 0xFF77_889B;
 
 /// Calm amber indicator dot color in light mode (`#D97706`) for non-blocking conflict signals.
 pub const WARNING_DOT_LIGHT_ARGB: u32 = 0xFFD9_7706;
@@ -122,6 +126,72 @@ pub const fn map_density(density: UiDensity) -> Density {
     }
 }
 
+/// Applies the curated cool-slate surface ladder and avionics-blue accent roles for the default
+/// WT-Wingman theme so dark and light modes stay crisp alongside War Thunder.
+fn apply_default_avionics_palette(scheme: &mut ColorScheme, appearance: Appearance) {
+    let roles: &[(ColorRole, u32)] = match appearance {
+        Appearance::Dark => &[
+            (ColorRole::Background, 0xFF0D_1117),
+            (ColorRole::Surface, 0xFF0D_1117),
+            (ColorRole::SurfaceDim, 0xFF09_0C11),
+            (ColorRole::SurfaceBright, 0xFF26_3345),
+            (ColorRole::SurfaceContainerLowest, 0xFF09_0C11),
+            (ColorRole::SurfaceContainerLow, 0xFF16_1E29),
+            (ColorRole::SurfaceContainer, 0xFF11_1720),
+            (ColorRole::SurfaceContainerHigh, 0xFF21_2C3B),
+            (ColorRole::SurfaceContainerHighest, 0xFF26_3345),
+            (ColorRole::OnBackground, 0xFFE6_EDF3),
+            (ColorRole::OnSurface, 0xFFE6_EDF3),
+            (ColorRole::OnSurfaceVariant, 0xFF8B_9BB0),
+            (ColorRole::Outline, 0xFF3A_4B63),
+            (ColorRole::OutlineVariant, 0xFF26_3345),
+            (ColorRole::Primary, 0xFF58_A6FF),
+            (ColorRole::OnPrimary, 0xFF08_182B),
+            (ColorRole::PrimaryContainer, 0xFF18_304C),
+            (ColorRole::OnPrimaryContainer, 0xFFB6_D9FF),
+            (ColorRole::Secondary, 0xFF7B_B4E8),
+            (ColorRole::OnSecondary, 0xFF0B_2036),
+            (ColorRole::SecondaryContainer, 0xFF1C_2B3D),
+            (ColorRole::OnSecondaryContainer, 0xFFC8_DFF6),
+            (ColorRole::Tertiary, 0xFFA7_8BFA),
+            (ColorRole::OnTertiary, 0xFF1F_1147),
+            (ColorRole::TertiaryContainer, 0xFF26_2040),
+            (ColorRole::OnTertiaryContainer, 0xFFDD_D2FE),
+        ],
+        Appearance::Light => &[
+            (ColorRole::Background, 0xFFF4_F7FA),
+            (ColorRole::Surface, 0xFFF4_F7FA),
+            (ColorRole::SurfaceDim, 0xFFE3_EAF2),
+            (ColorRole::SurfaceBright, 0xFFFF_FFFF),
+            (ColorRole::SurfaceContainerLowest, 0xFFFF_FFFF),
+            (ColorRole::SurfaceContainerLow, 0xFFFF_FFFF),
+            (ColorRole::SurfaceContainer, 0xFFEB_F0F5),
+            (ColorRole::SurfaceContainerHigh, 0xFFE3_EAF2),
+            (ColorRole::SurfaceContainerHighest, 0xFFD5_DEE8),
+            (ColorRole::OnBackground, 0xFF0F_172A),
+            (ColorRole::OnSurface, 0xFF0F_172A),
+            (ColorRole::OnSurfaceVariant, 0xFF5A_6B82),
+            (ColorRole::Outline, 0xFF8A_9BB0),
+            (ColorRole::OutlineVariant, 0xFFD5_DEE8),
+            (ColorRole::Primary, 0xFF1D_63B8),
+            (ColorRole::OnPrimary, 0xFFFF_FFFF),
+            (ColorRole::PrimaryContainer, 0xFFD8_E8FC),
+            (ColorRole::OnPrimaryContainer, 0xFF0C_2D57),
+            (ColorRole::Secondary, 0xFF36_5E87),
+            (ColorRole::OnSecondary, 0xFFFF_FFFF),
+            (ColorRole::SecondaryContainer, 0xFFDC_E7F3),
+            (ColorRole::OnSecondaryContainer, 0xFF13_2F4C),
+            (ColorRole::Tertiary, 0xFF6D_28D9),
+            (ColorRole::OnTertiary, 0xFFFF_FFFF),
+            (ColorRole::TertiaryContainer, 0xFFED_E9FE),
+            (ColorRole::OnTertiaryContainer, 0xFF3B_0764),
+        ],
+    };
+    for &(role, argb) in roles {
+        scheme.set_color(role, Argb::from_u32(argb));
+    }
+}
+
 /// Builds WT-Wingman's Material 3 Expressive theme for the requested theme mode, OS window
 /// appearance, ARGB accent seed color, and UI density.
 pub fn build_theme_with(
@@ -131,13 +201,16 @@ pub fn build_theme_with(
     density: UiDensity,
 ) -> MaterialTheme {
     let resolved = resolve_appearance(mode, system_appearance);
-    let colors = ColorScheme::from_seed_with(
+    let mut colors = ColorScheme::from_seed_with(
         Argb::from_u32(seed_argb),
         resolved,
         ContrastLevel::Standard.value(),
         DynamicVariant::TonalSpot,
         SpecVersion::Spec2025,
     );
+    if seed_argb == DEFAULT_SEED_ARGB || seed_argb == LEGACY_DEFAULT_SEED_ARGB {
+        apply_default_avionics_palette(&mut colors, resolved);
+    }
     MaterialTheme::baseline(resolved)
         .colors(colors)
         .motion(MotionScheme::Expressive)
@@ -188,6 +261,8 @@ pub struct HeroCardPalette {
     pub version_pill_fg: Hsla,
     /// Left accent bar and status dot color when War Thunder is running (`None` when idle).
     pub status_accent: Option<Hsla>,
+    /// Subtle hairline card border color when War Thunder is running (`None` when idle).
+    pub border: Option<Hsla>,
 }
 
 /// Returns the Material 3 `(container, on_container)` [`ColorRole`] pair for the idle Home Hero
@@ -238,6 +313,7 @@ pub fn hero_card_palette_for_theme(
             version_pill_bg: content.opacity(0.14),
             version_pill_fg: content,
             status_accent: Some(accent),
+            border: Some(accent.opacity(0.34)),
         };
     }
 
@@ -248,6 +324,7 @@ pub fn hero_card_palette_for_theme(
         version_pill_bg: color(theme.colors.color(ColorRole::Surface)).opacity(0.84),
         version_pill_fg: color(theme.colors.color(ColorRole::OnSurface)),
         status_accent: None,
+        border: None,
     }
 }
 

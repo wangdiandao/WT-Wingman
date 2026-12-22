@@ -11,8 +11,8 @@ use crate::playset::{
 /// Current schema version for `settings.toml` and `local.toml`.
 pub const CONFIG_SCHEMA_VERSION: u32 = 1;
 
-/// Default accent theme seed color (Steel Blue, ARGB `0xFF2B5E82`).
-pub const DEFAULT_THEME_SEED: u32 = 0xFF2B_5E82;
+/// Default accent theme seed color (Avionics Blue, ARGB `0xFF4E9AF1`).
+pub const DEFAULT_THEME_SEED: u32 = 0xFF4E_9AF1;
 
 /// Application color scheme / theme mode preference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -118,7 +118,7 @@ pub struct SyncableConfig {
     /// Color scheme mode (`system`, `light`, or `dark`).
     #[serde(default)]
     pub theme_mode: ThemeMode,
-    /// Accent seed color in ARGB `0xAARRGGBB` format (default Steel Blue `0xFF2B_5E82`).
+    /// Accent seed color in ARGB `0xAARRGGBB` format (default Avionics Blue `0xFF4E_9AF1`).
     #[serde(default = "default_theme_seed")]
     pub theme_seed: u32,
     /// Active playset ID. `None` represents the built-in virtual **Vanilla (`纯净模式`)** state.
@@ -374,7 +374,7 @@ pub struct AppSettings {
     /// Color scheme mode (`system`, `light`, or `dark`).
     #[serde(default)]
     pub theme_mode: ThemeMode,
-    /// Accent seed color in ARGB `0xAARRGGBB` format (default Steel Blue `0xFF2B_5E82`).
+    /// Accent seed color in ARGB `0xAARRGGBB` format (default Avionics Blue `0xFF4E_9AF1`).
     #[serde(default = "default_theme_seed")]
     pub theme_seed: u32,
     /// `None` = Vanilla (`纯净模式`), `Some(id)` = active playset.
