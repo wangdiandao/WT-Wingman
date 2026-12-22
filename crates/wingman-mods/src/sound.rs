@@ -1,5 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::path::PathBuf;
+use std::fs::File;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use wingman_config::{ModLibrary, SoundDomainTag};
@@ -42,6 +44,15 @@ pub fn classify_bank_domain(filename: &str) -> SoundDomainTag {
     {
         return SoundDomainTag::Crew;
     }
+    if stem.contains("vws")
+        || stem.contains("rwr")
+        || stem.contains("betty")
+        || stem.contains("rita")
+        || stem.contains("voice_warning")
+        || stem.contains("warning_system")
+    {
+        return SoundDomainTag::Vws;
+    }
     if stem.contains("radio") || stem.starts_with("dialogs_wopl") {
         return SoundDomainTag::Radio;
     }
@@ -70,11 +81,32 @@ pub fn classify_bank_domain(filename: &str) -> SoundDomainTag {
         || stem.ends_with("_object_crash")
         || stem.ends_with("_common")
         || stem.contains("effect")
+        || stem.contains("kill")
+        || stem.contains("hit_feedback")
     {
         return SoundDomainTag::Effects;
     }
 
     SoundDomainTag::Other(if stem.is_empty() { lower } else { stem })
+}
+
+/// Performs a lightweight header check to verify that a `.bank` file carries a recognized FMOD /
+/// RIFF / FSB5 magic signature rather than being an empty or corrupted placeholder.
+#[must_use]
+pub fn is_valid_fmod_bank_header(path: &Path) -> bool {
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 12];
+    let Ok(n) = file.read(&mut header) else {
+        return false;
+    };
+    if n < 4 {
+        return false;
+    }
+    let sig = &header[..n];
+    // FMOD Studio banks are RIFF containers (`RIFF....FEV `) or raw FSB5 (`FSB5`) / FMOD streams.
+    sig.starts_with(b"RIFF") || sig.starts_with(b"FSB5") || sig.starts_with(b"FMOD")
 }
 
 /// Infers a deduplicated, deterministically sorted list of [`SoundDomainTag`]s from a set of

@@ -107,6 +107,7 @@ pub fn localized_sound_domain_name(domain: &SoundDomainTag) -> String {
     match domain {
         SoundDomainTag::Crew => rust_i18n::t!("detail_ux.sound_domain_crew").into_owned(),
         SoundDomainTag::Radio => rust_i18n::t!("detail_ux.sound_domain_radio").into_owned(),
+        SoundDomainTag::Vws => rust_i18n::t!("detail_ux.sound_domain_vws").into_owned(),
         SoundDomainTag::Weapons => rust_i18n::t!("detail_ux.sound_domain_weapons").into_owned(),
         SoundDomainTag::Engines => rust_i18n::t!("detail_ux.sound_domain_engines").into_owned(),
         SoundDomainTag::Effects => rust_i18n::t!("detail_ux.sound_domain_effects").into_owned(),
