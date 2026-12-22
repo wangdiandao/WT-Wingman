@@ -30,10 +30,11 @@ use gpui_material::{
 };
 use gpui_material_symbols::Symbol;
 use wingman_core::{
-    AppSnapshot, HangarRecord, HangarViewItem, LocPackDiffPreview, MissionRecord, MissionViewItem,
-    ModKind, SightGeometry, SightRecord, SightScope, SightViewItem, SkinViewItem, SoundDomainTag,
-    SoundViewItem, classify_bank_domain,
+    AppSnapshot, HangarParamPatch, HangarRecord, HangarViewItem, LocPackDiffPreview,
+    MissionRecord, MissionViewItem, ModKind, SightGeometry, SightRecord, SightScope, SightViewItem,
+    SkinViewItem, SoundDomainTag, SoundViewItem, classify_bank_domain,
 };
+use wingman_editor::{EditorLanguage, EditorState, create_editor_state};
 
 use crate::components::detail_meta::{
     DetailMetaCallbacks, DetailMetaState, localized_preview_labels, localized_sight_canvas_labels,
@@ -47,7 +48,7 @@ use crate::components::preview_pane::{
     render_preview_lightbox, resolve_preview_layout,
 };
 use crate::components::resource_detail_sheet::{
-    ResourceDetailCallbacks, ResourceDetailKind, ResourceDetailSession,
+    ResourceDetailCallbacks, ResourceDetailInputs, ResourceDetailKind, ResourceDetailSession,
     render_resource_detail_sheet,
 };
 use crate::components::sight_canvas::{
@@ -73,7 +74,8 @@ use crate::store::{
     batch_set_mods_enabled_on_core, clear_mod_preview_on_core, fix_skin_extensions_on_core,
     format_bytes, format_core_error, generate_skin_dds_preview_on_core, inspect_hangar_on_core,
     inspect_mission_on_core, inspect_sight_on_core, inspect_skin_on_core,
-    load_sight_geometry_on_core, localized_vehicle_name, mark_sound_verified_on_core,
+    load_sight_geometry_on_core, localized_vehicle_name, lock_and_run_for_manage,
+    mark_sound_verified_on_core,
     patch_sight_match_exp_class_on_core, rename_mod_on_core, set_mod_favorite_on_core,
     set_mod_preview_bytes_on_core, set_mod_preview_from_path_on_core, set_mod_source_url_on_core,
     set_mod_tags_on_core, set_sound_bank_disabled_on_core, set_sound_domain_disabled_on_core,
@@ -456,6 +458,7 @@ pub struct ManageView {
     sort_order: SortOrder,
     favorites_only: bool,
     tag_filter: Option<String>,
+    sound_locale_filter: Option<String>,
     vehicle_filter: Option<String>,
     playset_menu_open: bool,
     /// Scroll handle for the non-virtualized Sounds drag-and-drop priority list.
@@ -550,6 +553,12 @@ pub struct ManageView {
     resource_detail_sheet: Entity<DialogState>,
     resource_detail_scroll: ScrollHandle,
     resource_detail_session: Option<ResourceDetailSession>,
+    hangar_dof_near_input: Entity<TextFieldState>,
+    hangar_dof_far_input: Entity<TextFieldState>,
+    hangar_env_input: Entity<TextFieldState>,
+    hangar_weather_input: Entity<TextFieldState>,
+    resource_blk_editor: Option<Entity<EditorState>>,
+    mission_vehicle_search_input: Entity<TextFieldState>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -575,6 +584,11 @@ impl ManageView {
         let sound_detail_sheet = cx.new(DialogState::new);
         let sound_effective_sheet = cx.new(DialogState::new);
         let resource_detail_sheet = cx.new(DialogState::new);
+        let hangar_dof_near_input = cx.new(|cx| TextFieldState::new(window, cx));
+        let hangar_dof_far_input = cx.new(|cx| TextFieldState::new(window, cx));
+        let hangar_env_input = cx.new(|cx| TextFieldState::new(window, cx));
+        let hangar_weather_input = cx.new(|cx| TextFieldState::new(window, cx));
+        let mission_vehicle_search_input = cx.new(|cx| TextFieldState::new(window, cx));
         let subscriptions = vec![
             cx.subscribe_in(
                 &search_input,
@@ -638,6 +652,51 @@ impl ManageView {
                     }
                 },
             ),
+            cx.subscribe_in(
+                &hangar_dof_near_input,
+                window,
+                |_this, _, event: &TextFieldEvent, _, cx| {
+                    if matches!(event, TextFieldEvent::Change) {
+                        cx.notify();
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                &hangar_dof_far_input,
+                window,
+                |_this, _, event: &TextFieldEvent, _, cx| {
+                    if matches!(event, TextFieldEvent::Change) {
+                        cx.notify();
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                &hangar_env_input,
+                window,
+                |_this, _, event: &TextFieldEvent, _, cx| {
+                    if matches!(event, TextFieldEvent::Change) {
+                        cx.notify();
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                &hangar_weather_input,
+                window,
+                |_this, _, event: &TextFieldEvent, _, cx| {
+                    if matches!(event, TextFieldEvent::Change) {
+                        cx.notify();
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                &mission_vehicle_search_input,
+                window,
+                |_this, _, event: &TextFieldEvent, _, cx| {
+                    if matches!(event, TextFieldEvent::Change) {
+                        cx.notify();
+                    }
+                },
+            ),
         ];
 
         let loc_callbacks = LocalizationCallbacks {
@@ -658,6 +717,7 @@ impl ManageView {
             sort_order: SortOrder::default(),
             favorites_only: false,
             tag_filter: None,
+            sound_locale_filter: None,
             vehicle_filter: None,
             playset_menu_open: false,
             scroll: ScrollHandle::new(),
@@ -715,6 +775,12 @@ impl ManageView {
             resource_detail_sheet,
             resource_detail_scroll: ScrollHandle::new(),
             resource_detail_session: None,
+            hangar_dof_near_input,
+            hangar_dof_far_input,
+            hangar_env_input,
+            hangar_weather_input,
+            resource_blk_editor: None,
+            mission_vehicle_search_input,
             _subscriptions: subscriptions,
         }
     }
@@ -1046,6 +1112,7 @@ impl ManageView {
         self.skin_detail_session = None;
         self.sound_detail_session = None;
         self.resource_detail_session = None;
+        self.resource_blk_editor = None;
         self.detail_url_editing = false;
         self.lightbox_preview = None;
         self.sight_reticle_lightbox_open = false;
@@ -3052,24 +3119,41 @@ impl ManageView {
         cx.spawn_in(window, async move |weak, cx| {
             let res = cx
                 .background_executor()
-                .spawn(
-                    async move { inspect_hangar_on_core(&core, &hangar_id, playset_id.as_deref()) },
-                )
+                .spawn(async move {
+                    let details = inspect_hangar_on_core(&core, &hangar_id, playset_id.as_deref())?;
+                    let initial_tweaks = {
+                        let guard = core.lock().expect("WingmanCore mutex poisoned");
+                        guard
+                            .read_mod_blk_text(ModKind::Hangar, &hangar_id, &details.entry_blk)
+                            .ok()
+                            .map(|text| extract_hangar_tweak_values(&text))
+                            .unwrap_or_default()
+                    };
+                    Ok::<_, Box<wingman_core::CoreError>>((details, initial_tweaks))
+                })
                 .await;
 
             let _ = weak.update_in(cx, |view, window, cx| match res {
-                Ok(details) => {
+                Ok((details, tweaks)) => {
                     view.close_all_detail_sheets(window, cx);
                     let init_name = record.display_name.clone();
                     view.detail_rename_input.update(cx, |input, cx| {
                         input.set_value(init_name, window, cx);
                     });
+                    view.apply_hangar_tweak_inputs(&tweaks, window, cx);
+                    view.resource_blk_editor = None;
                     view.resource_detail_session = Some(ResourceDetailSession {
                         mod_id: record.id,
                         display_name: record.display_name,
                         byte_size: record.byte_size,
                         kind: ResourceDetailKind::Hangar(details),
                         saving: false,
+                        blk_editor_open: false,
+                        blk_editor_loading: false,
+                        blk_editor_saving: false,
+                        blk_editor_baseline: String::new(),
+                        blk_editor_error: None,
+                        vehicle_picker_open: false,
                     });
                     view.resource_detail_sheet
                         .update(cx, |d, cx| d.open(window, cx));
@@ -3079,6 +3163,26 @@ impl ManageView {
             });
         })
         .detach();
+    }
+
+    fn apply_hangar_tweak_inputs(
+        &mut self,
+        tweaks: &(String, String, String, String),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.hangar_dof_near_input.update(cx, |input, cx| {
+            input.set_value(tweaks.0.clone(), window, cx);
+        });
+        self.hangar_dof_far_input.update(cx, |input, cx| {
+            input.set_value(tweaks.1.clone(), window, cx);
+        });
+        self.hangar_env_input.update(cx, |input, cx| {
+            input.set_value(tweaks.2.clone(), window, cx);
+        });
+        self.hangar_weather_input.update(cx, |input, cx| {
+            input.set_value(tweaks.3.clone(), window, cx);
+        });
     }
 
     fn open_mission_detail(
@@ -3109,18 +3213,474 @@ impl ManageView {
                     view.detail_rename_input.update(cx, |input, cx| {
                         input.set_value(init_name, window, cx);
                     });
+                    view.mission_vehicle_search_input.update(cx, |input, cx| {
+                        input.set_value("", window, cx);
+                    });
+                    view.resource_blk_editor = None;
                     view.resource_detail_session = Some(ResourceDetailSession {
                         mod_id: record.id,
                         display_name: record.display_name,
                         byte_size: record.byte_size,
                         kind: ResourceDetailKind::Mission(details),
                         saving: false,
+                        blk_editor_open: false,
+                        blk_editor_loading: false,
+                        blk_editor_saving: false,
+                        blk_editor_baseline: String::new(),
+                        blk_editor_error: None,
+                        vehicle_picker_open: false,
                     });
                     view.resource_detail_sheet
                         .update(cx, |d, cx| d.open(window, cx));
                     cx.notify();
                 }
                 Err(err) => on_toast(format_core_error(&err).into(), window, cx),
+            });
+        })
+        .detach();
+    }
+
+    fn patch_hangar_params_detail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let near_raw = self.hangar_dof_near_input.read(cx).value().trim().to_owned();
+        let far_raw = self.hangar_dof_far_input.read(cx).value().trim().to_owned();
+        let env_raw = self.hangar_env_input.read(cx).value().trim().to_owned();
+        let weather_raw = self.hangar_weather_input.read(cx).value().trim().to_owned();
+
+        let dof_near_amount = if near_raw.is_empty() {
+            None
+        } else if let Ok(v) = near_raw.parse::<f32>() {
+            Some(v)
+        } else {
+            return;
+        };
+        let dof_far_amount = if far_raw.is_empty() {
+            None
+        } else if let Ok(v) = far_raw.parse::<f32>() {
+            Some(v)
+        } else {
+            return;
+        };
+        let patch = HangarParamPatch {
+            dof_near_amount,
+            dof_far_amount,
+            env: (!env_raw.is_empty()).then_some(env_raw),
+            weather: (!weather_raw.is_empty()).then_some(weather_raw),
+        };
+        if patch.dof_near_amount.is_none()
+            && patch.dof_far_amount.is_none()
+            && patch.env.is_none()
+            && patch.weather.is_none()
+        {
+            return;
+        }
+
+        let Some(sess) = self.resource_detail_session.as_mut() else {
+            return;
+        };
+        let ResourceDetailKind::Hangar(ref h) = sess.kind else {
+            return;
+        };
+        if sess.saving {
+            return;
+        }
+        let mod_id = sess.mod_id.clone();
+        let entry_blk = h.entry_blk.clone();
+        let refresh_editor = sess.blk_editor_open;
+        sess.saving = true;
+        cx.notify();
+
+        let (core, manage_playset_id) = {
+            let s = self.store.read(cx);
+            (s.core_handle(), s.manage_playset_id().map(str::to_owned))
+        };
+        let store = self.store.clone();
+        let on_toast = Rc::clone(&self.callbacks.on_toast);
+
+        cx.spawn_in(window, async move |weak, cx| {
+            let (res, active_snap, manage_snap) = cx
+                .background_executor()
+                .spawn(async move {
+                    lock_and_run_for_manage(&core, manage_playset_id.clone(), |c| {
+                        c.patch_hangar_params(&mod_id, &patch).map_err(Box::new)?;
+                        let details = c
+                            .inspect_hangar(&mod_id, manage_playset_id.as_deref())
+                            .map_err(Box::new)?;
+                        let refreshed_text = if refresh_editor {
+                            c.read_mod_blk_text(ModKind::Hangar, &mod_id, &entry_blk)
+                                .ok()
+                        } else {
+                            None
+                        };
+                        Ok((details, refreshed_text))
+                    })
+                })
+                .await;
+
+            let _ = weak.update_in(cx, |view, window, cx| {
+                store.update(cx, |s, cx| s.apply_snapshots(active_snap, manage_snap, cx));
+                match res {
+                    Ok((details, refreshed_text)) => {
+                        let new_size = view
+                            .store
+                            .read(cx)
+                            .manage_snapshot()
+                            .hangars
+                            .items
+                            .iter()
+                            .find(|i| {
+                                view.resource_detail_session
+                                    .as_ref()
+                                    .is_some_and(|s| s.mod_id == i.record.id)
+                            })
+                            .map(|i| i.record.byte_size);
+                        if let Some(text) = refreshed_text {
+                            if let Some(ed) = &view.resource_blk_editor {
+                                ed.update(cx, |e, cx| e.set_value(text.clone(), window, cx));
+                            }
+                            if let Some(s) = view.resource_detail_session.as_mut() {
+                                s.blk_editor_baseline = text;
+                            }
+                        }
+                        if let Some(s) = view.resource_detail_session.as_mut() {
+                            s.kind = ResourceDetailKind::Hangar(details);
+                            if let Some(sz) = new_size {
+                                s.byte_size = sz;
+                            }
+                            s.saving = false;
+                        }
+                        on_toast(
+                            rust_i18n::t!("manage.resource_detail.hangar_tweaks_saved_toast")
+                                .into_owned()
+                                .into(),
+                            window,
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        if let Some(s) = view.resource_detail_session.as_mut() {
+                            s.saving = false;
+                        }
+                        on_toast(format_core_error(&err).into(), window, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn toggle_hangar_blk_editor(
+        &mut self,
+        is_locked: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(sess) = self.resource_detail_session.as_mut() else {
+            return;
+        };
+        if sess.blk_editor_open {
+            sess.blk_editor_open = false;
+            sess.blk_editor_error = None;
+            self.resource_blk_editor = None;
+            cx.notify();
+            return;
+        }
+        let ResourceDetailKind::Hangar(ref h) = sess.kind else {
+            return;
+        };
+        if sess.blk_editor_loading {
+            return;
+        }
+        let mod_id = sess.mod_id.clone();
+        let entry_blk = h.entry_blk.clone();
+        sess.blk_editor_loading = true;
+        sess.blk_editor_error = None;
+        cx.notify();
+
+        let core = self.store.read(cx).core_handle();
+        let on_toast = Rc::clone(&self.callbacks.on_toast);
+
+        cx.spawn_in(window, async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let guard = core.lock().expect("WingmanCore mutex poisoned");
+                    guard
+                        .read_mod_blk_text(ModKind::Hangar, &mod_id, &entry_blk)
+                        .map_err(Box::new)
+                })
+                .await;
+
+            let _ = weak.update_in(cx, |view, window, cx| match res {
+                Ok(text) => {
+                    let editor = create_editor_state(
+                        EditorLanguage::Blk,
+                        text.clone(),
+                        is_locked,
+                        window,
+                        cx,
+                    );
+                    view.resource_blk_editor = Some(editor);
+                    if let Some(s) = view.resource_detail_session.as_mut() {
+                        s.blk_editor_baseline = text;
+                        s.blk_editor_open = true;
+                        s.blk_editor_loading = false;
+                        s.blk_editor_error = None;
+                    }
+                    cx.notify();
+                }
+                Err(err) => {
+                    if let Some(s) = view.resource_detail_session.as_mut() {
+                        s.blk_editor_loading = false;
+                    }
+                    on_toast(format_core_error(&err).into(), window, cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn save_hangar_blk_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.resource_blk_editor.as_ref() else {
+            return;
+        };
+        let content = editor.read(cx).text().to_string();
+        let Some(sess) = self.resource_detail_session.as_mut() else {
+            return;
+        };
+        let ResourceDetailKind::Hangar(ref h) = sess.kind else {
+            return;
+        };
+        if sess.blk_editor_saving {
+            return;
+        }
+        let mod_id = sess.mod_id.clone();
+        let entry_blk = h.entry_blk.clone();
+        sess.blk_editor_saving = true;
+        sess.blk_editor_error = None;
+        cx.notify();
+
+        let (core, manage_playset_id) = {
+            let s = self.store.read(cx);
+            (s.core_handle(), s.manage_playset_id().map(str::to_owned))
+        };
+        let store = self.store.clone();
+        let on_toast = Rc::clone(&self.callbacks.on_toast);
+        let content_for_bg = content.clone();
+
+        cx.spawn_in(window, async move |weak, cx| {
+            let (res, active_snap, manage_snap) = cx
+                .background_executor()
+                .spawn(async move {
+                    lock_and_run_for_manage(&core, manage_playset_id.clone(), |c| {
+                        c.save_mod_blk_text(ModKind::Hangar, &mod_id, &entry_blk, &content_for_bg)
+                            .map_err(Box::new)?;
+                        c.inspect_hangar(&mod_id, manage_playset_id.as_deref())
+                            .map_err(Box::new)
+                    })
+                })
+                .await;
+
+            let _ = weak.update_in(cx, |view, window, cx| {
+                store.update(cx, |s, cx| s.apply_snapshots(active_snap, manage_snap, cx));
+                match res {
+                    Ok(details) => {
+                        let tweaks = extract_hangar_tweak_values(&content);
+                        view.apply_hangar_tweak_inputs(&tweaks, window, cx);
+                        let new_size = view
+                            .store
+                            .read(cx)
+                            .manage_snapshot()
+                            .hangars
+                            .items
+                            .iter()
+                            .find(|i| {
+                                view.resource_detail_session
+                                    .as_ref()
+                                    .is_some_and(|s| s.mod_id == i.record.id)
+                            })
+                            .map(|i| i.record.byte_size);
+                        if let Some(s) = view.resource_detail_session.as_mut() {
+                            s.kind = ResourceDetailKind::Hangar(details);
+                            if let Some(sz) = new_size {
+                                s.byte_size = sz;
+                            }
+                            s.blk_editor_baseline = content;
+                            s.blk_editor_saving = false;
+                            s.blk_editor_error = None;
+                        }
+                        on_toast(
+                            rust_i18n::t!("manage.resource_detail.blk_saved_toast")
+                                .into_owned()
+                                .into(),
+                            window,
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        if let Some(s) = view.resource_detail_session.as_mut() {
+                            s.blk_editor_saving = false;
+                            s.blk_editor_error = Some(format_core_error(&err).into());
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn toggle_mission_vehicle_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(sess) = self.resource_detail_session.as_mut() {
+            sess.vehicle_picker_open = !sess.vehicle_picker_open;
+            self.mission_vehicle_search_input.update(cx, |input, cx| {
+                input.set_value("", window, cx);
+            });
+            cx.notify();
+        }
+    }
+
+    fn replace_mission_player_vehicle_detail(
+        &mut self,
+        new_unit_class: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = new_unit_class.trim().to_owned();
+        if trimmed.is_empty() {
+            return;
+        }
+        let Some(sess) = self.resource_detail_session.as_mut() else {
+            return;
+        };
+        let ResourceDetailKind::Mission(ref m) = sess.kind else {
+            return;
+        };
+        let Some(blk_rel) = m.mission_blks.first().cloned() else {
+            return;
+        };
+        if sess.saving {
+            return;
+        }
+        let mod_id = sess.mod_id.clone();
+        sess.saving = true;
+        cx.notify();
+
+        let (core, manage_playset_id) = {
+            let s = self.store.read(cx);
+            (s.core_handle(), s.manage_playset_id().map(str::to_owned))
+        };
+        let store = self.store.clone();
+        let on_toast = Rc::clone(&self.callbacks.on_toast);
+        let unit_for_bg = trimmed.clone();
+
+        cx.spawn_in(window, async move |weak, cx| {
+            let (res, active_snap, manage_snap) = cx
+                .background_executor()
+                .spawn(async move {
+                    lock_and_run_for_manage(&core, manage_playset_id.clone(), |c| {
+                        c.replace_mission_player_vehicle(&mod_id, &blk_rel, &unit_for_bg)
+                            .map_err(Box::new)?;
+                        c.inspect_mission(&mod_id, manage_playset_id.as_deref())
+                            .map_err(Box::new)
+                    })
+                })
+                .await;
+
+            let _ = weak.update_in(cx, |view, window, cx| {
+                store.update(cx, |s, cx| s.apply_snapshots(active_snap, manage_snap, cx));
+                match res {
+                    Ok(details) => {
+                        let vehicle_label = localized_vehicle_name(
+                            &view.store.read(cx).manage_snapshot().overview.vehicle_names,
+                            &trimmed,
+                        );
+                        let new_size = view
+                            .store
+                            .read(cx)
+                            .manage_snapshot()
+                            .missions
+                            .items
+                            .iter()
+                            .find(|i| {
+                                view.resource_detail_session
+                                    .as_ref()
+                                    .is_some_and(|s| s.mod_id == i.record.id)
+                            })
+                            .map(|i| i.record.byte_size);
+                        if let Some(s) = view.resource_detail_session.as_mut() {
+                            s.kind = ResourceDetailKind::Mission(details);
+                            if let Some(sz) = new_size {
+                                s.byte_size = sz;
+                            }
+                            s.vehicle_picker_open = false;
+                            s.saving = false;
+                        }
+                        view.mission_vehicle_search_input.update(cx, |input, cx| {
+                            input.set_value("", window, cx);
+                        });
+                        on_toast(
+                            rust_i18n::t!(
+                                "manage.resource_detail.player_vehicle_replaced_toast",
+                                vehicle = vehicle_label
+                            )
+                            .into_owned()
+                            .into(),
+                            window,
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        if let Some(s) = view.resource_detail_session.as_mut() {
+                            s.saving = false;
+                        }
+                        on_toast(format_core_error(&err).into(), window, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn adopt_existing_hangars(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (core, manage_playset_id) = {
+            let s = self.store.read(cx);
+            (s.core_handle(), s.manage_playset_id().map(str::to_owned))
+        };
+        let store = self.store.clone();
+        let on_toast = Rc::clone(&self.callbacks.on_toast);
+
+        cx.spawn_in(window, async move |_weak, cx| {
+            let (res, active_snap, manage_snap) = cx
+                .background_executor()
+                .spawn(async move {
+                    lock_and_run_for_manage(&core, manage_playset_id, |c| {
+                        c.adopt_existing_hangars().map_err(Box::new)
+                    })
+                })
+                .await;
+
+            let _ = cx.update(|window, cx| {
+                store.update(cx, |s, cx| s.apply_snapshots(active_snap, manage_snap, cx));
+                match res {
+                    Ok(Some(rec)) => on_toast(
+                        rust_i18n::t!("manage.adopt_hangar_done", name = rec.display_name)
+                            .into_owned()
+                            .into(),
+                        window,
+                        cx,
+                    ),
+                    Ok(None) => on_toast(
+                        rust_i18n::t!("manage.adopt_hangar_none")
+                            .into_owned()
+                            .into(),
+                        window,
+                        cx,
+                    ),
+                    Err(err) => on_toast(format_core_error(&err).into(), window, cx),
+                }
             });
         })
         .detach();
@@ -3344,6 +3904,7 @@ impl ManageView {
             self.category = category;
             self.filter = StatusFilter::All;
             self.tag_filter = None;
+            self.sound_locale_filter = None;
             self.vehicle_filter = None;
             self.multi_select_mode = false;
             self.selected_ids.clear();
@@ -3352,6 +3913,7 @@ impl ManageView {
             self.skin_detail_session = None;
             self.sound_detail_session = None;
             self.resource_detail_session = None;
+            self.resource_blk_editor = None;
             self.detail_url_editing = false;
             self.lightbox_preview = None;
             self.sight_reticle_lightbox_open = false;
@@ -3421,6 +3983,7 @@ impl ManageView {
                         view.category = next;
                         view.filter = StatusFilter::All;
                         view.tag_filter = None;
+                        view.sound_locale_filter = None;
                         view.vehicle_filter = None;
                         view.multi_select_mode = false;
                         view.selected_ids.clear();
@@ -3556,7 +4119,19 @@ impl ManageView {
                     rust_i18n::t!("manage.adopt_missions").into_owned(),
                     Rc::clone(&self.callbacks.on_adopt_missions),
                 )),
-                ManageCategory::Localization | ManageCategory::Hangars => None,
+                ManageCategory::Hangars => {
+                    let weak_adopt = cx.entity().downgrade();
+                    Some((
+                        "manage-adopt-hangars",
+                        rust_i18n::t!("manage.adopt_hangars").into_owned(),
+                        Rc::new(move |window, cx| {
+                            let _ = weak_adopt.update(cx, |view, cx| {
+                                view.adopt_existing_hangars(window, cx);
+                            });
+                        }),
+                    ))
+                }
+                ManageCategory::Localization => None,
             };
             if let Some((item_id, label, on_adopt_menu)) = adopt_entry {
                 import_menu_items.push(MenuItem::divider("manage-import-divider"));
@@ -3746,17 +4321,50 @@ impl ManageView {
     fn render_secondary_filter_strip(
         &self,
         available_tags: &[String],
+        sound_locales: &[String],
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let active_vehicle = (self.category == ManageCategory::Skins)
             .then_some(self.vehicle_filter.as_ref())
             .flatten();
-        if available_tags.is_empty() && active_vehicle.is_none() {
+        if available_tags.is_empty() && sound_locales.is_empty() && active_vehicle.is_none() {
             return None;
         }
 
         let mut row = div().w_full().flex().items_center().flex_wrap().gap(px(6.));
+
+        for (idx, locale) in sound_locales.iter().enumerate() {
+            let selected = self
+                .sound_locale_filter
+                .as_deref()
+                .is_some_and(|active| active.eq_ignore_ascii_case(locale));
+            let weak_loc = cx.entity().downgrade();
+            let loc_val = locale.clone();
+            row = row.child(
+                Chip::filter(
+                    SharedString::from(format!("manage-sound-locale-chip-{idx}")),
+                    locale.to_ascii_uppercase(),
+                )
+                .tonal(true)
+                .selected(selected)
+                .on_change(move |_, _, cx| {
+                    let _ = weak_loc.update(cx, |view, cx| {
+                        if view
+                            .sound_locale_filter
+                            .as_deref()
+                            .is_some_and(|cur| cur.eq_ignore_ascii_case(&loc_val))
+                        {
+                            view.sound_locale_filter = None;
+                        } else {
+                            view.sound_locale_filter = Some(loc_val.clone());
+                        }
+                        view.clear_sound_drag();
+                        cx.notify();
+                    });
+                }),
+            );
+        }
 
         if let Some(vehicle) = active_vehicle {
             let weak_clear = cx.entity().downgrade();
@@ -3858,6 +4466,7 @@ impl ManageView {
         placeholder_symbol: Symbol,
         favorite: bool,
         selectable: bool,
+        has_conflict: bool,
         badges: Vec<AnyElement>,
         controls: impl IntoElement,
         on_card_click: Option<ManageActionFn>,
@@ -4006,6 +4615,17 @@ impl ManageView {
                                             }),
                                         ),
                                 ),
+                        )
+                    })
+                    .when(has_conflict, |row| {
+                        row.child(
+                            div()
+                                .id(SharedString::from(format!("{card_id}-conflict-dot")))
+                                .size(px(7.))
+                                .rounded_full()
+                                .bg(star_color)
+                                .flex_shrink_0()
+                                .test_support(),
                         )
                     })
                     .child(
@@ -4254,6 +4874,7 @@ impl ManageView {
             Symbol::PALETTE,
             rec.favorite,
             true,
+            false,
             badges,
             controls,
             Some(on_card),
@@ -4641,6 +5262,7 @@ impl ManageView {
         item: &SightViewItem,
         snap_revision: u64,
         vehicle_names: &BTreeMap<String, String>,
+        has_conflict: bool,
         state: CardInteractionState,
         preview_height_px: f32,
         window: &Window,
@@ -4715,6 +5337,7 @@ impl ManageView {
             Symbol::CENTER_FOCUS_STRONG,
             rec.favorite,
             true,
+            has_conflict,
             badges,
             controls,
             Some(on_card),
@@ -4804,6 +5427,7 @@ impl ManageView {
             item.preview_dimensions,
             Symbol::WAREHOUSE,
             rec.favorite,
+            false,
             false,
             badges,
             controls,
@@ -4896,6 +5520,7 @@ impl ManageView {
             Symbol::FLAG,
             rec.favorite,
             true,
+            false,
             badges,
             controls,
             Some(on_card),
@@ -5243,7 +5868,12 @@ impl ManageView {
             .into_any_element()
     }
 
-    fn render_empty_view(&self, total_in_cat: usize, has_game_dir: bool) -> AnyElement {
+    fn render_empty_view(
+        &self,
+        total_in_cat: usize,
+        has_game_dir: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let empty_title = if total_in_cat == 0 {
             rust_i18n::t!("manage.empty_library").into_owned()
         } else {
@@ -5280,7 +5910,18 @@ impl ManageView {
                         rust_i18n::t!("manage.adopt_missions").into_owned(),
                         Rc::clone(&self.callbacks.on_adopt_missions),
                     )),
-                    ManageCategory::Localization | ManageCategory::Hangars => None,
+                    ManageCategory::Hangars => {
+                        let weak_adopt = cx.entity().downgrade();
+                        Some((
+                            rust_i18n::t!("manage.adopt_hangars").into_owned(),
+                            Rc::new(move |window, cx| {
+                                let _ = weak_adopt.update(cx, |view, cx| {
+                                    view.adopt_existing_hangars(window, cx);
+                                });
+                            }),
+                        ))
+                    }
+                    ManageCategory::Localization => None,
                 };
                 if let Some((label, on_adopt)) = adopt_btn {
                     empty_view = empty_view.secondary_action(
@@ -5315,6 +5956,40 @@ impl ManageView {
             },
         )
     }
+}
+
+fn extract_hangar_tweak_values(blk_text: &str) -> (String, String, String, String) {
+    let Ok(doc) = wingman_blk::parse_blk(blk_text) else {
+        return (String::new(), String::new(), String::new(), String::new());
+    };
+    let fmt_f = |v: f64| -> String {
+        if v.fract() == 0.0 {
+            format!("{v:.1}")
+        } else {
+            format!("{v}")
+        }
+    };
+    let near = doc
+        .get_property_ci("dof_near_amount")
+        .and_then(|p| p.value.as_f64())
+        .map(fmt_f)
+        .unwrap_or_default();
+    let far = doc
+        .get_property_ci("dof_far_amount")
+        .and_then(|p| p.value.as_f64())
+        .map(fmt_f)
+        .unwrap_or_default();
+    let env = doc
+        .get_property_ci("env")
+        .and_then(|p| p.value.as_str())
+        .unwrap_or_default()
+        .to_owned();
+    let weather = doc
+        .get_property_ci("weather")
+        .and_then(|p| p.value.as_str())
+        .unwrap_or_default()
+        .to_owned();
+    (near, far, env, weather)
 }
 
 impl Render for ManageView {
@@ -5456,11 +6131,40 @@ impl Render for ManageView {
                 self.tag_filter = None;
             }
             let active_tag = self.tag_filter.as_deref();
+            let available_locales: Vec<String> = {
+                let mut set = BTreeSet::new();
+                for item in &snap.sounds.items {
+                    for loc in &item.locales {
+                        let trimmed = loc.trim();
+                        if !trimmed.is_empty() {
+                            set.insert(trimmed.to_ascii_uppercase());
+                        }
+                    }
+                }
+                set.into_iter().collect()
+            };
+            let show_locale_chips = available_locales.len() >= 2;
+            if !show_locale_chips
+                || self.sound_locale_filter.as_ref().is_some_and(|want| {
+                    !available_locales
+                        .iter()
+                        .any(|loc| loc.eq_ignore_ascii_case(want))
+                })
+            {
+                self.sound_locale_filter = None;
+            }
+            let active_locale = self.sound_locale_filter.as_deref();
             let has_search = !search_query.is_empty();
             let matches_str = |s: &str| s.to_lowercase().contains(&search_query);
             let matches_tag = |tags: &[String]| -> bool {
                 match active_tag {
                     Some(want) => tags.iter().any(|t| t.eq_ignore_ascii_case(want)),
+                    None => true,
+                }
+            };
+            let matches_locale = |locales: &[String]| -> bool {
+                match active_locale {
+                    Some(want) => locales.iter().any(|l| l.eq_ignore_ascii_case(want)),
                     None => true,
                 }
             };
@@ -5487,6 +6191,7 @@ impl Render for ManageView {
             let sound_matches = |item: &&SoundViewItem| -> bool {
                 (!favorites_only || item.record.favorite)
                     && matches_tag(&item.record.tags)
+                    && matches_locale(&item.locales)
                     && (!has_search
                         || matches_str(&item.record.display_name)
                         || item.record.bank_files.iter().any(|b| matches_str(b))
@@ -5587,7 +6292,7 @@ impl Render for ManageView {
                 div()
                     .w_full()
                     .py(px(48.))
-                    .child(self.render_empty_view(total_in_cat, has_game_dir))
+                    .child(self.render_empty_view(total_in_cat, has_game_dir, cx))
                     .into_any_element()
             } else {
                 let has_enabled = !enabled_rows.is_empty();
@@ -5667,8 +6372,17 @@ impl Render for ManageView {
 
             let show_sound_stale_banner = snap.sounds.stale_count > 0;
             let stale_sound_count = snap.sounds.stale_count;
-            let secondary_filter_strip =
-                self.render_secondary_filter_strip(&available_tags, window, cx);
+            let sound_locales_for_strip: &[String] = if show_locale_chips {
+                &available_locales
+            } else {
+                &[]
+            };
+            let secondary_filter_strip = self.render_secondary_filter_strip(
+                &available_tags,
+                sound_locales_for_strip,
+                window,
+                cx,
+            );
             let scroll_body = div()
                 .id("manage-cards-scroll")
                 .size_full()
@@ -5815,7 +6529,7 @@ impl Render for ManageView {
             self.clamp_grid_scroll(row_count, row_height_px);
 
             let secondary_filter_strip =
-                self.render_secondary_filter_strip(&available_tags, window, cx);
+                self.render_secondary_filter_strip(&available_tags, &[], window, cx);
             let weak_measure = cx.entity().downgrade();
             let prev_measured = self.measured_grid_width;
             let pinned_header = div().w_full().flex_shrink_0().child(
@@ -5862,12 +6576,25 @@ impl Render for ManageView {
                     .mx_auto()
                     .px(px(28.))
                     .py(px(48.))
-                    .child(self.render_empty_view(total_in_cat, has_game_dir))
+                    .child(self.render_empty_view(total_in_cat, has_game_dir, cx))
                     .into_any_element()
             } else {
                 let snap_for_list = Rc::clone(&snap);
                 let active_ids_for_list = Rc::clone(&active_ids);
                 let active_hangar_for_list = active_hangar_id.clone();
+                let conflicted_sight_ids: Rc<BTreeSet<String>> =
+                    if category == ManageCategory::Sights {
+                        let mut set = BTreeSet::new();
+                        for c in &snap.sights.sight_conflicts {
+                            set.insert(c.winner_mod_id.clone());
+                            for oid in &c.overridden_mod_ids {
+                                set.insert(oid.clone());
+                            }
+                        }
+                        Rc::new(set)
+                    } else {
+                        Rc::new(BTreeSet::new())
+                    };
                 let cols = grid_cols;
                 let preview_height_px = grid_preview_height_px;
 
@@ -5931,6 +6658,8 @@ impl Render for ManageView {
                                                 item,
                                                 snap_for_list.revision,
                                                 &snap_for_list.overview.vehicle_names,
+                                                conflicted_sight_ids
+                                                    .contains(item.record.id.as_str()),
                                                 state,
                                                 preview_height_px,
                                                 window,
@@ -6472,6 +7201,45 @@ impl Render for ManageView {
                     let _ = weak.update(cx, |view, cx| view.rename_resource_detail(window, cx));
                 })
             },
+            on_patch_hangar_params: {
+                let weak = weak_detail.clone();
+                Rc::new(move |window, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        view.patch_hangar_params_detail(window, cx);
+                    });
+                })
+            },
+            on_toggle_blk_editor: {
+                let weak = weak_detail.clone();
+                let locked = resource_detail_locked;
+                Rc::new(move |window, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        view.toggle_hangar_blk_editor(locked, window, cx);
+                    });
+                })
+            },
+            on_save_blk: {
+                let weak = weak_detail.clone();
+                Rc::new(move |window, cx| {
+                    let _ = weak.update(cx, |view, cx| view.save_hangar_blk_editor(window, cx));
+                })
+            },
+            on_toggle_vehicle_picker: {
+                let weak = weak_detail.clone();
+                Rc::new(move |window, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        view.toggle_mission_vehicle_picker(window, cx);
+                    });
+                })
+            },
+            on_replace_player_vehicle: {
+                let weak = weak_detail.clone();
+                Rc::new(move |new_unit, window, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        view.replace_mission_player_vehicle_detail(new_unit, window, cx);
+                    });
+                })
+            },
             on_reveal: Rc::new(move |window, cx| {
                 if let Some((kind, id)) = detail_resource_ref.clone() {
                     resource_reveal_cb(kind, id, window, cx);
@@ -6482,6 +7250,7 @@ impl Render for ManageView {
                 Rc::new(move |window, cx| {
                     let _ = weak.update(cx, |view, cx| {
                         view.resource_detail_session = None;
+                        view.resource_blk_editor = None;
                         view.detail_url_editing = false;
                         view.lightbox_preview = None;
                         view.resource_detail_sheet
@@ -6497,9 +7266,10 @@ impl Render for ManageView {
                         if view
                             .resource_detail_session
                             .as_ref()
-                            .is_some_and(|s| !s.saving)
+                            .is_some_and(|s| !s.saving && !s.blk_editor_saving)
                         {
                             view.resource_detail_session = None;
+                            view.resource_blk_editor = None;
                             view.detail_url_editing = false;
                             view.lightbox_preview = None;
                             cx.notify();
@@ -6508,14 +7278,24 @@ impl Render for ManageView {
                 })
             },
         };
+        let resource_detail_inputs = ResourceDetailInputs {
+            rename: &self.detail_rename_input,
+            tag: &self.detail_tag_input,
+            url: &self.detail_url_input,
+            hangar_dof_near: &self.hangar_dof_near_input,
+            hangar_dof_far: &self.hangar_dof_far_input,
+            hangar_env: &self.hangar_env_input,
+            hangar_weather: &self.hangar_weather_input,
+            blk_editor: self.resource_blk_editor.as_ref(),
+            mission_vehicle_search: &self.mission_vehicle_search_input,
+        };
         let resource_detail_sheet = render_resource_detail_sheet(
             &self.resource_detail_sheet,
             self.resource_detail_session.as_ref(),
             resource_meta_state.as_ref(),
-            false,
-            &self.detail_rename_input,
-            &self.detail_tag_input,
-            &self.detail_url_input,
+            &snap.overview.vehicle_names,
+            resource_detail_locked,
+            resource_detail_inputs,
             &self.resource_detail_scroll,
             resource_detail_callbacks,
             window,

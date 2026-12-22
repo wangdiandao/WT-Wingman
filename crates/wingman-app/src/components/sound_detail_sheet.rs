@@ -24,7 +24,9 @@ use gpui_material::{
     TextFieldState,
 };
 use gpui_material_symbols::Symbol;
-use wingman_core::{SoundDomainTag, SoundViewItem, SoundsSlice, classify_bank_domain};
+use wingman_core::{
+    BankPairMismatchKind, SoundDomainTag, SoundViewItem, SoundsSlice, classify_bank_domain,
+};
 
 use crate::components::detail_meta::{
     DetailMetaCallbacks, DetailMetaState, localized_sound_domain_name, render_detail_footer,
@@ -258,7 +260,7 @@ fn render_sound_detail_body(
                         .flex()
                         .items_center()
                         .flex_wrap()
-                        .gap(px(8.))
+                        .gap(px(6.))
                         .child(tonal_pill(
                             &format_bytes(rec.byte_size),
                             ColorRole::SurfaceContainerHigh,
@@ -266,9 +268,128 @@ fn render_sound_detail_body(
                             true,
                             window,
                             cx,
-                        )),
+                        ))
+                        .children(item.locales.iter().map(|loc| {
+                            tonal_pill(
+                                &loc.to_ascii_uppercase(),
+                                ColorRole::SecondaryContainer,
+                                ColorRole::OnSecondaryContainer,
+                                true,
+                                window,
+                                cx,
+                            )
+                        })),
                 ),
         );
+
+    // FMOD binary format incompatibility warning (only when incompatible with game masterbank)
+    if item.fmod_incompatible {
+        let mod_ver = item
+            .fmod_format_version
+            .map(|v| format!("v{v}"))
+            .unwrap_or_else(|| "—".to_owned());
+        let game_ver = sounds
+            .game_fmod_version
+            .map(|v| format!("v{v}"))
+            .unwrap_or_else(|| "—".to_owned());
+        content = content.child(
+            Banner::new(
+                "sound-detail-fmod-incompat-banner",
+                rust_i18n::t!(
+                    "manage.sound_detail.fmod_incompatible_banner",
+                    mod_ver = mod_ver,
+                    game_ver = game_ver
+                )
+                .into_owned(),
+            )
+            .tone(SemanticTone::Danger)
+            .icon(symbol_icon(Symbol::ERROR)),
+        );
+    }
+
+    // High-risk masterbank replacement warning
+    if item.has_masterbank {
+        content = content.child(
+            Banner::new(
+                "sound-detail-masterbank-banner",
+                rust_i18n::t!("manage.sound_detail.masterbank_banner").into_owned(),
+            )
+            .tone(SemanticTone::Warning)
+            .icon(symbol_icon(Symbol::WARNING)),
+        );
+    }
+
+    // `.bank` / `.assets.bank` pair mismatch warnings affecting this sound mod
+    let affecting_mismatches: Vec<_> = sounds
+        .pair_mismatches
+        .iter()
+        .filter(|m| {
+            m.bank_mod_id.as_deref() == Some(rec.id.as_str())
+                || m.assets_mod_id.as_deref() == Some(rec.id.as_str())
+        })
+        .collect();
+    if !affecting_mismatches.is_empty() {
+        let mut mismatch_list = div().w_full().flex().flex_col().gap(px(6.));
+        for m in &affecting_mismatches {
+            let detail = match m.kind {
+                BankPairMismatchKind::SplitAcrossMods => {
+                    let other_name = if m.bank_mod_id.as_deref() == Some(rec.id.as_str()) {
+                        m.assets_mod_id
+                            .as_deref()
+                            .and_then(|id| mod_names.get(id).copied())
+                            .or(m.assets_mod_display_name.as_deref())
+                            .unwrap_or("—")
+                    } else {
+                        m.bank_mod_id
+                            .as_deref()
+                            .and_then(|id| mod_names.get(id).copied())
+                            .or(m.bank_mod_display_name.as_deref())
+                            .unwrap_or("—")
+                    };
+                    rust_i18n::t!(
+                        "manage.sound_detail.pair_mismatch_split",
+                        other = other_name
+                    )
+                    .into_owned()
+                }
+                BankPairMismatchKind::PartnerDisabledInSameMod => {
+                    rust_i18n::t!("manage.sound_detail.pair_mismatch_disabled").into_owned()
+                }
+            };
+            mismatch_list = mismatch_list.child(
+                div()
+                    .w_full()
+                    .px(px(10.))
+                    .py(px(7.))
+                    .rounded(px(8.))
+                    .bg(role_color(ColorRole::SurfaceContainerLow, window, cx))
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .child(
+                        Text::label_medium(format!("{} / {}", m.bank_name, m.assets_bank_name))
+                            .monospace(true)
+                            .color(ColorRole::OnSurface)
+                            .truncate_to_container(),
+                    )
+                    .child(Text::label_medium(detail).color(ColorRole::Error)),
+            );
+        }
+        content = content
+            .child(
+                Banner::new(
+                    "sound-detail-pair-mismatch-banner",
+                    rust_i18n::t!(
+                        "manage.sound_detail.pair_mismatch_banner",
+                        count = affecting_mismatches.len()
+                    )
+                    .into_owned(),
+                )
+                .tone(SemanticTone::Warning)
+                .icon(symbol_icon(Symbol::WARNING)),
+            )
+            .child(mismatch_list);
+    }
 
     // FMOD major-version staleness warning + Mark Compatible button
     if item.is_version_stale {
