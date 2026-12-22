@@ -86,7 +86,11 @@ pub struct MissionDetails {
     /// Localized mission title extracted from a companion `usr_*.csv`, if present.
     #[serde(default)]
     pub localized_title: Option<String>,
-    /// Missing referenced `content/` assets not found inside `mission.stored_path`.
+    /// Player unit class (`unit_class:t=...`) extracted from the primary mission `.blk`, if present.
+    #[serde(default)]
+    pub player_unit_class: Option<String>,
+    /// Missing referenced `content/` or imported sub-`.blk` assets not found inside
+    /// `mission.stored_path`.
     #[serde(default)]
     pub missing_assets: Vec<String>,
 }
@@ -258,12 +262,17 @@ pub fn inspect_mission_record(
 
     let mut mission_type = None;
     let mut level = None;
+    let mut player_unit_class = None;
     let mut mission_name_hint: Option<String> = None;
     let mut mission_loc_name_hint: Option<String> = None;
     let mut missing_set: BTreeSet<String> = BTreeSet::new();
 
     if let Some(primary) = primary_blk {
         let primary_norm = normalize_rel_ref(primary);
+        let primary_parent = primary_norm
+            .rsplit_once('/')
+            .map(|(dir, _)| dir)
+            .unwrap_or("");
         let primary_path = mission
             .stored_path
             .join(primary_norm.replace('/', std::path::MAIN_SEPARATOR_STR));
@@ -273,6 +282,11 @@ pub fn inspect_mission_record(
             if let BlkKind::Mission(info) = classify_blk_bytes(&bytes, Some(primary)) {
                 mission_type = info.mission_type;
                 level = info.level;
+                player_unit_class = info.player_unit_class;
+                if info.loc_name.is_some() {
+                    mission_loc_name_hint = info.loc_name;
+                }
+                check_mission_imports(&info.imports, primary_parent, &files_lower, &mut missing_set);
             }
             if let Ok(decoded) = decode_blk_bytes(&bytes)
                 && let Ok(doc) = parse_blk(&decoded.text)
@@ -285,10 +299,12 @@ pub fn inspect_mission_record(
                         .get_property_ci("name")
                         .and_then(|p| p.value.as_str())
                         .map(str::to_owned);
-                    mission_loc_name_hint = mblock
-                        .get_property_ci("locName")
-                        .and_then(|p| p.value.as_str())
-                        .map(str::to_owned);
+                    if mission_loc_name_hint.is_none() {
+                        mission_loc_name_hint = mblock
+                            .get_property_ci("locName")
+                            .and_then(|p| p.value.as_str())
+                            .map(str::to_owned);
+                    }
                 }
                 let mut referenced_content = BTreeSet::new();
                 collect_content_refs_in_doc(&doc, &mut referenced_content);
@@ -301,22 +317,28 @@ pub fn inspect_mission_record(
         }
     }
 
-    // Also validate `content/` references across any additional mission `.blk` files.
+    // Also validate `content/` references and sub-`.blk` imports across any additional mission `.blk` files.
     for blk_rel in mission.mission_blks.iter().skip(1) {
         let norm = normalize_rel_ref(blk_rel);
+        let blk_parent = norm.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("");
         let path = mission
             .stored_path
             .join(norm.replace('/', std::path::MAIN_SEPARATOR_STR));
         if path.is_file()
             && let Ok(bytes) = fs::read(&path)
-            && let Ok(decoded) = decode_blk_bytes(&bytes)
-            && let Ok(doc) = parse_blk(&decoded.text)
         {
-            let mut referenced_content = BTreeSet::new();
-            collect_content_refs_in_doc(&doc, &mut referenced_content);
-            for asset_ref in referenced_content {
-                if !files_lower.contains(&asset_ref.to_ascii_lowercase()) {
-                    missing_set.insert(asset_ref);
+            if let BlkKind::Mission(info) = classify_blk_bytes(&bytes, Some(blk_rel)) {
+                check_mission_imports(&info.imports, blk_parent, &files_lower, &mut missing_set);
+            }
+            if let Ok(decoded) = decode_blk_bytes(&bytes)
+                && let Ok(doc) = parse_blk(&decoded.text)
+            {
+                let mut referenced_content = BTreeSet::new();
+                collect_content_refs_in_doc(&doc, &mut referenced_content);
+                for asset_ref in referenced_content {
+                    if !files_lower.contains(&asset_ref.to_ascii_lowercase()) {
+                        missing_set.insert(asset_ref);
+                    }
                 }
             }
         }
@@ -339,6 +361,7 @@ pub fn inspect_mission_record(
         mission_type,
         level,
         localized_title,
+        player_unit_class,
         missing_assets: missing_set.into_iter().collect(),
     })
 }
@@ -397,6 +420,42 @@ fn normalize_rel_ref(raw: &str) -> String {
         s = rest.to_owned();
     }
     s
+}
+
+fn check_mission_imports(
+    imports: &[String],
+    parent_dir: &str,
+    files_lower: &BTreeSet<String>,
+    missing_set: &mut BTreeSet<String>,
+) {
+    for raw_imp in imports {
+        let norm = normalize_rel_ref(raw_imp);
+        if norm.is_empty() {
+            continue;
+        }
+        let lower = norm.to_ascii_lowercase();
+        // Skip built-in game assets that live inside War Thunder's official VROMFS/content.
+        if lower.starts_with("content/base/")
+            || lower.starts_with("gamedata/")
+            || lower.starts_with("levels/")
+        {
+            continue;
+        }
+        let stripped_um = lower.strip_prefix("usermissions/");
+        let rel_to_parent = if parent_dir.is_empty() {
+            None
+        } else {
+            Some(format!("{}/{lower}", parent_dir.to_ascii_lowercase()))
+        };
+        let exists = files_lower.contains(&lower)
+            || stripped_um.is_some_and(|s| files_lower.contains(s))
+            || rel_to_parent
+                .as_deref()
+                .is_some_and(|p| files_lower.contains(p));
+        if !exists {
+            missing_set.insert(norm);
+        }
+    }
 }
 
 fn collect_content_refs_in_doc(doc: &BlkDocument, out: &mut BTreeSet<String>) {

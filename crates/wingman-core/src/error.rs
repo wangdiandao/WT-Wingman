@@ -23,6 +23,9 @@ pub enum CoreError {
     },
 
     #[error(transparent)]
+    Blk(#[from] wingman_blk::BlkError),
+
+    #[error(transparent)]
     Config(#[from] wingman_config::ConfigError),
 
     #[error(transparent)]

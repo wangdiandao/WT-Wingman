@@ -310,6 +310,10 @@ pub struct LocalMachineConfig {
     pub window_geometry: Option<WindowGeometry>,
     #[serde(default)]
     pub ui_density: UiDensity,
+    /// Additional `UserSights` directories to mirror deployed sights into (e.g. secondary accounts
+    /// under `Saves/<UID>/production/UserSights`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_user_sights_dirs: Vec<PathBuf>,
 }
 
 impl Default for LocalMachineConfig {
@@ -328,6 +332,7 @@ impl LocalMachineConfig {
             backup_dir: backup_dir.into(),
             window_geometry: None,
             ui_density: UiDensity::default(),
+            extra_user_sights_dirs: Vec::new(),
         }
     }
 
@@ -365,6 +370,8 @@ pub struct AppSettings {
     pub ui_density: UiDensity,
     #[serde(default)]
     pub window_geometry: Option<WindowGeometry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_user_sights_dirs: Vec<PathBuf>,
 }
 
 impl AppSettings {
@@ -381,6 +388,7 @@ impl AppSettings {
             active_playset_id: syncable.active_playset_id.clone(),
             ui_density: local.ui_density,
             window_geometry: local.window_geometry,
+            extra_user_sights_dirs: local.extra_user_sights_dirs.clone(),
         }
     }
 
@@ -400,6 +408,7 @@ impl AppSettings {
         local.backup_dir = self.backup_dir.clone();
         local.ui_density = self.ui_density;
         local.window_geometry = self.window_geometry;
+        local.extra_user_sights_dirs = self.extra_user_sights_dirs.clone();
         Ok(())
     }
 
