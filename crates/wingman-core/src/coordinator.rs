@@ -1349,9 +1349,10 @@ impl<P: ProcessChecker> WingmanCore<P> {
 
     /// Renames any managed mod across all 6 categories.
     ///
-    /// Updates only the library `display_name` (remark) and never mutates deployed game files.
-    /// For [`ModKind::Skin`], use [`Self::set_skin_deploy_folder`] to edit the in-game
-    /// `<WT_ROOT>/UserSkins/<folder>` directory name independently.
+    /// For [`ModKind::Skin`], also updates the human-readable `deploy_folder_name` used under
+    /// `<WT_ROOT>/UserSkins/` (so War Thunder's in-game camouflage dropdown reflects the new name)
+    /// and reconciles `<WT_ROOT>` if the skin is currently enabled in the active playset (refusing
+    /// while War Thunder is running).
     pub fn rename_mod(
         &mut self,
         kind: ModKind,
@@ -1367,10 +1368,31 @@ impl<P: ProcessChecker> WingmanCore<P> {
         }
         self.ensure_mod_exists(kind, mod_id)?;
 
+        let mut needs_reconcile = false;
         match kind {
             ModKind::Skin => {
+                let enabled_in_active = self
+                    .store
+                    .syncable
+                    .active_playset()
+                    .is_some_and(|ps| ps.is_mod_enabled(ModKind::Skin, mod_id));
+                if enabled_in_active {
+                    self.ensure_game_not_running()?;
+                }
+                let other_folders: BTreeSet<String> = self
+                    .store
+                    .library
+                    .skins
+                    .iter()
+                    .filter(|s| s.id != mod_id)
+                    .map(|s| s.effective_deploy_folder().to_ascii_lowercase())
+                    .collect();
+                let next_folder = unique_skin_deploy_folder_name(trimmed, &other_folders, mod_id);
                 if let Some(skin) = self.store.library.get_skin_mut(mod_id) {
+                    let folder_changed = skin.effective_deploy_folder() != next_folder;
                     skin.display_name = trimmed.to_owned();
+                    skin.deploy_folder_name = Some(next_folder);
+                    needs_reconcile = enabled_in_active && folder_changed;
                 }
             }
             ModKind::Sound => {
@@ -1402,66 +1424,11 @@ impl<P: ProcessChecker> WingmanCore<P> {
 
         self.store.save_library()?;
         let kind_domain = DomainMask::from_mod_kind(kind);
-        self.rebuild_snapshot_domains(kind_domain | DomainMask::OVERVIEW);
-        Ok(None)
-    }
-
-    /// Updates the deployed `<WT_ROOT>/UserSkins/<folder>` directory name for a managed skin
-    /// independently of its `display_name`.
-    ///
-    /// Reconciles `<WT_ROOT>/UserSkins/` if the skin is currently enabled in the active playset
-    /// (refusing while War Thunder is running). Returns the sanitized, case-insensitively unique
-    /// folder name alongside any reconcile report.
-    pub fn set_skin_deploy_folder(
-        &mut self,
-        skin_id: &str,
-        new_folder: impl AsRef<str>,
-    ) -> Result<(String, Option<ReconcileReport>), CoreError> {
-        let trimmed = new_folder.as_ref().trim();
-        if trimmed.is_empty() {
-            return Err(wingman_mods::ModsError::InvalidImport(
-                "skin deploy folder cannot be empty".to_owned(),
-            )
-            .into());
-        }
-        self.ensure_mod_exists(ModKind::Skin, skin_id)?;
-
-        let enabled_in_active = self
-            .store
-            .syncable
-            .active_playset()
-            .is_some_and(|ps| ps.is_mod_enabled(ModKind::Skin, skin_id));
-        if enabled_in_active {
-            self.ensure_game_not_running()?;
-        }
-
-        let other_folders: BTreeSet<String> = self
-            .store
-            .library
-            .skins
-            .iter()
-            .filter(|s| s.id != skin_id)
-            .map(|s| s.effective_deploy_folder().to_ascii_lowercase())
-            .collect();
-        let next_folder = unique_skin_deploy_folder_name(trimmed, &other_folders, skin_id);
-
-        let mut folder_changed = false;
-        if let Some(skin) = self.store.library.get_skin_mut(skin_id) {
-            folder_changed = skin.effective_deploy_folder() != next_folder;
-            skin.deploy_folder_name = Some(next_folder.clone());
-        }
-
-        self.store.save_library()?;
-        if enabled_in_active && folder_changed {
-            let report = self.reconcile_if_game_configured_scoped(
-                SurfaceMask::USER_SKINS,
-                None,
-                DomainMask::SKINS,
-            )?;
-            Ok((next_folder, report))
+        if needs_reconcile {
+            self.reconcile_if_game_configured_scoped(SurfaceMask::USER_SKINS, None, kind_domain)
         } else {
-            self.rebuild_snapshot_domains(DomainMask::SKINS | DomainMask::OVERVIEW);
-            Ok((next_folder, None))
+            self.rebuild_snapshot_domains(kind_domain | DomainMask::OVERVIEW);
+            Ok(None)
         }
     }
 

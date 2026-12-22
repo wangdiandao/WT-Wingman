@@ -4,8 +4,7 @@
 //! Displays concise on-disk skin controls without file list clutter:
 //! - Shared prev/next item cycling, favorite star, inline enable toggle, and adaptive preview pane
 //!   (with one-click DDS texture fallback generation)
-//! - Independent display name (remark) editor and in-game `UserSkins/` folder editor (with
-//!   non-ASCII compatibility warning)
+//! - Universal display name editor (automatically updates the human-readable `UserSkins/` folder)
 //! - Byte size and `.tga` count summary pills
 //! - Clickable localized vehicle pills resolved from local `lang/units.csv` (clicking filters the
 //!   Skins list to that vehicle)
@@ -22,14 +21,11 @@ use gpui::{
 };
 use gpui_material::theme::ColorRole;
 use gpui_material::{
-    Banner, Button, ControlSize, DialogCloseReason, DialogState, IconButton, Scrollbar,
-    SemanticTone, Sheet, SheetEdge, SheetMode, SheetPlacement, Text, TextField, TextFieldState,
-    Tooltip,
+    Banner, Button, ControlSize, DialogCloseReason, DialogState, Scrollbar, SemanticTone, Sheet,
+    SheetEdge, SheetMode, SheetPlacement, Text, TextField, TextFieldState,
 };
 use gpui_material_symbols::Symbol;
-use wingman_core::{
-    AppSnapshot, ModKind, ReconcileReport, SkinDetails, SkinOrphanCleanReport, SkinViewItem,
-};
+use wingman_core::{AppSnapshot, ModKind, SkinDetails, SkinOrphanCleanReport, SkinViewItem};
 use wingman_editor::{
     CodeEditor, EditorLanguage, EditorState, create_editor_state, editor_is_dirty,
 };
@@ -58,10 +54,6 @@ pub struct SkinDetailSession {
     pub details: SkinDetails,
     /// `true` while a display-name rename is in flight.
     pub renaming: bool,
-    /// `true` while editing the in-game `UserSkins/` deploy folder inline.
-    pub deploy_folder_editing: bool,
-    /// `true` while saving the in-game `UserSkins/` deploy folder to disk.
-    pub deploy_folder_saving: bool,
     /// `true` while a `.blk` extension repair or orphan cleanup is in flight.
     pub saving: bool,
     /// `true` when the embedded `.blk` code editor card is open.
@@ -88,8 +80,6 @@ impl SkinDetailSession {
             vehicle_display_names: item.vehicle_display_names.clone(),
             details,
             renaming: false,
-            deploy_folder_editing: false,
-            deploy_folder_saving: false,
             saving: false,
             blk_editor_open: false,
             blk_editor_loading: false,
@@ -134,14 +124,6 @@ pub struct SkinDetailExtensions<'a> {
     pub on_save_blk_editor: Option<SkinBlkSaveFn>,
     /// Closes the embedded `.blk` editor card.
     pub on_close_blk_editor: Option<SkinDetailActionFn>,
-    /// TextField state for inline editing of the in-game `UserSkins/` deploy folder.
-    pub deploy_folder_input: Option<&'a Entity<TextFieldState>>,
-    /// Enters inline edit mode for the in-game `UserSkins/` deploy folder.
-    pub on_start_edit_deploy_folder: Option<SkinDetailActionFn>,
-    /// Saves the edited in-game `UserSkins/` deploy folder name.
-    pub on_save_deploy_folder: Option<SkinDetailActionFn>,
-    /// Cancels inline editing of the in-game `UserSkins/` deploy folder.
-    pub on_cancel_edit_deploy_folder: Option<SkinDetailActionFn>,
 }
 
 /// Creates a configured [`EditorState`] (`EditorLanguage::Blk`) for editing a skin `.blk` file.
@@ -152,24 +134,6 @@ pub fn create_skin_blk_editor_state(
     cx: &mut App,
 ) -> Entity<EditorState> {
     create_editor_state(EditorLanguage::Blk, content, readonly, window, cx)
-}
-
-/// Updates a skin's deployed `<WT_ROOT>/UserSkins/<folder>` directory name independently of its
-/// display name via [`wingman_core::WingmanCore::set_skin_deploy_folder`].
-pub fn set_skin_deploy_folder_on_core(
-    core: &Arc<Mutex<AppCore>>,
-    manage_playset_id: Option<String>,
-    skin_id: &str,
-    new_folder: &str,
-) -> (
-    StoreResult<(String, Option<ReconcileReport>)>,
-    AppSnapshot,
-    AppSnapshot,
-) {
-    lock_and_run_for_manage(core, manage_playset_id, |c| {
-        c.set_skin_deploy_folder(skin_id, new_folder)
-            .map_err(Box::new)
-    })
 }
 
 /// Runs [`wingman_core::WingmanCore::clean_skin_orphan_textures`] on a background thread and
@@ -216,7 +180,7 @@ pub fn save_skin_blk_text_on_core(
 pub struct SkinDetailCallbacks {
     /// Shared metadata, navigation, preview, tags, and source URL callbacks.
     pub meta: DetailMetaCallbacks,
-    /// Commits the edited display name (library remark only; does not change `UserSkins/`).
+    /// Commits the edited display name (and updates the `UserSkins/` deploy folder name).
     pub on_rename: SkinDetailActionFn,
     /// Runs lossless one-click `.tga` ↔ `.dds` extension repair on the skin's `.blk` manifest(s).
     pub on_fix_extensions: SkinDetailActionFn,
@@ -297,8 +261,7 @@ pub fn render_skin_detail_sheet_ext(
         div().into_any_element()
     };
 
-    let saving = session
-        .is_some_and(|s| s.saving || s.renaming || s.deploy_folder_saving || s.blk_editor_saving)
+    let saving = session.is_some_and(|s| s.saving || s.renaming || s.blk_editor_saving)
         || meta.is_some_and(|m| m.preview_busy || m.meta_busy);
     let on_reveal = Rc::clone(&callbacks.on_reveal);
     let on_open_url = Rc::clone(&callbacks.meta.on_open_url);
@@ -345,24 +308,11 @@ fn render_body(
     cx: &App,
 ) -> impl IntoElement {
     let draft_name = rename_input.read(cx).value().trim().to_owned();
-    let can_rename =
-        !sess.renaming && !sess.saving && !draft_name.is_empty() && draft_name != sess.display_name;
-
-    let draft_folder = ext
-        .deploy_folder_input
-        .map(|input| input.read(cx).value().trim().to_owned())
-        .unwrap_or_default();
-    let can_save_folder = !is_locked
-        && !sess.deploy_folder_saving
+    let can_rename = !is_locked
+        && !sess.renaming
         && !sess.saving
-        && !draft_folder.is_empty()
-        && draft_folder != sess.details.deploy_folder_name;
-    let inspected_folder = if sess.deploy_folder_editing {
-        draft_folder.as_str()
-    } else {
-        sess.details.deploy_folder_name.as_str()
-    };
-    let folder_has_non_ascii = !inspected_folder.is_empty() && !inspected_folder.is_ascii();
+        && !draft_name.is_empty()
+        && draft_name != sess.display_name;
 
     let on_rename = Rc::clone(&callbacks.on_rename);
 
@@ -475,104 +425,19 @@ fn render_body(
                         },
                     ),
             )
-            .child({
-                let edit_tip: SharedString = rust_i18n::t!("manage.skin_detail.deploy_folder_edit")
-                    .into_owned()
-                    .into();
-                let cancel_tip: SharedString =
-                    rust_i18n::t!("manage.skin_detail.deploy_folder_cancel")
-                        .into_owned()
-                        .into();
-                let mut folder_block = div().w_full().flex().flex_col().gap(px(6.)).child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(6.))
-                        .child(
-                            Text::label_medium(
-                                rust_i18n::t!("manage.skin_detail.deploy_folder_label")
-                                    .into_owned(),
-                            )
-                            .color(ColorRole::OnSurfaceVariant),
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(
+                        Text::label_medium(
+                            rust_i18n::t!("manage.skin_detail.deploy_folder_label").into_owned(),
                         )
-                        .when(!sess.deploy_folder_editing, |row| {
-                            row.when_some(
-                                ext.on_start_edit_deploy_folder.clone(),
-                                |row, on_start_edit| {
-                                    row.child(Tooltip::plain(
-                                        "skin-detail-deploy-folder-edit-tip",
-                                        IconButton::standard(
-                                            "skin-detail-deploy-folder-edit",
-                                            edit_tip.clone(),
-                                            symbol_icon(Symbol::EDIT),
-                                        )
-                                        .size(ControlSize::ExtraSmall)
-                                        .disabled(
-                                            is_locked || sess.deploy_folder_saving || sess.saving,
-                                        )
-                                        .on_activate(move |window, cx| on_start_edit(window, cx)),
-                                        edit_tip.clone(),
-                                    ))
-                                },
-                            )
-                        }),
-                );
-
-                if sess.deploy_folder_editing
-                    && let Some(folder_input) = ext.deploy_folder_input
-                {
-                    let on_save_folder = ext.on_save_deploy_folder.clone();
-                    let on_cancel_folder = ext.on_cancel_edit_deploy_folder.clone();
-                    folder_block = folder_block.child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(
-                                div().flex_1().min_w_0().child(
-                                    TextField::outlined(
-                                        "skin-detail-deploy-folder-input",
-                                        "UserSkins/",
-                                        folder_input,
-                                    )
-                                    .min_height(px(DETAIL_RENAME_ROW_HEIGHT_PX))
-                                    .clearable(false),
-                                ),
-                            )
-                            .when_some(on_save_folder, |row, on_save| {
-                                row.child(
-                                    Button::tonal(
-                                        "skin-detail-deploy-folder-save",
-                                        rust_i18n::t!("manage.skin_detail.deploy_folder_save_btn")
-                                            .into_owned(),
-                                    )
-                                    .size(ControlSize::Small)
-                                    .height(px(DETAIL_RENAME_ROW_HEIGHT_PX))
-                                    .disabled(!can_save_folder)
-                                    .loading(sess.deploy_folder_saving)
-                                    .on_activate(move |window, cx| on_save(window, cx)),
-                                )
-                            })
-                            .when_some(on_cancel_folder, |row, on_cancel| {
-                                row.child(Tooltip::plain(
-                                    "skin-detail-deploy-folder-cancel-tip",
-                                    IconButton::standard(
-                                        "skin-detail-deploy-folder-cancel",
-                                        cancel_tip.clone(),
-                                        symbol_icon(Symbol::CLOSE),
-                                    )
-                                    .size(ControlSize::ExtraSmall)
-                                    .disabled(sess.deploy_folder_saving)
-                                    .on_activate(move |window, cx| on_cancel(window, cx)),
-                                    cancel_tip.clone(),
-                                ))
-                            }),
-                    );
-                } else {
-                    folder_block = folder_block.child(
+                        .color(ColorRole::OnSurfaceVariant),
+                    )
+                    .child(
                         div().w_full().min_w_0().child(
                             Text::label_medium(format!(
                                 "UserSkins/{}",
@@ -583,22 +448,8 @@ fn render_body(
                             .color(ColorRole::OnSurface)
                             .truncate_to_container(),
                         ),
-                    );
-                }
-
-                if folder_has_non_ascii {
-                    folder_block = folder_block.child(
-                        Banner::new(
-                            "skin-detail-deploy-folder-non-ascii-banner",
-                            rust_i18n::t!("manage.skin_detail.deploy_folder_non_ascii_warning")
-                                .into_owned(),
-                        )
-                        .tone(SemanticTone::Warning),
-                    );
-                }
-
-                folder_block
-            }),
+                    ),
+            ),
     );
 
     // Embedded `wingman_editor::CodeEditor` (`EditorLanguage::Blk`) card when open
