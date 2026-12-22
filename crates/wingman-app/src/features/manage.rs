@@ -62,7 +62,7 @@ use crate::components::sight_detail_sheet::{
 use crate::components::skin_detail_sheet::{
     SkinDetailCallbacks, SkinDetailExtensions, SkinDetailSession,
     clean_skin_orphan_textures_on_core, create_skin_blk_editor_state, read_skin_blk_text_on_core,
-    render_skin_detail_sheet_ext, save_skin_blk_text_on_core,
+    render_skin_detail_sheet_ext, save_skin_blk_text_on_core, set_skin_deploy_folder_on_core,
 };
 use crate::components::sound_detail_sheet::{
     SoundDetailCallbacks, SoundDetailSession, render_effective_banks_sheet,
@@ -508,6 +508,7 @@ pub struct ManageView {
     // Live search + shared inline fields for whichever modal detail sheet is open
     search_input: Entity<TextFieldState>,
     detail_rename_input: Entity<TextFieldState>,
+    skin_deploy_folder_input: Entity<TextFieldState>,
     detail_tag_input: Entity<TextFieldState>,
     detail_url_input: Entity<TextFieldState>,
     detail_url_editing: bool,
@@ -576,6 +577,7 @@ impl ManageView {
     ) -> Self {
         let search_input = cx.new(|cx| TextFieldState::new(window, cx));
         let detail_rename_input = cx.new(|cx| TextFieldState::new(window, cx));
+        let skin_deploy_folder_input = cx.new(|cx| TextFieldState::new(window, cx));
         let detail_tag_input = cx.new(|cx| TextFieldState::new(window, cx));
         let detail_url_input = cx.new(|cx| TextFieldState::new(window, cx));
         let batch_tag_input = cx.new(|cx| TextFieldState::new(window, cx));
@@ -610,6 +612,17 @@ impl ManageView {
                     if matches!(event, TextFieldEvent::Change) {
                         cx.notify();
                     }
+                },
+            ),
+            cx.subscribe_in(
+                &skin_deploy_folder_input,
+                window,
+                |this, _, event: &TextFieldEvent, window, cx| match event {
+                    TextFieldEvent::Change => cx.notify(),
+                    TextFieldEvent::PressEnter { .. } => {
+                        this.save_skin_deploy_folder(window, cx);
+                    }
+                    _ => {}
                 },
             ),
             cx.subscribe_in(
@@ -752,6 +765,7 @@ impl ManageView {
             sound_slide_gen: 0,
             search_input,
             detail_rename_input,
+            skin_deploy_folder_input,
             detail_tag_input,
             detail_url_input,
             detail_url_editing: false,
@@ -2965,8 +2979,12 @@ impl ManageView {
                     view.close_all_detail_sheets(window, cx);
                     let session = SkinDetailSession::from_item(&item, details);
                     let init_name = session.display_name.clone();
+                    let init_folder = session.details.deploy_folder_name.clone();
                     view.detail_rename_input.update(cx, |input, cx| {
                         input.set_value(init_name, window, cx);
+                    });
+                    view.skin_deploy_folder_input.update(cx, |input, cx| {
+                        input.set_value(init_folder, window, cx);
                     });
                     view.skin_detail_session = Some(session);
                     view.skin_detail_sheet
@@ -3039,6 +3057,119 @@ impl ManageView {
                     Err(err) => {
                         if let Some(s) = view.skin_detail_session.as_mut() {
                             s.renaming = false;
+                        }
+                        on_toast(format_core_error(&err).into(), window, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn start_edit_skin_deploy_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(sess) = self.skin_detail_session.as_mut() else {
+            return;
+        };
+        if sess.deploy_folder_saving || sess.saving {
+            return;
+        }
+        let current = sess.details.deploy_folder_name.clone();
+        sess.deploy_folder_editing = true;
+        self.skin_deploy_folder_input.update(cx, |input, cx| {
+            input.set_value(current, window, cx);
+        });
+        cx.notify();
+    }
+
+    fn cancel_edit_skin_deploy_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(sess) = self.skin_detail_session.as_mut() else {
+            return;
+        };
+        if sess.deploy_folder_saving {
+            return;
+        }
+        let current = sess.details.deploy_folder_name.clone();
+        sess.deploy_folder_editing = false;
+        self.skin_deploy_folder_input.update(cx, |input, cx| {
+            input.set_value(current, window, cx);
+        });
+        cx.notify();
+    }
+
+    fn save_skin_deploy_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let new_folder = self
+            .skin_deploy_folder_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_owned();
+        if new_folder.is_empty() {
+            return;
+        }
+        let Some(sess) = self.skin_detail_session.as_mut() else {
+            return;
+        };
+        if sess.deploy_folder_saving || sess.saving || new_folder == sess.details.deploy_folder_name
+        {
+            return;
+        }
+        let skin_id = sess.skin_id.clone();
+        sess.deploy_folder_saving = true;
+        cx.notify();
+
+        let core = self.store.read(cx).core_handle();
+        let manage_pid = self.store.read(cx).manage_playset_id().map(str::to_owned);
+        let store = self.store.clone();
+        let on_toast = Rc::clone(&self.callbacks.on_toast);
+        let folder_for_bg = new_folder.clone();
+        let id_for_inspect = skin_id.clone();
+
+        cx.spawn_in(window, async move |weak, cx| {
+            let (res, active_snap, manage_snap, refreshed_details) = cx
+                .background_executor()
+                .spawn(async move {
+                    let (r, active_snap, manage_snap) =
+                        set_skin_deploy_folder_on_core(&core, manage_pid, &skin_id, &folder_for_bg);
+                    let details = if r.is_ok() {
+                        inspect_skin_on_core(&core, &id_for_inspect).ok()
+                    } else {
+                        None
+                    };
+                    (r, active_snap, manage_snap, details)
+                })
+                .await;
+
+            let _ = weak.update_in(cx, |view, window, cx| {
+                store.update(cx, |s, cx| s.apply_snapshots(active_snap, manage_snap, cx));
+                match res {
+                    Ok((effective_folder, _)) => {
+                        if let Some(s) = view.skin_detail_session.as_mut() {
+                            s.deploy_folder_saving = false;
+                            s.deploy_folder_editing = false;
+                            if let Some(det) = refreshed_details {
+                                s.details = det;
+                            } else {
+                                s.details.deploy_folder_name = effective_folder.clone();
+                            }
+                        }
+                        view.skin_deploy_folder_input.update(cx, |input, cx| {
+                            input.set_value(effective_folder.clone(), window, cx);
+                        });
+                        on_toast(
+                            rust_i18n::t!(
+                                "manage.skin_detail.deploy_folder_saved_toast",
+                                folder = effective_folder
+                            )
+                            .into_owned()
+                            .into(),
+                            window,
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        if let Some(s) = view.skin_detail_session.as_mut() {
+                            s.deploy_folder_saving = false;
                         }
                         on_toast(format_core_error(&err).into(), window, cx);
                     }
@@ -7492,19 +7623,18 @@ impl Render for ManageView {
             on_closed: {
                 let weak = weak_detail.clone();
                 Rc::new(move |_, _, cx| {
-                    let _ = weak.update(cx, |view, cx| {
-                        if view
-                            .skin_detail_session
-                            .as_ref()
-                            .is_some_and(|s| !s.saving && !s.renaming)
-                        {
-                            view.skin_detail_session = None;
-                            view.skin_blk_editor = None;
-                            view.detail_url_editing = false;
-                            view.lightbox_preview = None;
-                            cx.notify();
-                        }
-                    });
+                    let _ =
+                        weak.update(cx, |view, cx| {
+                            if view.skin_detail_session.as_ref().is_some_and(|s| {
+                                !s.saving && !s.renaming && !s.deploy_folder_saving
+                            }) {
+                                view.skin_detail_session = None;
+                                view.skin_blk_editor = None;
+                                view.detail_url_editing = false;
+                                view.lightbox_preview = None;
+                                cx.notify();
+                            }
+                        });
                 })
             },
         };
@@ -7544,6 +7674,31 @@ impl Render for ManageView {
                             sess.blk_editor_error = None;
                         }
                         cx.notify();
+                    });
+                })
+            }),
+            deploy_folder_input: Some(&self.skin_deploy_folder_input),
+            on_start_edit_deploy_folder: Some({
+                let weak = weak_detail.clone();
+                Rc::new(move |window, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        view.start_edit_skin_deploy_folder(window, cx);
+                    });
+                })
+            }),
+            on_save_deploy_folder: Some({
+                let weak = weak_detail.clone();
+                Rc::new(move |window, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        view.save_skin_deploy_folder(window, cx);
+                    });
+                })
+            }),
+            on_cancel_edit_deploy_folder: Some({
+                let weak = weak_detail.clone();
+                Rc::new(move |window, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        view.cancel_edit_skin_deploy_folder(window, cx);
                     });
                 })
             }),

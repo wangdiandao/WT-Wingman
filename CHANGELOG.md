@@ -6,6 +6,7 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 ### Changed
 
+- Decoupled skin display/remark names from deployed `<WT_ROOT>/UserSkins/` folder names: `WingmanCore::rename_mod` for skins now updates only `display_name` (even while War Thunder is running), and a separate `WingmanCore::set_skin_deploy_folder` action + inline editor in `SkinDetailSheet` lets users edit the in-game `UserSkins/` folder independently with a non-ASCII compatibility warning.
 - Removed the "Clone to vehicle" feature from Skins (UI picker in `SkinDetailSheet`, `WingmanCore::clone_skin_for_vehicle`, and `wingman_mods::clone_skin_blk_for_vehicle`).
 
 ### Fixed
