@@ -65,6 +65,15 @@ pub enum GameError {
         #[source]
         source: io::Error,
     },
+
+    /// Failed to launch War Thunder via protocol URI or executable.
+    #[error("failed to launch War Thunder ({target}): {reason}")]
+    LaunchFailed {
+        /// URI or executable path attempted.
+        target: String,
+        /// Explanation of why launching failed.
+        reason: String,
+    },
 }
 
 impl GameError {

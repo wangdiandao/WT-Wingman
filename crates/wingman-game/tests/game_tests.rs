@@ -339,3 +339,138 @@ fn reads_pe_version_from_windows_executable_copy() {
     let ver = read_game_version(dir.path()).expect("PE version from copied Windows binary");
     assert!(ver.split('.').count() == 4, "unexpected PE version: {ver}");
 }
+
+#[test]
+fn builds_launch_commands_for_all_install_sources_and_validates_targets() {
+    use wingman_game::{
+        DetectedInstallation, EPIC_LAUNCH_URI, LaunchTarget, STEAM_LAUNCH_URI,
+        build_launch_command, launch_target,
+    };
+
+    let dir = TempDir::new().unwrap();
+
+    // 1. Steam -> steam://rungameid/236390
+    let steam_install = DetectedInstallation {
+        root: dir.path().join("SteamWT"),
+        source: InstallSource::Steam,
+        version: Some("2.59.0.73".into()),
+        has_config_blk: true,
+        has_aces_exe: true,
+        has_content_dir: true,
+    };
+    assert_eq!(
+        build_launch_command(&steam_install),
+        LaunchTarget::Uri {
+            uri: STEAM_LAUNCH_URI.to_owned(),
+        }
+    );
+
+    // 2. Epic without launcher.exe -> Epic launcher URI; with launcher.exe -> executable
+    let epic_root = dir.path().join("EpicWT");
+    fs::create_dir_all(&epic_root).unwrap();
+    let epic_install = DetectedInstallation {
+        root: epic_root.clone(),
+        source: InstallSource::Epic,
+        version: None,
+        has_config_blk: true,
+        has_aces_exe: true,
+        has_content_dir: true,
+    };
+    assert_eq!(
+        build_launch_command(&epic_install),
+        LaunchTarget::Uri {
+            uri: EPIC_LAUNCH_URI.to_owned(),
+        }
+    );
+    fs::write(epic_root.join("launcher.exe"), b"MZ").unwrap();
+    assert_eq!(
+        build_launch_command(&epic_install),
+        LaunchTarget::Executable {
+            program: epic_root.join("launcher.exe"),
+            args: Vec::new(),
+            working_dir: epic_root,
+        }
+    );
+
+    // 3. Standalone (Gaijin) -> launcher.exe, fallback win64/aces.exe, fallback root aces.exe
+    let gaijin_root = dir.path().join("GaijinWT");
+    fs::create_dir_all(gaijin_root.join("win64")).unwrap();
+    let gaijin_install = DetectedInstallation {
+        root: gaijin_root.clone(),
+        source: InstallSource::Gaijin,
+        version: None,
+        has_config_blk: true,
+        has_aces_exe: true,
+        has_content_dir: true,
+    };
+    // Neither exists yet -> falls back to <WT_ROOT>/win64/aces.exe
+    assert_eq!(
+        build_launch_command(&gaijin_install),
+        LaunchTarget::Executable {
+            program: gaijin_root.join("win64").join("aces.exe"),
+            args: Vec::new(),
+            working_dir: gaijin_root.clone(),
+        }
+    );
+    // Only root aces.exe exists -> picks root aces.exe
+    fs::write(gaijin_root.join("aces.exe"), b"MZ").unwrap();
+    assert_eq!(
+        build_launch_command(&gaijin_install),
+        LaunchTarget::Executable {
+            program: gaijin_root.join("aces.exe"),
+            args: Vec::new(),
+            working_dir: gaijin_root.clone(),
+        }
+    );
+    // win64/aces.exe takes precedence over root aces.exe
+    fs::write(gaijin_root.join("win64").join("aces.exe"), b"MZ").unwrap();
+    assert_eq!(
+        build_launch_command(&gaijin_install),
+        LaunchTarget::Executable {
+            program: gaijin_root.join("win64").join("aces.exe"),
+            args: Vec::new(),
+            working_dir: gaijin_root.clone(),
+        }
+    );
+    // launcher.exe takes highest precedence for Gaijin & Manual
+    fs::write(gaijin_root.join("launcher.exe"), b"MZ").unwrap();
+    assert_eq!(
+        build_launch_command(&gaijin_install),
+        LaunchTarget::Executable {
+            program: gaijin_root.join("launcher.exe"),
+            args: Vec::new(),
+            working_dir: gaijin_root.clone(),
+        }
+    );
+    let manual_install = DetectedInstallation {
+        source: InstallSource::Manual,
+        ..gaijin_install
+    };
+    assert_eq!(
+        build_launch_command(&manual_install),
+        LaunchTarget::Executable {
+            program: gaijin_root.join("launcher.exe"),
+            args: Vec::new(),
+            working_dir: gaijin_root,
+        }
+    );
+
+    // 4. launch_target rejects missing executable and unsupported URI schemes
+    let missing_exe = LaunchTarget::Executable {
+        program: dir.path().join("does_not_exist.exe"),
+        args: Vec::new(),
+        working_dir: dir.path().to_path_buf(),
+    };
+    assert!(matches!(
+        launch_target(&missing_exe),
+        Err(GameError::LaunchFailed { .. })
+    ));
+
+    let bad_uri = LaunchTarget::Uri {
+        uri: "javascript:alert(1)".to_owned(),
+    };
+    assert!(matches!(
+        launch_target(&bad_uri),
+        Err(GameError::LaunchFailed { .. })
+    ));
+}

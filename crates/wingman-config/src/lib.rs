@@ -9,6 +9,7 @@ pub mod atomic;
 pub mod error;
 pub mod ledger;
 pub mod library;
+pub mod maintenance;
 pub mod paths;
 pub mod playset;
 pub mod settings;
@@ -23,6 +24,13 @@ pub use library::{
     HangarRecord, LIBRARY_SCHEMA_VERSION, LibraryLookup, LocModRecord, LocParadigm, MissionRecord,
     ModKind, ModLibrary, SightRecord, SightScope, SkinRecord, SoundDomainTag, SoundModRecord,
     normalize_mod_tags, normalize_source_url,
+};
+pub use maintenance::{
+    BackupExportOptions, BackupExportReport, BackupImportOptions, BackupImportReport,
+    DiagnosticsInfo, REDACTED_TOKEN, compute_file_sha256, export_config_backup_zip,
+    export_config_backup_zip_with_options, export_diagnostics_zip, import_config_backup_zip,
+    import_config_backup_zip_with_options, parse_sha256sums, redact_sensitive_text,
+    verify_file_sha256,
 };
 pub use paths::{
     DATA_DIR_ENV, DEBUG_DATA_DIR_NAME, DEFAULT_DATA_DIR_NAME, DataPaths, backups_dir_for,

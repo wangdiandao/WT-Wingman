@@ -51,6 +51,18 @@ pub enum ConfigError {
     /// Rejected an invalid mod source URL (must be `http://` or `https://`).
     #[error("invalid source URL '{0}': only http:// or https:// URLs are allowed")]
     InvalidSourceUrl(String),
+
+    /// ZIP archive read/write error.
+    #[error("ZIP archive error at {path}: {message}")]
+    Zip { path: PathBuf, message: String },
+
+    /// Rejected an unsafe archive entry (Zip-Slip traversal, absolute path, or drive prefix).
+    #[error("unsafe archive entry '{0}': path traversal or absolute paths are forbidden")]
+    UnsafeArchiveEntry(String),
+
+    /// Backup archive contents failed validation.
+    #[error("invalid backup archive at {path}: {reason}")]
+    InvalidBackupArchive { path: PathBuf, reason: String },
 }
 
 impl ConfigError {
