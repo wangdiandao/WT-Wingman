@@ -2188,10 +2188,11 @@ fn coordinator_two_stage_scan_commit_and_empty_legacy_adopt_skips_save() {
 
     // Stage 1: read-only scan across all surfaces
     let scan = core.scan_local_surfaces(None).unwrap();
+    let scanned_root = scan.game_dir.as_deref().unwrap_or(&wt_root);
     let selected: Vec<String> = scan
         .candidates
         .iter()
-        .filter(|c| c.selected_by_default && c.source_path.starts_with(&wt_root))
+        .filter(|c| c.selected_by_default && c.source_path.starts_with(scanned_root))
         .map(|c| c.id.clone())
         .collect();
     assert_eq!(selected.len(), 5); // 2 Skins (player_private_skin + MyLocalSkin) + 1 Sound + 1 Mission + 1 Loc
