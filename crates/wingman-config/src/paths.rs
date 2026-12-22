@@ -184,6 +184,11 @@ impl DataPaths {
         self.root.join("backups")
     }
 
+    /// Logs directory (`<root>/logs`).
+    pub fn logs_dir(&self) -> PathBuf {
+        self.root.join("logs")
+    }
+
     /// Managed preview images directory (`<root>/previews`), strictly outside `<WT_ROOT>`.
     pub fn previews_dir(&self) -> PathBuf {
         self.root.join("previews")
