@@ -10,12 +10,14 @@ pub mod compiler;
 pub mod csv;
 pub mod detect;
 pub mod error;
+pub mod export;
 pub mod overlay;
+pub mod validate;
 pub mod workspace;
 
 pub use blk::{
-    LocalizationBlk, OFFICIAL_LANG_CSV_FILES, is_official_lang_csv_name, mount_overlay_entries,
-    normalize_blk_lang_entry, strip_lang_prefix, unmount_overlay_entries,
+    LocBlkDiagnostics, LocalizationBlk, OFFICIAL_LANG_CSV_FILES, is_official_lang_csv_name,
+    mount_overlay_entries, normalize_blk_lang_entry, strip_lang_prefix, unmount_overlay_entries,
     validate_lang_relative_entry,
 };
 pub use compiler::{
@@ -30,19 +32,24 @@ pub use detect::{
     infer_target_csv_domain, inspect_loc_directory, is_mission_or_testdrive_csv,
 };
 pub use error::LocError;
+pub use export::{LocExportReport, export_workspace_as_paradigm_a_dir};
 pub use overlay::{
     CsvDiffResult, LocOverlay, ModularCsvFile, OVERLAY_SCHEMA_VERSION, diff_csv_tables,
     extract_modular_overlay, extract_pack_json_overlay, extract_table_entries,
     import_csv_as_overlay,
 };
+pub use validate::{
+    LocValidationIssue, LocValidationKind, LocValidationSeverity, extract_color_tags,
+    validate_loc_entry,
+};
 pub use workspace::{
-    LocBaseCatalog, LocBaseFile, LocDiffApplyItem, LocDiffEntry, LocDiffFileStat, LocDiffKind,
-    LocDiffPlan, LocOverrideEntry, LocQueryParams, LocQueryScope, LocRowHandle, LocRowRef,
-    LocRowView, LocSourceKind, LocSourceRecord, LocSourceSummary, LocWorkspace, MANUAL_SOURCE_ID,
-    WORKSPACE_SCHEMA_VERSION, apply_diff_items_to_workspace, compute_pack_diff,
-    detect_missing_placeholders, extract_detected_pack_patches, fuzzy_match_score,
-    has_special_loc_chars, is_kill_message_key, make_diff_entry_id, materialize_row_handle,
-    query_workspace_handles, query_workspace_rows,
+    LocBaseCatalog, LocBaseFile, LocBaseFingerprint, LocDiffApplyItem, LocDiffEntry,
+    LocDiffFileStat, LocDiffKind, LocDiffPlan, LocOverrideEntry, LocQueryParams, LocQueryScope,
+    LocRowHandle, LocRowRef, LocRowView, LocSourceKind, LocSourceRecord, LocSourceSummary,
+    LocWorkspace, MANUAL_SOURCE_ID, WORKSPACE_SCHEMA_VERSION, apply_diff_items_to_workspace,
+    compute_pack_diff, detect_missing_placeholders, extract_detected_pack_patches,
+    fuzzy_match_score, has_special_loc_chars, is_base_stale, is_kill_message_key,
+    make_diff_entry_id, materialize_row_handle, query_workspace_handles, query_workspace_rows,
 };
 
 #[cfg(test)]
