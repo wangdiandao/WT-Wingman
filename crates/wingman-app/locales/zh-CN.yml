@@ -185,6 +185,11 @@ manage:
   skin_detail:
     title: "涂装详情"
     deploy_folder_label: "游戏内目录名"
+    deploy_folder_edit: "修改游戏内目录名"
+    deploy_folder_save_btn: "保存"
+    deploy_folder_cancel: "取消"
+    deploy_folder_saved_toast: "已更新游戏内目录名：UserSkins/%{folder}"
+    deploy_folder_non_ascii_warning: "目录名含非 ASCII 字符，游戏内可能无法识别或显示异常"
     vehicles_title: "适用载具"
     dds_title: "贴图规格"
     tga_count: "%{count} 个 TGA"

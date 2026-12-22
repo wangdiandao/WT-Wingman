@@ -185,6 +185,11 @@ manage:
   skin_detail:
     title: "Skin Details"
     deploy_folder_label: "In-game Folder"
+    deploy_folder_edit: "Edit in-game folder"
+    deploy_folder_save_btn: "Save"
+    deploy_folder_cancel: "Cancel"
+    deploy_folder_saved_toast: "Updated in-game folder: UserSkins/%{folder}"
+    deploy_folder_non_ascii_warning: "Non-ASCII folder names may fail to load or display incorrectly in-game"
     vehicles_title: "Vehicles"
     dds_title: "Texture Specs"
     tga_count: "%{count} TGA"
