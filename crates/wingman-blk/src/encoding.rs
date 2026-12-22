@@ -6,8 +6,9 @@ use crate::error::BlkError;
 const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
 const MAGIC_BBF: &[u8] = b"\x00BBF";
 const MAGIC_BBZ: &[u8] = b"\x00BBz";
+const MAGIC_ZSTD: &[u8] = b"\x28\xB5\x2F\xFD";
 
-/// Character encoding detected when decoding a text `.blk` file.
+/// Character encoding detected when decoding a `.blk` file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TextEncoding {
     /// Plain UTF-8 without BOM.
@@ -16,6 +17,8 @@ pub enum TextEncoding {
     Utf8Bom,
     /// GB18030 fallback (commonly encountered in Chinese community sights).
     Gb18030,
+    /// Decoded directly from a binary `.blk` container.
+    Binary(BinaryBlkFormat),
 }
 
 /// Binary `.blk` format signature or binary heuristic match.
@@ -25,6 +28,12 @@ pub enum BinaryBlkFormat {
     Bbf,
     /// Compiled compressed Dagor binary BLK (`\x00BBz`).
     Bbz,
+    /// Dagor modern Fat binary BLK (`0x01` raw or `0x02` zstd-framed).
+    Fat,
+    /// Dagor modern Slim binary BLK (`0x03` raw, `0x04` zstd-framed, or `0x05` zstd+dict).
+    Slim,
+    /// Raw Zstandard-framed binary BLK (`0x28 0xB5 0x2F 0xFD`).
+    Zstd,
     /// Contains raw NUL (`0x00`) bytes.
     NulBytes,
     /// High ratio (> 2%) of non-whitespace ASCII control bytes.
@@ -48,6 +57,23 @@ pub fn detect_binary_blk(bytes: &[u8]) -> Option<BinaryBlkFormat> {
     }
     if bytes.starts_with(MAGIC_BBZ) {
         return Some(BinaryBlkFormat::Bbz);
+    }
+    if bytes.starts_with(MAGIC_ZSTD) {
+        return Some(BinaryBlkFormat::Zstd);
+    }
+    if let Some(&first) = bytes.first() {
+        if first == 0x02 && bytes.len() >= 5 && &bytes[1..5] == MAGIC_ZSTD {
+            return Some(BinaryBlkFormat::Fat);
+        }
+        if matches!(first, 0x04 | 0x05) && bytes.len() >= 5 && &bytes[1..5] == MAGIC_ZSTD {
+            return Some(BinaryBlkFormat::Slim);
+        }
+        if first == 0x01 && bytes.len() >= 2 {
+            return Some(BinaryBlkFormat::Fat);
+        }
+        if first == 0x03 && bytes.len() >= 2 {
+            return Some(BinaryBlkFormat::Slim);
+        }
     }
     if bytes.contains(&0) {
         return Some(BinaryBlkFormat::NulBytes);

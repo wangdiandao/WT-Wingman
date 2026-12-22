@@ -169,6 +169,233 @@ pub fn patch_root_string(source: &str, key: &str, value: &str) -> Result<String,
     Ok(out)
 }
 
+/// Losslessly patches a top-level floating-point property (`key:r=...`).
+pub fn patch_root_f32(source: &str, key: &str, value: f32) -> Result<String, BlkError> {
+    if key.trim().is_empty() {
+        return Err(BlkError::InvalidPatchTarget(
+            "key must be non-empty".to_owned(),
+        ));
+    }
+    if !value.is_finite() {
+        return Err(BlkError::InvalidPatchTarget(format!(
+            "non-finite f32 value for key '{key}'"
+        )));
+    }
+
+    let doc = parse_blk(source)?;
+    let literal = format_blk_f32(value);
+    let eol = detect_eol(source);
+
+    let edits: Vec<(Span, String)> = doc
+        .all_properties_ci(key)
+        .map(|prop| (prop.value_span, literal.clone()))
+        .collect();
+    if !edits.is_empty() {
+        return Ok(apply_span_replacements(source, edits));
+    }
+
+    let mut out = source.to_owned();
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push_str(eol);
+    }
+    out.push_str(key);
+    out.push_str(":r=");
+    out.push_str(&literal);
+    out.push_str(eol);
+    Ok(out)
+}
+
+/// Losslessly patches a top-level RGBA color property (`key:c=r, g, b, a`).
+pub fn patch_root_color(source: &str, key: &str, rgba: [u8; 4]) -> Result<String, BlkError> {
+    if key.trim().is_empty() {
+        return Err(BlkError::InvalidPatchTarget(
+            "key must be non-empty".to_owned(),
+        ));
+    }
+
+    let doc = parse_blk(source)?;
+    let literal = format!("{}, {}, {}, {}", rgba[0], rgba[1], rgba[2], rgba[3]);
+    let eol = detect_eol(source);
+
+    let edits: Vec<(Span, String)> = doc
+        .all_properties_ci(key)
+        .map(|prop| (prop.value_span, literal.clone()))
+        .collect();
+    if !edits.is_empty() {
+        return Ok(apply_span_replacements(source, edits));
+    }
+
+    let mut out = source.to_owned();
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push_str(eol);
+    }
+    out.push_str(key);
+    out.push_str(":c=");
+    out.push_str(&literal);
+    out.push_str(eol);
+    Ok(out)
+}
+
+/// Losslessly patches a top-level boolean property (`key:b=yes/no`).
+pub fn patch_root_bool(source: &str, key: &str, value: bool) -> Result<String, BlkError> {
+    if key.trim().is_empty() {
+        return Err(BlkError::InvalidPatchTarget(
+            "key must be non-empty".to_owned(),
+        ));
+    }
+
+    let doc = parse_blk(source)?;
+    let literal = if value { "yes" } else { "no" };
+    let eol = detect_eol(source);
+
+    let edits: Vec<(Span, String)> = doc
+        .all_properties_ci(key)
+        .map(|prop| (prop.value_span, literal.to_owned()))
+        .collect();
+    if !edits.is_empty() {
+        return Ok(apply_span_replacements(source, edits));
+    }
+
+    let mut out = source.to_owned();
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push_str(eol);
+    }
+    out.push_str(key);
+    out.push_str(":b=");
+    out.push_str(literal);
+    out.push_str(eol);
+    Ok(out)
+}
+
+/// Optional parameters to losslessly patch in a War Thunder UserSight `.blk`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SightParamPatch {
+    /// `fontSizeMult:r=...`
+    pub font_size_mult: Option<f32>,
+    /// `lineSizeMult:r=...`
+    pub line_size_mult: Option<f32>,
+    /// `crosshairColor:c=r, g, b, a`
+    pub crosshair_color: Option<[u8; 4]>,
+    /// `crosshairLightColor:c=r, g, b, a`
+    pub crosshair_light_color: Option<[u8; 4]>,
+    /// `drawCentralLineVert:b=yes/no`
+    pub draw_central_line_vert: Option<bool>,
+    /// `drawCentralLineHorz:b=yes/no`
+    pub draw_central_line_horz: Option<bool>,
+    /// `drawSightMask:b=yes/no`
+    pub draw_sight_mask: Option<bool>,
+}
+
+/// Losslessly patches one or more visual parameters in a War Thunder UserSight `.blk`.
+pub fn patch_sight_params(source: &str, patch: &SightParamPatch) -> Result<String, BlkError> {
+    let mut current = source.to_owned();
+    let mut touched = false;
+    if let Some(v) = patch.font_size_mult {
+        current = patch_root_f32(&current, "fontSizeMult", v)?;
+        touched = true;
+    }
+    if let Some(v) = patch.line_size_mult {
+        current = patch_root_f32(&current, "lineSizeMult", v)?;
+        touched = true;
+    }
+    if let Some(c) = patch.crosshair_color {
+        current = patch_root_color(&current, "crosshairColor", c)?;
+        touched = true;
+    }
+    if let Some(c) = patch.crosshair_light_color {
+        current = patch_root_color(&current, "crosshairLightColor", c)?;
+        touched = true;
+    }
+    if let Some(b) = patch.draw_central_line_vert {
+        current = patch_root_bool(&current, "drawCentralLineVert", b)?;
+        touched = true;
+    }
+    if let Some(b) = patch.draw_central_line_horz {
+        current = patch_root_bool(&current, "drawCentralLineHorz", b)?;
+        touched = true;
+    }
+    if let Some(b) = patch.draw_sight_mask {
+        current = patch_root_bool(&current, "drawSightMask", b)?;
+        touched = true;
+    }
+    if !touched {
+        let _ = parse_blk(&current)?;
+    }
+    Ok(current)
+}
+
+/// Optional parameters to losslessly patch in a War Thunder custom hangar `.blk`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct HangarParamPatch {
+    /// `dof_near_amount:r=...`
+    pub dof_near_amount: Option<f32>,
+    /// `dof_far_amount:r=...`
+    pub dof_far_amount: Option<f32>,
+    /// `env:t="..."`
+    pub env: Option<String>,
+    /// `weather:t="..."`
+    pub weather: Option<String>,
+}
+
+/// Losslessly patches one or more parameters in a War Thunder custom hangar `.blk`.
+pub fn patch_hangar_params(source: &str, patch: &HangarParamPatch) -> Result<String, BlkError> {
+    let mut current = source.to_owned();
+    let mut touched = false;
+    if let Some(v) = patch.dof_near_amount {
+        current = patch_root_f32(&current, "dof_near_amount", v)?;
+        touched = true;
+    }
+    if let Some(v) = patch.dof_far_amount {
+        current = patch_root_f32(&current, "dof_far_amount", v)?;
+        touched = true;
+    }
+    if let Some(ref env) = patch.env {
+        current = patch_root_string(&current, "env", env)?;
+        touched = true;
+    }
+    if let Some(ref weather) = patch.weather {
+        current = patch_root_string(&current, "weather", weather)?;
+        touched = true;
+    }
+    if !touched {
+        let _ = parse_blk(&current)?;
+    }
+    Ok(current)
+}
+
+/// Losslessly replaces the player unit's `unit_class:t="..."` in a War Thunder mission `.blk`.
+///
+/// Resolves the player unit via `mission_settings { player { wing:t="..." } }` (including `squad`
+/// indirection) or falls back to a unit block in `units { ... }` whose `name` contains `"player"`.
+pub fn patch_mission_player_unit(source: &str, new_unit_class: &str) -> Result<String, BlkError> {
+    let trimmed = new_unit_class.trim();
+    if trimmed.is_empty() {
+        return Err(BlkError::InvalidPatchTarget(
+            "new_unit_class must be non-empty".to_owned(),
+        ));
+    }
+
+    let doc = parse_blk(source)?;
+    let player_units = crate::classifier::find_player_unit_blocks(&doc);
+    let escaped = escape_blk_string(trimmed);
+    let literal = format!("\"{escaped}\"");
+
+    let mut edits: Vec<(Span, String)> = Vec::new();
+    for unit in player_units {
+        for prop in unit.all_properties_ci("unit_class") {
+            edits.push((prop.value_span, literal.clone()));
+        }
+    }
+
+    if edits.is_empty() {
+        return Err(BlkError::InvalidPatchTarget(
+            "no player unit with unit_class found in mission".to_owned(),
+        ));
+    }
+
+    Ok(apply_span_replacements(source, edits))
+}
+
 /// Reads a top-level string property (for example `hangarBlk:t="..."`) from `.blk` source text.
 pub fn read_root_string(source: &str, key: &str) -> Result<Option<String>, BlkError> {
     if key.trim().is_empty() {
@@ -380,6 +607,15 @@ fn normalize_lang_entry(raw: &str) -> String {
 
 fn escape_blk_string(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn format_blk_f32(value: f32) -> String {
+    let normalized = if value == 0.0 { 0.0 } else { value };
+    if normalized.fract() == 0.0 {
+        format!("{normalized:.1}")
+    } else {
+        format!("{normalized}")
+    }
 }
 
 fn detect_eol(source: &str) -> &'static str {

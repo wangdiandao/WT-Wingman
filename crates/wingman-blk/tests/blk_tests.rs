@@ -2,11 +2,14 @@ use std::path::Path;
 use std::time::Instant;
 
 use wingman_blk::{
-    BinaryBlkFormat, BlkError, BlkKind, STANDARD_GROUND_MATCH_EXP_CLASSES, TextEncoding,
-    classify_blk_bytes, decode_blk_bytes, detect_binary_blk, ensure_sight_match_exp_class,
-    extract_vehicle_id_from_skin_filename, parse_blk, parse_blk_bytes, parse_sight_geometry,
-    parse_sight_geometry_from_bytes, patch_config_blk, patch_debug_test_localization,
-    patch_hangar_blk, patch_localization_blk_tables, patch_root_string, patch_skin_texture_targets,
+    BinaryBlkFormat, BlkError, BlkKind, BlkValue, HangarParamPatch,
+    STANDARD_GROUND_MATCH_EXP_CLASSES, SightColor, SightParamPatch, TextEncoding,
+    classify_blk_bytes, decode_binary_blk_with_namemap, decode_blk_bytes, detect_binary_blk,
+    ensure_sight_match_exp_class, extract_vehicle_id_from_skin_filename, parse_blk,
+    parse_blk_bytes, parse_sight_geometry, parse_sight_geometry_from_bytes, patch_config_blk,
+    patch_debug_test_localization, patch_hangar_blk, patch_hangar_params,
+    patch_localization_blk_tables, patch_mission_player_unit, patch_root_bool, patch_root_color,
+    patch_root_f32, patch_root_string, patch_sight_params, patch_skin_texture_targets,
     patch_sound_enable_mod, read_config_switches, read_root_string, remove_root_key,
 };
 
@@ -659,4 +662,580 @@ fn patch_skin_texture_targets_rewrites_mismatched_extensions_losslessly() {
     assert!(patched.starts_with("// Skin manifest\r\n"));
     assert!(patched.contains("to:t=\"j_35_c.dds\""));
     assert!(patched.contains("to:t=\"j_35_n.dds\""));
+}
+
+#[test]
+fn patches_root_f32_color_bool_sight_and_hangar_params_losslessly() {
+    let sight_src = concat!(
+        "// Custom sight header\r\n",
+        "thousandth:t=\"ussr\"\r\n",
+        "fontSizeMult:r = 1.0 // keep comment\r\n",
+        "crosshairColor:c = 0, 0, 0, 255\r\n",
+        "drawCentralLineVert:b = yes\r\n",
+    );
+
+    let patched_f32 = patch_root_f32(sight_src, "fontSizeMult", 1.25).unwrap();
+    assert!(patched_f32.contains("fontSizeMult:r = 1.25 // keep comment\r\n"));
+
+    let patched_color = patch_root_color(&patched_f32, "crosshairColor", [31, 239, 31, 255]).unwrap();
+    assert!(patched_color.contains("crosshairColor:c = 31, 239, 31, 255\r\n"));
+
+    let patched_bool = patch_root_bool(&patched_color, "drawCentralLineVert", false).unwrap();
+    assert!(patched_bool.contains("drawCentralLineVert:b = no\r\n"));
+
+    // Invalid inputs rejected cleanly.
+    assert!(patch_root_f32(sight_src, "", 1.0).is_err());
+    assert!(patch_root_f32(sight_src, "fontSizeMult", f32::NAN).is_err());
+    assert!(patch_root_color(sight_src, " ", [0, 0, 0, 0]).is_err());
+    assert!(patch_root_bool(sight_src, "", true).is_err());
+
+    let sight_patch = SightParamPatch {
+        font_size_mult: Some(1.5),
+        line_size_mult: Some(2.0),
+        crosshair_color: Some([10, 200, 30, 255]),
+        crosshair_light_color: Some([255, 64, 64, 255]),
+        draw_central_line_vert: Some(false),
+        draw_central_line_horz: Some(true),
+        draw_sight_mask: Some(true),
+    };
+    let patched_sight = patch_sight_params(sight_src, &sight_patch).unwrap();
+    assert!(patched_sight.starts_with("// Custom sight header\r\n"));
+    assert!(patched_sight.contains("// keep comment\r\n"));
+    let geom = parse_sight_geometry(&parse_blk(&patched_sight).unwrap());
+    assert_eq!(geom.font_size_mult, 1.5);
+    assert_eq!(geom.line_size_mult, 2.0);
+    assert_eq!(
+        geom.crosshair_color,
+        Some(SightColor {
+            r: 10,
+            g: 200,
+            b: 30,
+            a: 255
+        })
+    );
+    assert_eq!(
+        geom.crosshair_light_color,
+        Some(SightColor {
+            r: 255,
+            g: 64,
+            b: 64,
+            a: 255
+        })
+    );
+    assert!(!geom.draw_central_line_vert);
+    assert!(geom.draw_central_line_horz);
+    assert!(geom.draw_sight_mask);
+
+    let hangar_src = concat!(
+        "// Hangar config\n",
+        "hangarMission:t=\"hangar_mission.blk\"\n",
+        "dof_near_amount:r=0.2\n",
+        "env:t=\"Day\"\n",
+    );
+    let hangar_patch = HangarParamPatch {
+        dof_near_amount: Some(0.0),
+        dof_far_amount: Some(0.35),
+        env: Some("Night".to_owned()),
+        weather: Some("clear".to_owned()),
+    };
+    let patched_hangar = patch_hangar_params(hangar_src, &hangar_patch).unwrap();
+    assert!(patched_hangar.starts_with("// Hangar config\n"));
+    let hdoc = parse_blk(&patched_hangar).unwrap();
+    assert_eq!(
+        hdoc.get_property("dof_near_amount")
+            .and_then(|p| p.value.as_f64()),
+        Some(0.0)
+    );
+    assert_eq!(
+        hdoc.get_property("dof_far_amount")
+            .and_then(|p| p.value.as_f64()),
+        Some(0.35)
+    );
+    assert_eq!(
+        hdoc.get_property("env").and_then(|p| p.value.as_str()),
+        Some("Night")
+    );
+    assert_eq!(
+        hdoc.get_property("weather").and_then(|p| p.value.as_str()),
+        Some("clear")
+    );
+}
+
+#[test]
+fn patches_mission_player_unit_and_extracts_mission_metadata() {
+    let mission_src = concat!(
+        "// Custom mission\r\n",
+        "selected_tag:t=\"\"\r\n",
+        "imports{\r\n",
+        "  import_record{\r\n",
+        "    file:t=\"gameData/missions/templates/base_template.blk\"\r\n",
+        "  }\r\n",
+        "  import_record{\r\n",
+        "    file:t=\"gameData/missions/templates/units_extra.blk\"\r\n",
+        "  }\r\n",
+        "}\r\n",
+        "mission_settings{\r\n",
+        "  player{\r\n",
+        "    army:i=1\r\n",
+        "    wing:t=\"player_squad\"\r\n",
+        "  }\r\n",
+        "  mission{\r\n",
+        "    type:t=\"singleMission\"\r\n",
+        "    level:t=\"levels/avg_berlin.bin\"\r\n",
+        "    locName:t=\"missions/berlin_custom\"\r\n",
+        "  }\r\n",
+        "}\r\n",
+        "units{\r\n",
+        "  squad{\r\n",
+        "    name:t=\"player_squad\"\r\n",
+        "    member:t=\"armada_01\"\r\n",
+        "  }\r\n",
+        "  armada{\r\n",
+        "    name:t=\"armada_01\"\r\n",
+        "    unit_class:t=\"bf-109f-4\" // player aircraft\r\n",
+        "  }\r\n",
+        "  armada{\r\n",
+        "    name:t=\"enemy_01\"\r\n",
+        "    unit_class:t=\"spitfire_mk5b\"\r\n",
+        "  }\r\n",
+        "}\r\n",
+        "triggers{}\r\n",
+    );
+
+    match classify_blk_bytes(mission_src.as_bytes(), Some("berlin_custom.blk")) {
+        BlkKind::Mission(info) => {
+            assert_eq!(info.mission_type.as_deref(), Some("singleMission"));
+            assert_eq!(info.level.as_deref(), Some("levels/avg_berlin.bin"));
+            assert_eq!(info.loc_name.as_deref(), Some("missions/berlin_custom"));
+            assert_eq!(info.player_unit_class.as_deref(), Some("bf-109f-4"));
+            assert_eq!(
+                info.imports,
+                vec![
+                    "gameData/missions/templates/base_template.blk",
+                    "gameData/missions/templates/units_extra.blk",
+                ]
+            );
+            assert!(info.has_triggers);
+            assert!(info.has_units);
+        }
+        other => panic!("expected Mission, got {other:?}"),
+    }
+
+    let patched = patch_mission_player_unit(mission_src, "f-16c_block_50").unwrap();
+    assert!(patched.starts_with("// Custom mission\r\n"));
+    assert!(patched.contains("unit_class:t=\"f-16c_block_50\" // player aircraft\r\n"));
+    assert!(patched.contains("unit_class:t=\"spitfire_mk5b\"\r\n"));
+
+    match classify_blk_bytes(patched.as_bytes(), Some("berlin_custom.blk")) {
+        BlkKind::Mission(info) => {
+            assert_eq!(info.player_unit_class.as_deref(), Some("f-16c_block_50"));
+        }
+        other => panic!("expected Mission after patch, got {other:?}"),
+    }
+
+    assert!(patch_mission_player_unit(mission_src, "  ").is_err());
+    assert!(patch_mission_player_unit("mission_settings{}\nunits{}\n", "f-16c").is_err());
+}
+
+#[test]
+fn skin_set_tex_param_and_vehicle_id_fallback_from_texture_prefix() {
+    let skin_blk = r#"
+name:t="user"
+
+replace_tex{
+  from:t="ussr_camo_green*"
+  to:t="custom_camo.dds"
+}
+
+replace_tex{
+  from:t="ussr_t_80bvm_body_c*"
+  to:t="t80_body.dds"
+}
+
+set_tex{
+  from:t="ussr_t_80bvm_turret_n*"
+  to:t="t80_turret_n.dds"
+  param:t="tex_normal"
+}
+"#;
+
+    // Generic filename ("custom.blk") or CJK filename or None falls back to texture prefix.
+    for file_name in [Some("custom.blk"), Some("我的涂装.blk"), None] {
+        match classify_blk_bytes(skin_blk.as_bytes(), file_name) {
+            BlkKind::Skin(info) => {
+                assert_eq!(info.vehicle_id.as_deref(), Some("ussr_t_80bvm"));
+                assert_eq!(info.replacements.len(), 3);
+                assert_eq!(info.replacements[0].param, None);
+                assert_eq!(info.replacements[2].param.as_deref(), Some("tex_normal"));
+                assert!(info.replacements[2].is_set_tex);
+            }
+            other => panic!("expected Skin for {file_name:?}, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn parses_extended_sight_ballistics_rangefinder_and_radial_geometry() {
+    let sight_src = r#"
+thousandth:t = "nato"
+crosshairHorVertSize:p2 = 3.0, 2.0
+crosshairDistHorSizeMain:p2 = 0.03, 0.02
+crosshairDistHorSizeAdditional:p2 = 0.005, 0.003
+distanceCorrectionPos:p2 = -0.25, -0.05
+
+rangefinderHorizontalOffset:r = 5.0
+rangefinderVerticalOffset:r = -3.5
+rangefinderProgressBarColor1:c = 0, 255, 0, 200
+rangefinderProgressBarColor2:c = 255, 0, 0, 200
+rangefinderTextScale:r = 0.85
+rangefinderUseThousandth:b = yes
+rangefinderIgnoreZeroDistance:b = yes
+rangefinderDetectAllyOffset:p2 = 4.0, -0.05
+rangefinderDetectAllyTextScale:r = 0.75
+
+ballistics {
+  bullet {
+    bulletType:t = "apds_fs_tungsten_l10_l15_tank"
+    bulletType:t = "apds_fs_long_tank"
+    speed:r = 1750.0
+    mass:r = 4.3
+    caliber:r = 0.125
+    triggerGroup:t = "primary"
+    crosshair_distances {
+      distance:p3 = 400, 4, 0.02
+      distance:p2 = 800, 8
+    }
+  }
+}
+
+drawLines {
+  line {
+    line:p4 = 0, -5, 0, -10
+    thousandth:b = yes
+    move:b = yes
+    radial:b = yes
+    moveRadial:b = yes
+    radialCenter:p2 = 0.5, -0.5
+    radialAngle:r = 45.0
+  }
+}
+
+drawQuads {
+  quad {
+    tl:p2 = -1, 1
+    tr:p2 = 1, 1
+    br:p2 = 1, -1
+    bl:p2 = -1, -1
+    radial:b = yes
+    move_radial:b = no
+    center:p2 = 0.0, 2.0
+    radial_angle:r = -30.0
+  }
+}
+"#;
+
+    let geom = parse_sight_geometry_from_bytes(sight_src.as_bytes()).unwrap();
+    assert_eq!(geom.crosshair_dist_hor_size_main, Some([0.03, 0.02]));
+    assert_eq!(
+        geom.crosshair_dist_hor_size_additional,
+        Some([0.005, 0.003])
+    );
+    assert_eq!(geom.distance_correction_pos, Some([-0.25, -0.05]));
+
+    let rf = geom.rangefinder.as_ref().expect("rangefinder config");
+    assert_eq!(rf.horizontal_offset, Some(5.0));
+    assert_eq!(rf.vertical_offset, Some(-3.5));
+    assert_eq!(
+        rf.progress_bar_color1,
+        Some(SightColor {
+            r: 0,
+            g: 255,
+            b: 0,
+            a: 200
+        })
+    );
+    assert_eq!(
+        rf.progress_bar_color2,
+        Some(SightColor {
+            r: 255,
+            g: 0,
+            b: 0,
+            a: 200
+        })
+    );
+    assert_eq!(rf.text_scale, Some(0.85));
+    assert_eq!(rf.use_thousandth, Some(true));
+    assert_eq!(rf.ignore_zero_distance, Some(true));
+    assert_eq!(rf.detect_ally_offset, Some([4.0, -0.05]));
+    assert_eq!(rf.detect_ally_scale, Some(0.75));
+
+    assert_eq!(geom.ballistics.len(), 1);
+    let b = &geom.ballistics[0];
+    assert_eq!(
+        b.bullet_types,
+        vec!["apds_fs_tungsten_l10_l15_tank", "apds_fs_long_tank"]
+    );
+    assert_eq!(b.speed, Some(1750.0));
+    assert_eq!(b.mass, Some(4.3));
+    assert_eq!(b.caliber, Some(0.125));
+    assert_eq!(b.trigger_group.as_deref(), Some("primary"));
+    assert_eq!(b.distances.len(), 2);
+    assert_eq!(b.distances[0].distance, 400.0);
+    assert_eq!(b.distances[0].label, Some(4.0));
+    assert_eq!(b.distances[0].width_override, Some(0.02));
+
+    assert_eq!(geom.lines.len(), 1);
+    assert!(geom.lines[0].radial);
+    assert!(geom.lines[0].move_radial);
+    assert_eq!(geom.lines[0].center, Some([0.5, -0.5]));
+    assert_eq!(geom.lines[0].radial_angle, Some(45.0));
+
+    assert_eq!(geom.quads.len(), 1);
+    assert!(geom.quads[0].radial);
+    assert!(!geom.quads[0].move_radial);
+    assert_eq!(geom.quads[0].center, Some([0.0, 2.0]));
+    assert_eq!(geom.quads[0].radial_angle, Some(-30.0));
+}
+
+fn write_uleb128(buf: &mut Vec<u8>, mut val: u32) {
+    loop {
+        let mut byte = (val & 0x7F) as u8;
+        val >>= 7;
+        if val != 0 {
+            byte |= 0x80;
+        }
+        buf.push(byte);
+        if val == 0 {
+            break;
+        }
+    }
+}
+
+fn wrap_zstd_raw_frame(payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&[0x28, 0xB5, 0x2F, 0xFD]); // Zstd magic
+    // Frame_Header_Descriptor: Single_Segment=1 (0x20), FCS_Flag=2 (4-byte FCS, 0x80) -> 0xA0
+    out.push(0xA0);
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    // Single Raw_Block (type=0), last_block=1
+    let hdr = 1u32 | ((payload.len() as u32) << 3);
+    out.push((hdr & 0xFF) as u8);
+    out.push(((hdr >> 8) & 0xFF) as u8);
+    out.push(((hdr >> 16) & 0xFF) as u8);
+    out.extend_from_slice(payload);
+    out
+}
+
+fn build_sample_modern_sight_payload(include_names: bool) -> (Vec<u8>, Vec<String>) {
+    let names = vec![
+        "thousandth".to_owned(),      // 0
+        "crosshairColor".to_owned(),  // 1
+        "fontSizeMult".to_owned(),    // 2
+        "drawLines".to_owned(),       // 3
+        "line".to_owned(),            // 4
+        "move".to_owned(),            // 5
+        "ussr".to_owned(),            // 6
+    ];
+
+    let mut payload = Vec::new();
+    if include_names {
+        write_uleb128(&mut payload, names.len() as u32);
+        let mut name_bytes = Vec::new();
+        for n in &names {
+            name_bytes.extend_from_slice(n.as_bytes());
+            name_bytes.push(0);
+        }
+        write_uleb128(&mut payload, name_bytes.len() as u32);
+        payload.extend_from_slice(&name_bytes);
+    }
+
+    // Complex data: Point4 for line (16 bytes at offset 0)
+    let mut complex = Vec::new();
+    for v in [1.0f32, 2.0, 3.0, 4.0] {
+        complex.extend_from_slice(&v.to_le_bytes());
+    }
+
+    // 3 blocks: root (0), drawLines (1), line (2)
+    // 5 params: root has 3 (thousandth, crosshairColor, fontSizeMult), drawLines has 0, line has 2 (line:p4, move:b)
+    write_uleb128(&mut payload, 3); // blocks_count
+    write_uleb128(&mut payload, 5); // params_count
+    write_uleb128(&mut payload, complex.len() as u32);
+    payload.extend_from_slice(&complex);
+
+    // Param 0: thousandth:t = "ussr" (name_id=0, type=1 STRING, val = 0x8000_0000 | 6)
+    payload.extend_from_slice(&(1u32 << 24).to_le_bytes());
+    payload.extend_from_slice(&(0x8000_0000u32 | 6).to_le_bytes());
+
+    // Param 1: crosshairColor:c = RGBA(31, 239, 31, 255) -> E3DCOLOR BGRA [31, 239, 31, 255]
+    let e3d = u32::from_le_bytes([31, 239, 31, 255]);
+    payload.extend_from_slice(&(1u32 | (10u32 << 24)).to_le_bytes());
+    payload.extend_from_slice(&e3d.to_le_bytes());
+
+    // Param 2: fontSizeMult:r = 1.25 (name_id=2, type=3 REAL)
+    payload.extend_from_slice(&(2u32 | (3u32 << 24)).to_le_bytes());
+    payload.extend_from_slice(&1.25f32.to_bits().to_le_bytes());
+
+    // Param 3: line:p4 = 1,2,3,4 (name_id=4, type=6 POINT4, offset=0)
+    payload.extend_from_slice(&(4u32 | (6u32 << 24)).to_le_bytes());
+    payload.extend_from_slice(&0u32.to_le_bytes());
+
+    // Param 4: move:b = yes (name_id=5, type=9 BOOL, val=1)
+    payload.extend_from_slice(&(5u32 | (9u32 << 24)).to_le_bytes());
+    payload.extend_from_slice(&1u32.to_le_bytes());
+
+    // Block 0 (root): name_id=0, params=3, children=1, first_child=1
+    write_uleb128(&mut payload, 0);
+    write_uleb128(&mut payload, 3);
+    write_uleb128(&mut payload, 1);
+    write_uleb128(&mut payload, 1);
+
+    // Block 1 (drawLines): name_id=3+1=4, params=0, children=1, first_child=2
+    write_uleb128(&mut payload, 4);
+    write_uleb128(&mut payload, 0);
+    write_uleb128(&mut payload, 1);
+    write_uleb128(&mut payload, 2);
+
+    // Block 2 (line): name_id=4+1=5, params=2, children=0
+    write_uleb128(&mut payload, 5);
+    write_uleb128(&mut payload, 2);
+    write_uleb128(&mut payload, 0);
+
+    (payload, names)
+}
+
+#[test]
+fn decodes_binary_fat_slim_bbf3_and_zstd_blk_transparently() {
+    // 1. Fat (0x01) binary sight
+    let (fat_payload, names) = build_sample_modern_sight_payload(true);
+    let mut fat_bytes = vec![0x01];
+    fat_bytes.extend_from_slice(&fat_payload);
+
+    assert_eq!(detect_binary_blk(&fat_bytes), Some(BinaryBlkFormat::Fat));
+    let (doc, meta) = parse_blk_bytes(&fat_bytes).expect("parse Fat binary blk");
+    assert_eq!(meta.encoding, TextEncoding::Binary(BinaryBlkFormat::Fat));
+    assert_eq!(
+        doc.get_property("thousandth").and_then(|p| p.value.as_str()),
+        Some("ussr")
+    );
+    assert!(matches!(
+        classify_blk_bytes(&fat_bytes, Some("binary_sight.blk")),
+        BlkKind::Sight(ref info) if info.line_count == 1 && info.thousandth.as_deref() == Some("ussr")
+    ));
+    let geom = parse_sight_geometry_from_bytes(&fat_bytes).expect("sight geom from Fat binary");
+    assert_eq!(geom.thousandth_mode.as_deref(), Some("ussr"));
+    assert_eq!(geom.font_size_mult, 1.25);
+    assert_eq!(
+        geom.crosshair_color,
+        Some(SightColor {
+            r: 31,
+            g: 239,
+            b: 31,
+            a: 255
+        })
+    );
+    assert_eq!(geom.lines.len(), 1);
+    assert_eq!(geom.lines[0].start, [1.0, 2.0]);
+    assert_eq!(geom.lines[0].end, [3.0, 4.0]);
+    assert!(geom.lines[0].move_with_gun);
+
+    // 2. Fat Zstd-framed (0x02 + raw Zstd block)
+    let mut fat_zstd = vec![0x02];
+    fat_zstd.extend_from_slice(&wrap_zstd_raw_frame(&fat_payload));
+    assert_eq!(detect_binary_blk(&fat_zstd), Some(BinaryBlkFormat::Fat));
+    let geom_zstd = parse_sight_geometry_from_bytes(&fat_zstd).expect("sight geom from Fat Zstd");
+    assert_eq!(geom_zstd.lines.len(), 1);
+
+    // 3. Slim (0x03) with external NameMap
+    let (slim_payload, _) = build_sample_modern_sight_payload(false);
+    let mut slim_bytes = vec![0x03];
+    slim_bytes.extend_from_slice(&slim_payload);
+    assert_eq!(detect_binary_blk(&slim_bytes), Some(BinaryBlkFormat::Slim));
+    let slim_doc =
+        decode_binary_blk_with_namemap(&slim_bytes, Some(&names)).expect("decode Slim with names");
+    assert_eq!(
+        slim_doc
+            .get_property("thousandth")
+            .and_then(|p| p.value.as_str()),
+        Some("ussr")
+    );
+    // Standalone Slim without NameMap still decodes into placeholder names without failing.
+    let (slim_fallback, _) = parse_blk_bytes(&slim_bytes).expect("decode Slim standalone");
+    assert_eq!(slim_fallback.properties().count(), 3);
+
+    // 4. BBF3 (\x00BBF version 3) binary skin
+    let mut bbf3 = Vec::new();
+    bbf3.extend_from_slice(b"\x00BBF");
+    bbf3.extend_from_slice(&3u32.to_le_bytes()); // version 3
+    let bbf_names = ["name", "replace_tex", "from", "to", "count"];
+    bbf3.extend_from_slice(&(bbf_names.len() as u32).to_le_bytes());
+    for n in bbf_names {
+        bbf3.extend_from_slice(&(n.len() as u16).to_le_bytes());
+        bbf3.extend_from_slice(n.as_bytes());
+    }
+    // Root: 2 params ("name", "count"), 1 child block ("replace_tex")
+    bbf3.extend_from_slice(&2u16.to_le_bytes());
+    bbf3.extend_from_slice(&1u16.to_le_bytes());
+    // name:t = "user"
+    bbf3.extend_from_slice(&(1u32 << 24).to_le_bytes());
+    bbf3.extend_from_slice(&4u16.to_le_bytes());
+    bbf3.extend_from_slice(b"user");
+    // count:i = 42
+    bbf3.extend_from_slice(&(4u32 | (2u32 << 24)).to_le_bytes());
+    bbf3.extend_from_slice(&42i32.to_le_bytes());
+    // child block: replace_tex (name_id=1), 2 params, 0 child blocks
+    bbf3.extend_from_slice(&1u32.to_le_bytes());
+    bbf3.extend_from_slice(&2u16.to_le_bytes());
+    bbf3.extend_from_slice(&0u16.to_le_bytes());
+    // from:t = "f_16c_c*"
+    bbf3.extend_from_slice(&(2u32 | (1u32 << 24)).to_le_bytes());
+    bbf3.extend_from_slice(&8u16.to_le_bytes());
+    bbf3.extend_from_slice(b"f_16c_c*");
+    // to:t = "f_16c.dds"
+    bbf3.extend_from_slice(&(3u32 | (1u32 << 24)).to_le_bytes());
+    bbf3.extend_from_slice(&9u16.to_le_bytes());
+    bbf3.extend_from_slice(b"f_16c.dds");
+
+    assert_eq!(detect_binary_blk(&bbf3), Some(BinaryBlkFormat::Bbf));
+    let (bbf_doc, bbf_meta) = parse_blk_bytes(&bbf3).expect("parse BBF3");
+    assert_eq!(bbf_meta.encoding, TextEncoding::Binary(BinaryBlkFormat::Bbf));
+    assert_eq!(
+        bbf_doc.get_property("count").map(|p| &p.value),
+        Some(&BlkValue::Int(42))
+    );
+    match classify_blk_bytes(&bbf3, Some("custom.blk")) {
+        BlkKind::Skin(info) => {
+            assert_eq!(info.name.as_deref(), Some("user"));
+            assert_eq!(info.vehicle_id.as_deref(), Some("f_16c"));
+            assert_eq!(info.referenced_textures, vec!["f_16c.dds"]);
+        }
+        other => panic!("expected Skin from BBF3, got {other:?}"),
+    }
+
+    // 5. Unsupported compressed Zstd block (block_type=2) & Slim Zstd Dict (0x05) fall back cleanly.
+    let compressed_zstd = vec![
+        0x28, 0xB5, 0x2F, 0xFD, // Zstd magic
+        0x20, // FHD: single segment, 1-byte FCS
+        0x10, // FCS = 16
+        0x05, 0x00, 0x00, // last_block=1, block_type=2 (Compressed_Block)
+    ];
+    assert_eq!(
+        detect_binary_blk(&compressed_zstd),
+        Some(BinaryBlkFormat::Zstd)
+    );
+    assert!(matches!(
+        parse_blk_bytes(&compressed_zstd),
+        Err(BlkError::BinaryFile {
+            format: BinaryBlkFormat::Zstd
+        })
+    ));
+    assert_eq!(
+        classify_blk_bytes(&compressed_zstd, Some("compressed.blk")),
+        BlkKind::Binary(BinaryBlkFormat::Zstd)
+    );
+
+    let slim_dict = vec![0x05, 0x28, 0xB5, 0x2F, 0xFD, 0x00];
+    assert_eq!(
+        classify_blk_bytes(&slim_dict, Some("dict.blk")),
+        BlkKind::Binary(BinaryBlkFormat::Slim)
+    );
 }
