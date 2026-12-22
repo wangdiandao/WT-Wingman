@@ -147,6 +147,7 @@ fn staged_sniff_commit_batch_reuses_staging_and_persists_dds_summary() {
     );
 
     core.set_game_dir(wt_root.clone()).unwrap();
+    core.set_user_sights_dir(Some(wt_root.join("UserSights")));
     let ps = core.create_playset("Combat").unwrap();
     core.switch_playset(Some(ps.id.clone())).unwrap();
 
@@ -257,6 +258,7 @@ fn refresh_running_processes_does_not_reload_catalog_and_reuses_untouched_slices
         WingmanCore::open_with_process_checker(DataPaths::from_root(data_root), checker.clone())
             .unwrap();
     core.set_game_dir(wt_root.clone()).unwrap();
+    core.set_user_sights_dir(Some(wt_root.join("UserSights")));
 
     let snap_before = core.snapshot();
     assert!(!snap_before.overview.game_running);
@@ -320,7 +322,8 @@ fn preview_loc_pack_diff_mut_reuses_staged_cache_on_language_switch() {
         ToggleableProcessChecker::new(false),
     )
     .unwrap();
-    core.set_game_dir(wt_root).unwrap();
+    core.set_game_dir(wt_root.clone()).unwrap();
+    core.set_user_sights_dir(Some(wt_root.join("UserSights")));
     let ps = core.create_playset("LocTest").unwrap();
 
     let loc_zip = tmp.path().join("custom_loc_pack.zip");
@@ -390,7 +393,8 @@ fn incremental_domain_snapshots_reuse_arc_ptr_eq_on_untouched_slices() {
         ToggleableProcessChecker::new(false),
     )
     .unwrap();
-    core.set_game_dir(wt_root).unwrap();
+    core.set_game_dir(wt_root.clone()).unwrap();
+    core.set_user_sights_dir(Some(wt_root.join("UserSights")));
     let ps = core.create_playset("Main").unwrap();
     core.switch_playset(Some(ps.id.clone())).unwrap();
 

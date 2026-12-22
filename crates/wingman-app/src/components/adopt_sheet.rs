@@ -627,6 +627,7 @@ fn format_adopt_warning(warning: &AdoptWarning) -> String {
         AdoptWarning::SightMissingMatchExpClass { .. } => {
             rust_i18n::t!("adopt.warn.sight_no_match").into_owned()
         }
+        AdoptWarning::TemplateSightFile => rust_i18n::t!("adopt.warn.template_sight").into_owned(),
         AdoptWarning::BinaryBlkSkipped { files } => {
             rust_i18n::t!("adopt.warn.binary_blk", count = files.len()).into_owned()
         }

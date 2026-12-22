@@ -3006,3 +3006,127 @@ fn two_stage_adopt_scans_all_six_surfaces_and_commits_cleanly() {
         }
     }
 }
+
+#[test]
+fn adopt_sights_skips_tank_sight_presets_and_flags_stock_sight_1_templates() {
+    use wingman_config::{DeploymentLedger, ModKind, ModLibrary};
+    use wingman_mods::{AdoptSkipReason, AdoptWarning, scan_local_game_surfaces};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let sights_root = tmp
+        .path()
+        .join("Documents/My Games/WarThunder/Saves/107443032/production/UserSights");
+
+    // 1. Official built-in Sight Settings presets directory (`tank_sight_presets/`) — even if a
+    //    preset contains `rangefinder*` properties, it must be skipped as `OfficialGameFile` and
+    //    never counted as a vehicle folder or adopted.
+    let presets_dir = sights_root.join("tank_sight_presets");
+    fs::create_dir_all(&presets_dir).unwrap();
+    fs::write(
+        presets_dir.join("1.blk"),
+        "crosshair:t=\"sight\"\ncrosshairColor:c=20, 255, 0, 255\nrangefinderTextScale:r=0.7\nbulletType{\n  visible:b=no\n}\n",
+    )
+    .unwrap();
+
+    // 2. Unmodified stock `sight_1.blk` grid template (no drawLines/drawCircles/drawTexts/drawQuads)
+    //    in two vehicles -> must be flagged with `TemplateSightFile` and `selected_by_default = false`.
+    let stock_template_blk = "crosshairHorVertSize:p2=3, 2\nrangefinderProgressBarColor1:c=0, 255, 0, 64\ndrawCentralLineVert:b=yes\ncrosshair_distances{\n  distance:p3=400, 4, 0\n}\n";
+    fs::create_dir_all(sights_root.join("ussr_t_72b3")).unwrap();
+    fs::write(
+        sights_root.join("ussr_t_72b3/sight_1.blk"),
+        stock_template_blk,
+    )
+    .unwrap();
+
+    // 3. Customized `sight_1.blk` WITH custom drawLines geometry -> NOT a stock template, stays
+    //    `selected_by_default = true`.
+    let custom_sight_1_blk = format!(
+        "{stock_template_blk}drawLines{{\n  line {{ line:p4=-0.02, 0, 0.02, 0; move:b=no; thousandth:b=yes; }}\n}}\n"
+    );
+    fs::create_dir_all(sights_root.join("ussr_t_80bvm")).unwrap();
+    fs::write(
+        sights_root.join("ussr_t_80bvm/sight_1.blk"),
+        &custom_sight_1_blk,
+    )
+    .unwrap();
+
+    let library = ModLibrary::default();
+    let ledger = DeploymentLedger::default();
+    let report = scan_local_game_surfaces(
+        None,
+        std::slice::from_ref(&sights_root),
+        &library,
+        &ledger,
+        Some(ModKind::Sight),
+    )
+    .unwrap();
+
+    // `tank_sight_presets` must be skipped as `OfficialGameFile` and NOT trigger >=3 aggregation.
+    assert!(
+        report.skipped.iter().any(|s| {
+            s.kind == ModKind::Sight
+                && s.reason == AdoptSkipReason::OfficialGameFile
+                && s.path == presets_dir
+        }),
+        "expected tank_sight_presets to be skipped as OfficialGameFile, got {:?}",
+        report.skipped
+    );
+    assert_eq!(
+        report.candidates.len(),
+        2,
+        "expected exactly 2 vehicle sights (no tank_sight_presets), got {:?}",
+        report.candidates
+    );
+
+    let stock_cand = report
+        .candidates
+        .iter()
+        .find(|c| c.source_path == sights_root.join("ussr_t_72b3/sight_1.blk"))
+        .expect("stock sight_1.blk candidate");
+    assert!(!stock_cand.selected_by_default);
+    assert!(
+        stock_cand
+            .warnings
+            .contains(&AdoptWarning::TemplateSightFile)
+    );
+
+    let custom_cand = report
+        .candidates
+        .iter()
+        .find(|c| c.source_path == sights_root.join("ussr_t_80bvm/sight_1.blk"))
+        .expect("customized sight_1.blk candidate");
+    assert!(custom_cand.selected_by_default);
+    assert!(
+        !custom_cand
+            .warnings
+            .contains(&AdoptWarning::TemplateSightFile)
+    );
+
+    // 4. Aggregated multi-vehicle root where ALL >=3 vehicle folders only hold unmodified stock
+    //    `sight_1.blk` templates -> aggregated pack must be flagged `TemplateSightFile` and
+    //    `selected_by_default = false`.
+    let all_stock_root = tmp
+        .path()
+        .join("Documents/My Games/WarThunder/Saves/999999/production/UserSights");
+    for veh in ["us_m1a2_abrams", "germ_leopard_2a7v", "ussr_t_90m"] {
+        fs::create_dir_all(all_stock_root.join(veh)).unwrap();
+        fs::write(
+            all_stock_root.join(veh).join("sight_1.blk"),
+            stock_template_blk,
+        )
+        .unwrap();
+    }
+    let agg_report = scan_local_game_surfaces(
+        None,
+        std::slice::from_ref(&all_stock_root),
+        &library,
+        &ledger,
+        Some(ModKind::Sight),
+    )
+    .unwrap();
+    assert_eq!(agg_report.candidates.len(), 1);
+    let agg = &agg_report.candidates[0];
+    assert_eq!(agg.display_name, "UserSights Pack (999999)");
+    assert!(!agg.selected_by_default);
+    assert!(agg.warnings.contains(&AdoptWarning::TemplateSightFile));
+}

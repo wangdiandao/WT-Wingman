@@ -804,7 +804,10 @@ fn home_hero_omits_path_shows_version_only_and_renders_3x2_grid(cx: &mut TestApp
         apply_locale(AppLocale::ZhCn, cx);
         let entity = cx.new(|_| initial_store);
         entity
-            .update(cx, |s, cx| s.set_game_dir(wt_with_ver.clone(), cx))
+            .update(cx, |s, cx| {
+                s.set_user_sights_dir(Some(wt_with_ver.join("UserSights")), cx);
+                s.set_game_dir(wt_with_ver.clone(), cx)
+            })
             .unwrap();
         entity
     });
@@ -901,7 +904,10 @@ fn home_hero_omits_path_shows_version_only_and_renders_3x2_grid(cx: &mut TestApp
         // Switch back to Home and point to a game dir without a version -> pill omitted cleanly
         window.click("sidebar-item-home", cx);
         store
-            .update(cx, |s, cx| s.set_game_dir(wt_no_ver.clone(), cx))
+            .update(cx, |s, cx| {
+                s.set_user_sights_dir(Some(wt_no_ver.join("UserSights")), cx);
+                s.set_game_dir(wt_no_ver.clone(), cx)
+            })
             .unwrap();
         window.render_frame(cx);
         assert!(
@@ -1228,7 +1234,10 @@ fn assert_home_hero_running_state_rendering(cx: &mut TestAppContext, appearance:
         apply_locale(AppLocale::ZhCn, cx);
         let entity = cx.new(|_| initial_store);
         entity
-            .update(cx, |s, cx| s.set_game_dir(wt_dir.clone(), cx))
+            .update(cx, |s, cx| {
+                s.set_user_sights_dir(Some(wt_dir.join("UserSights")), cx);
+                s.set_game_dir(wt_dir.clone(), cx)
+            })
             .unwrap();
         entity
     });
@@ -1417,7 +1426,10 @@ fn manage_locks_active_playset_and_unlocks_other_playsets_while_game_running(
             apply_locale(AppLocale::ZhCn, cx);
             let entity = cx.new(|_| initial_store);
             entity
-                .update(cx, |s, cx| s.set_game_dir(wt_dir.clone(), cx))
+                .update(cx, |s, cx| {
+                    s.set_user_sights_dir(Some(wt_dir.join("UserSights")), cx);
+                    s.set_game_dir(wt_dir.clone(), cx)
+                })
                 .unwrap();
             entity
                 .update(cx, |s, cx| {
@@ -1883,7 +1895,10 @@ fn manage_playset_selection_is_decoupled_from_home_when_idle(cx: &mut TestAppCon
         apply_locale(AppLocale::ZhCn, cx);
         let entity = cx.new(|_| initial_store);
         entity
-            .update(cx, |s, cx| s.set_game_dir(wt_dir.clone(), cx))
+            .update(cx, |s, cx| {
+                s.set_user_sights_dir(Some(wt_dir.join("UserSights")), cx);
+                s.set_game_dir(wt_dir.clone(), cx)
+            })
             .unwrap();
         entity
             .update(cx, |s, cx| {
@@ -3158,7 +3173,10 @@ fn manage_and_home_cards_declutter_sights_loc_hangars_and_missions(cx: &mut Test
         let entity = cx.new(|_| initial_store);
 
         entity
-            .update(cx, |s, cx| s.set_game_dir(wt_root.clone(), cx))
+            .update(cx, |s, cx| {
+                s.set_user_sights_dir(Some(wt_root.join("UserSights")), cx);
+                s.set_game_dir(wt_root.clone(), cx)
+            })
             .unwrap();
 
         let ps = entity
@@ -3739,7 +3757,10 @@ fn manage_search_and_skin_detail_sheet_fix_extensions_and_rename(cx: &mut TestAp
         apply_locale(AppLocale::ZhCn, cx);
         let entity = cx.new(|_| initial_store);
         entity
-            .update(cx, |s, cx| s.set_game_dir(wt_dir.clone(), cx))
+            .update(cx, |s, cx| {
+                s.set_user_sights_dir(Some(wt_dir.join("UserSights")), cx);
+                s.set_game_dir(wt_dir.clone(), cx)
+            })
             .unwrap();
         entity
             .update(cx, |s, cx| {
@@ -3911,7 +3932,10 @@ fn sound_detail_sheet_per_bank_toggle_effective_map_and_staleness_verify(cx: &mu
         apply_locale(AppLocale::ZhCn, cx);
         let entity = cx.new(|_| initial_store);
         entity
-            .update(cx, |s, cx| s.set_game_dir(wt_dir.clone(), cx))
+            .update(cx, |s, cx| {
+                s.set_user_sights_dir(Some(wt_dir.join("UserSights")), cx);
+                s.set_game_dir(wt_dir.clone(), cx)
+            })
             .unwrap();
         let ps = entity
             .update(cx, |s, cx| s.create_playset("AudioMix", cx))
@@ -4088,7 +4112,10 @@ fn hangar_mission_detail_sheet_overlaps_and_playset_clone_rename(cx: &mut TestAp
         apply_locale(AppLocale::ZhCn, cx);
         let entity = cx.new(|_| initial_store);
         entity
-            .update(cx, |s, cx| s.set_game_dir(wt_dir.clone(), cx))
+            .update(cx, |s, cx| {
+                s.set_user_sights_dir(Some(wt_dir.join("UserSights")), cx);
+                s.set_game_dir(wt_dir.clone(), cx)
+            })
             .unwrap();
         let ps = entity
             .update(cx, |s, cx| s.create_playset("BaseSet", cx))
@@ -4243,7 +4270,10 @@ fn loc_csv_editor_sidebar_fuzzy_search_detail_sheet_raw_csv_and_reset(cx: &mut T
         apply_locale(AppLocale::ZhCn, cx);
         let entity = cx.new(|_| initial_store);
         entity
-            .update(cx, |s, cx| s.set_game_dir(wt_root.clone(), cx))
+            .update(cx, |s, cx| {
+                s.set_user_sights_dir(Some(wt_root.join("UserSights")), cx);
+                s.set_game_dir(wt_root.clone(), cx)
+            })
             .unwrap();
         let ps = entity
             .update(cx, |s, cx| s.create_playset("文本编辑测试", cx))
@@ -4387,7 +4417,10 @@ fn loc_pack_import_diff_review_and_apply_workspace(cx: &mut TestAppContext) {
         apply_locale(AppLocale::ZhCn, cx);
         let entity = cx.new(|_| initial_store);
         entity
-            .update(cx, |s, cx| s.set_game_dir(wt_root.clone(), cx))
+            .update(cx, |s, cx| {
+                s.set_user_sights_dir(Some(wt_root.join("UserSights")), cx);
+                s.set_game_dir(wt_root.clone(), cx)
+            })
             .unwrap();
         let ps = entity
             .update(cx, |s, cx| s.create_playset("差异审阅测试", cx))
@@ -4553,7 +4586,10 @@ fn loc_diff_review_ui_renders_conflicts_bulk_actions_and_applies_via_button(
         apply_locale(AppLocale::ZhCn, cx);
         let entity = cx.new(|_| initial_store);
         entity
-            .update(cx, |s, cx| s.set_game_dir(wt_root.clone(), cx))
+            .update(cx, |s, cx| {
+                s.set_user_sights_dir(Some(wt_root.join("UserSights")), cx);
+                s.set_game_dir(wt_root.clone(), cx)
+            })
             .unwrap();
         let ps = entity
             .update(cx, |s, cx| s.create_playset("Diff按钮测试", cx))
@@ -4657,7 +4693,10 @@ fn manage_localization_top_bar_and_container_align_with_other_tabs(cx: &mut Test
         apply_locale(AppLocale::ZhCn, cx);
         let entity = cx.new(|_| initial_store);
         entity
-            .update(cx, |s, cx| s.set_game_dir(wt_root.clone(), cx))
+            .update(cx, |s, cx| {
+                s.set_user_sights_dir(Some(wt_root.join("UserSights")), cx);
+                s.set_game_dir(wt_root.clone(), cx)
+            })
             .unwrap();
         let ps = entity
             .update(cx, |s, cx| s.create_playset("布局对齐测试", cx))
@@ -4774,7 +4813,10 @@ fn home_settings_and_manage_pages_scroll_vertically_on_wheel(cx: &mut TestAppCon
         apply_locale(AppLocale::ZhCn, cx);
         let entity = cx.new(|_| initial_store);
         entity
-            .update(cx, |s, cx| s.set_game_dir(wt_dir.clone(), cx))
+            .update(cx, |s, cx| {
+                s.set_user_sights_dir(Some(wt_dir.join("UserSights")), cx);
+                s.set_game_dir(wt_dir.clone(), cx)
+            })
             .unwrap();
         entity
             .update(cx, |s, cx| {
@@ -4997,7 +5039,10 @@ drawCircles {
         apply_locale(AppLocale::ZhCn, cx);
         let entity = cx.new(|_| initial_store);
         entity
-            .update(cx, |s, cx| s.set_game_dir(wt_dir.clone(), cx))
+            .update(cx, |s, cx| {
+                s.set_user_sights_dir(Some(wt_dir.join("UserSights")), cx);
+                s.set_game_dir(wt_dir.clone(), cx)
+            })
             .unwrap();
         let ps = entity
             .update(cx, |s, cx| s.create_playset("Plan A", cx))
@@ -5399,7 +5444,10 @@ fn playset_menu_per_row_duplicate_dialog_clones_and_selects_without_selecting_so
         apply_locale(AppLocale::ZhCn, cx);
         let entity = cx.new(|_| initial_store);
         entity
-            .update(cx, |s, cx| s.set_game_dir(wt_dir.clone(), cx))
+            .update(cx, |s, cx| {
+                s.set_user_sights_dir(Some(wt_dir.join("UserSights")), cx);
+                s.set_game_dir(wt_dir.clone(), cx)
+            })
             .unwrap();
         let p1 = entity
             .update(cx, |s, cx| s.create_playset("主方案", cx))
@@ -5837,7 +5885,10 @@ fn manage_vertical_cards_favorite_sight_stacked_lightbox_and_optimistic_sound_sw
         apply_locale(AppLocale::ZhCn, cx);
         let entity = cx.new(|_| initial_store);
         entity
-            .update(cx, |s, cx| s.set_game_dir(wt_dir.clone(), cx))
+            .update(cx, |s, cx| {
+                s.set_user_sights_dir(Some(wt_dir.join("UserSights")), cx);
+                s.set_game_dir(wt_dir.clone(), cx)
+            })
             .unwrap();
         let ps = entity
             .update(cx, |s, cx| s.create_playset("UxTest", cx))
