@@ -223,19 +223,19 @@ crates/wingman-app/src/
   - `.rar`：基于 `unrar` 同时支持 **RAR4 Solid** 与 **RAR5**；
   - `.7z`：基于 `sevenz-rust2` 原生解码；
   - **原始文件夹**与**独立单文件**（`.blk` / `.csv` / `.bank`）；
-  - **单层嵌套压缩包探测（最大深度 1）**：当外层压缩包无直接 Mod 载荷但仅包含单个内层 `.zip`/`.rar`/`.7z`（可附带 README/预览图）时，自动穿透 1 层完成嗅探与导入。
+  - **单层嵌套压缩包与目录内压缩包探测（最大深度 1）**：当外层压缩包或原始目录无直接 Mod 载荷但包含 1 个或多个内层 `.zip`/`.rar`/`.7z`（可附带 README/预览图）时，自动在共享安全预算内穿透 1 层完成嗅探与导入，并保留外层预览图作为回退封面；对加密包（`PasswordProtected`）与缺分卷包（`MultiVolumeIncomplete`）输出细分诊断。
 - **安全护栏与可执行文件拦截**：解压前强制执行路径规范化校验（拒绝 `..`、绝对路径、盘符前缀、Windows 保留设备名与符号链接逃逸）、条目数上限与解压总字节预算；严格过滤/拦截可执行文件（`.exe` / `.dll` 及脚本/安装包）——混入有效 Mod 的安装器予以剥离并附带告警，纯可执行文件包直接拒绝导入。
-- **语义 `.blk` / `.csv` 消歧与多变体选择（`wingman-mods::sniff`）**：
-  - 结合 `wingman-blk` 与 `wingman-loc` 语义分类，一等识别并归类全部 **6 类官方受管资源**：
-    1. **音效（`sound/mod/*.bank`）**：涵盖语音包（车组语音）、语音告警（VWS）、武器/引擎/击杀音效与音乐等 FMOD `.bank` 资源；
-    2. **涂装（`UserSkins/`）**：含 `replace_tex`/`set_tex` 的 `.blk` + `.dds`/`.tga`，并校验缺失纹理或缺失 `.blk`；
-    3. **炮镜（`UserSights/`）**：含 `crosshair*`/`drawLines`/`drawQuads`/`matchExpClass` 的炮镜 `.blk`；
-    4. **文本（`lang/`）**：`localization.blk`、`*.csv` 与 `pack.json` 自定义本地化文本；
-    5. **机库（`<WT_ROOT>/<hangar>.blk` + 可选 `content/pkg_local/`）**：`BlkKind::Hangar` 入口机库 `.blk`（及可选伴生机库任务 `.blk` 与 `content/pkg_local/` 自定义地图/资产），作为一等受管类型直接入库（不再标记为不支持）；
-    6. **任务 / 自定义任务与试车场（`UserMissions/`）**：`BlkKind::Mission` 任务 `.blk`（含多 `.blk` 试车场如 TankPolygon）+ 可选 `usr_*.csv` 任务文本 + 可选 `content/` 资产，作为一等受管类型直接入库（不再标记为不支持）；
-  - 纯 `.exe`/`.dll` 工具与安装包仍直接拒绝导入；混入有效 Mod 的安装器予以剥离并告警；缺失 `.blk` 的残缺涂装或无法解析的二进制 `.blk` 明确提示而不误入库；
-  - 面对**多变体载荷**（如分目录存放的多版本同名 `.bank`、包含多款载具目录的涂装合集、含多套可选文件的自定义文本 CSV），自动拆分为可选的 `ImportVariant` 交由用户选择，绝不静默互相覆盖。
-- **导入前预览与重复/更新原地替换**：嗅探阶段同步提取压缩包/目录中的附带预览图（`preview.*`/`cover.*`/`screenshot.*` 等）或炮镜 `SightGeometry` 供 `ImportSheet` 进行导入前可视化预览，并与现有受管库执行重复/更新匹配；当检测到已有 Mod 时，用户可选择**「替换已有 Mod」**（原子替换受管载荷并按需对账，同时完整保留原 `id`、封面图、收藏、自定义标签、来源链接及所有播放集绑定）或**「作为新 Mod 导入」**。
+- **语义 `.blk` / `.csv` 消歧、混合包聚合与多变体选择（`wingman-mods::sniff`）**：
+  - 结合 `wingman-blk` 与 `wingman-loc` 语义分类（按目录桶分层采样防止大包截断漏检），一等识别并归类全部 **6 类官方受管资源**，且支持**混合类别合集包**（同包内同时包含涂装、音效、炮镜、文本、机库或任务时，按类聚合产出全部可选 `ImportVariant`，不再因单类别排他而吞掉其余载荷）：
+    1. **音效（`sound/mod/*.bank`）**：涵盖语音包（车组语音）、语音告警（`Vws` / RWR）、武器/引擎/击杀音效与音乐等 FMOD `.bank` 资源，校验 FMOD 文件头并跳过通用 `sound`/`mod` 路径段提取变体名；
+    2. **涂装（`UserSkins/`）**：含 `replace_tex`/`set_tex` 的 `.blk` + `.dds`/`.tga`，校验缺失纹理、缺失 `.blk` 及 `.tga`↔`.dds` 扩展名错配；
+    3. **炮镜（`UserSights/`）**：含 `crosshair*`/`drawLines`/`drawQuads`/`matchExpClass` 的炮镜 `.blk`，识别带 `UserSights/<载具>/` 外壳及无外壳 `<载具 ID>/*.blk` 目录结构，并回退解析首个有效文本 `.blk` 准星几何；
+    4. **文本（`lang/`）**：`localization.blk`（支持多套范式 A 变体）、`*.csv`（校验有效语言列）与 `pack.json` 自定义本地化文本；
+    5. **机库（`<WT_ROOT>/<hangar>.blk` + 可选 `content/pkg_local/`）**：`BlkKind::Hangar` 入口机库 `.blk`（支持同包多套机库变体、可选伴生机库任务 `.blk` 与 `content/pkg_local/` 自定义地图/资产），作为一等受管类型直接入库；
+    6. **任务 / 自定义任务与试车场（`UserMissions/`）**：`BlkKind::Mission` 任务 `.blk`（含多 `.blk` 试车场如 TankPolygon）+ 可选 `usr_*.csv` 任务文本 + 可选 `content/` 资产，作为一等受管类型直接入库；
+  - 纯 `.exe`/`.dll` 工具与安装包仍直接拒绝导入；混入有效 Mod 的安装器予以剥离并告警；缺失 `.blk` 的残缺涂装、二进制 `.blk` 与无效 `.bank` 明确提示而不误入库；
+  - 面对**多变体载荷**（如分目录存放的多版本同名 `.bank`、包含多款载具目录的涂装合集、含多套可选文件的自定义文本 CSV、多套机库版本），自动拆分为可选的 `ImportVariant` 交由用户选择，绝不静默互相覆盖。
+- **导入前预览与变体级内容指纹去重/替换**：嗅探阶段同步提取压缩包/目录中的附带预览图（`preview.*`/`cover.*`/`screenshot.*` 等）或炮镜 `SightGeometry` 供 `ImportSheet` 进行导入前可视化预览，并计算每个 `ImportVariant` 的轻量级内容指纹与现有受管库执行**变体级重复/更新匹配**（精确区分内容完全一致 `IdenticalContent` 与同名/高重叠更新）；当检测到已有 Mod 时，用户可选择**「替换已有 Mod」**（原子替换受管载荷并按需对账，同时完整保留原 `id`、封面图、收藏、自定义标签、来源链接及所有播放集绑定）或**「作为新 Mod 导入」**。
 - **外部隔离预览图管线（零游戏污染）**：5 类资源（涂装、音效、炮镜、机库、任务）的预览图由 `wingman-mods` 无头解码并直接从原图执行单次高质量等比缩放（`<= 4096px` 使用 Lanczos3，`> 4096px` 使用 CatmullRom，避免二次重采样发糊），通过原子写盘保存为 `<data_root>/previews/<kind>/<mod_id>.webp`（主图长边上限 `1600px` 无损 WebP，由动态 `4:5` 竖向海报卡片、`384×480px` 抽屉与灯箱共享 GPUI 纹理缓存，杜绝旧缩略图、细长竖图或高分屏放大发糊）与紧凑列表缩略图 `.thumb.webp`（长边上限 `640px`，供 `44×44px` 音效行以 `ObjectFit::Cover` 渲染），同时在索引记录 `[width, height]` 供 UI 在统一的 `4:5` 预览框中零解码判定竖/方图 `Cover`（`w/h <= 1.15`）或横图 `Contain`（`w/h > 1.15`）。支持导入自动提取、涂装无封面时的主 DDS 2D 预览生成回退、以及剪贴板 `Ctrl+V`/拖放/文件选择器替换（更新或清除后同步失效 GPUI 图像缓存）；删除 Mod 时同步清理对应预览文件，全程绝不向 `<WT_ROOT>` 写入任何预览文件。
 - **播放集（Playset）事务化部署、账本与 6 类资源规则**：
   - 托管资源默认按类型存入游戏目录外的受管库；内置虚拟态 **`Vanilla / 纯净模式`**（`active_playset_id = None`）与多个命名 **播放集（Playset）**（支持新建、**复制播放集**完整克隆全部资源启停/音效顺序/禁用 `.bank`/激活机库及文本工作区、以及删除）统一驱动部署对账（`reconcile_playset`）；

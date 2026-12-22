@@ -40,18 +40,18 @@ use wingman_mods::{
     SkinOrphanCleanReport, SniffOutcome, SniffResult, SniffWarning, SurfaceMask,
     clean_skin_orphan_textures as mods_clean_skin_orphan_textures, classify_bank_domain,
     classify_bank_locales, clone_skin_blk_for_vehicle, compute_sight_conflicts,
-    compute_skin_dds_summary, compute_sound_conflicts, detect_existing_matches,
-    expand_paired_bank_names, extract_loc_pack_for_diff, extract_loc_pack_for_diff_from_extracted,
+    compute_skin_dds_summary, compute_sound_conflicts, expand_paired_bank_names,
+    extract_loc_pack_for_diff, extract_loc_pack_for_diff_from_extracted,
     fix_skin_extension_mismatches, generate_skin_dds_preview as mods_generate_skin_dds_preview,
     has_masterbank, import_from_extracted, import_from_path, inspect_game_fmod_version,
     inspect_hangar_record, inspect_mission_record, inspect_sight_record, inspect_skin_record,
     is_fmod_version_compatible, is_sound_version_stale,
     load_sight_geometry as mods_load_sight_geometry, normalize_sight_scope,
-    patch_sight_dir_match_exp_class, reconcile_playset, remove_preview, save_preview_from_bytes,
-    save_preview_from_path, scan_and_adopt_hangar, scan_and_adopt_sound_mods,
-    scan_and_adopt_user_missions, scan_and_adopt_user_sights, scan_and_adopt_user_skins,
-    sniff_path, sniff_path_staged as mods_sniff_path_staged, thumb_rel_path,
-    unique_skin_deploy_folder_name,
+    patch_sight_dir_match_exp_class, populate_existing_matches, reconcile_playset, remove_preview,
+    save_preview_from_bytes, save_preview_from_path, scan_and_adopt_hangar,
+    scan_and_adopt_sound_mods, scan_and_adopt_user_missions, scan_and_adopt_user_sights,
+    scan_and_adopt_user_skins, sniff_path, sniff_path_staged as mods_sniff_path_staged,
+    thumb_rel_path, unique_skin_deploy_folder_name,
 };
 use wingman_sys::{ProcessChecker, SystemProcessChecker, open_path, reveal_in_file_explorer};
 
@@ -730,7 +730,7 @@ impl<P: ProcessChecker> WingmanCore<P> {
     /// duplicate/update matches against the current managed library.
     pub fn sniff_path(&self, path: &Path) -> Result<SniffResult, CoreError> {
         let mut res = sniff_path(path)?;
-        res.existing_matches = detect_existing_matches(&res, &self.store.library);
+        populate_existing_matches(&mut res, &self.store.library);
         Ok(res)
     }
 
@@ -742,7 +742,7 @@ impl<P: ProcessChecker> WingmanCore<P> {
         let staging_parent = self.staging_dir();
         let (extracted, mut sniff) =
             mods_sniff_path_staged(path, Some(&staging_parent), ExtractBudget::default())?;
-        sniff.existing_matches = detect_existing_matches(&sniff, &self.store.library);
+        populate_existing_matches(&mut sniff, &self.store.library);
         if matches!(sniff.outcome, SniffOutcome::Ready { .. }) {
             let key = canonical_staging_key(path);
             self.insert_staged_import(StagedImportEntry {
@@ -3673,7 +3673,7 @@ impl<P: ProcessChecker> WingmanCore<P> {
                 Some(&staging_parent),
                 ExtractBudget::default(),
             )?;
-            sniff.existing_matches = detect_existing_matches(&sniff, &self.store.library);
+            populate_existing_matches(&mut sniff, &self.store.library);
             let key = canonical_staging_key(source_path);
             self.insert_staged_import(StagedImportEntry {
                 canonical_key: key,

@@ -89,6 +89,15 @@ pub fn classify_bank_domain(filename: &str) -> SoundDomainTag {
     {
         return SoundDomainTag::Crew;
     }
+    if stem.contains("vws")
+        || stem.contains("rwr")
+        || stem.contains("betty")
+        || stem.contains("rita")
+        || stem.contains("voice_warning")
+        || stem.contains("warning_system")
+    {
+        return SoundDomainTag::Vws;
+    }
     if stem.contains("radio") || stem.starts_with("dialogs_wopl") {
         return SoundDomainTag::Radio;
     }
@@ -117,6 +126,8 @@ pub fn classify_bank_domain(filename: &str) -> SoundDomainTag {
         || stem.ends_with("_object_crash")
         || stem.ends_with("_common")
         || stem.contains("effect")
+        || stem.contains("kill")
+        || stem.contains("hit_feedback")
     {
         return SoundDomainTag::Effects;
     }

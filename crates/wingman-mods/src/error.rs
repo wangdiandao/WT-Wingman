@@ -36,6 +36,12 @@ pub enum ModsError {
     #[error("corrupt or unreadable archive {path}: {message}")]
     ArchiveCorrupt { path: PathBuf, message: String },
 
+    #[error("archive is password-protected and cannot be extracted automatically: {0}")]
+    PasswordProtected(PathBuf),
+
+    #[error("multi-volume archive is incomplete (missing volume parts): {0}")]
+    MultiVolumeIncomplete(PathBuf),
+
     #[error("security guard blocked operation: {0}")]
     SecurityViolation(#[from] SecurityViolation),
 

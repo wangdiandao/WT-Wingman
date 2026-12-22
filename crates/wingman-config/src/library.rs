@@ -128,6 +128,7 @@ impl SkinRecord {
 pub enum SoundDomainTag {
     Crew,
     Radio,
+    Vws,
     Weapons,
     Engines,
     Effects,

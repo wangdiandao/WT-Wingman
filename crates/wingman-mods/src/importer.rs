@@ -476,6 +476,7 @@ pub fn import_from_extracted(
                             extracted,
                             &variant.relative_root,
                             *has_usersights_structure,
+                            blk_files,
                             stage,
                             allow_move,
                         )
@@ -485,6 +486,7 @@ pub fn import_from_extracted(
                         extracted,
                         &variant.relative_root,
                         *has_usersights_structure,
+                        blk_files,
                         &dest_dir,
                         allow_move,
                     )?
@@ -573,6 +575,7 @@ pub fn import_from_extracted(
                     &id,
                     &display_name,
                     *paradigm,
+                    &variant.relative_root,
                     selected_csv_rel_path.as_deref(),
                     extracted,
                     options,
@@ -681,7 +684,8 @@ pub fn import_from_extracted(
                 let bundled_preview_bytes =
                     read_bundled_preview_bytes_from_extracted(extracted, None, true);
 
-                let (_, payload) = collect_mission_payload_files(&extracted.files);
+                let payload =
+                    collect_mission_payload_for_variant(&extracted.files, &variant.relative_root);
                 let byte_size = if existing.is_some() {
                     stage_and_replace_dir(&dest_dir, |stage| {
                         copy_mapped_payload(&payload, stage, allow_move)
@@ -839,6 +843,7 @@ pub fn extract_loc_pack_for_diff_from_extracted(
         "diff-preview",
         &chosen.label,
         paradigm,
+        &chosen.relative_root,
         selected_csv_rel_path,
         extracted,
         &opts,
@@ -1387,6 +1392,7 @@ fn build_loc_overlay(
     id: &str,
     display_name: &str,
     paradigm: LocParadigm,
+    variant_rel_root: &Path,
     selected_csv_rel_path: Option<&str>,
     extracted: &ExtractedSource,
     options: &ImportOptions,
@@ -1401,12 +1407,39 @@ fn build_loc_overlay(
     let langs_slice = options.loc_languages.as_deref();
 
     match paradigm {
-        LocParadigm::ModularBlkOverlay => Ok(extract_modular_overlay(
-            id,
-            display_name,
-            &detected,
-            options.include_unreferenced_loc_csvs,
-        )?),
+        LocParadigm::ModularBlkOverlay => {
+            if let Some((blk_path, files)) =
+                detected.extra_modular_blks.iter().find(|(blk_path, _)| {
+                    let blk_dir = blk_path.parent().unwrap_or(&extracted.root_dir);
+                    blk_dir
+                        .strip_prefix(&extracted.root_dir)
+                        .unwrap_or_else(|_| Path::new(""))
+                        == variant_rel_root
+                })
+            {
+                let mut scoped = detected.clone();
+                scoped.root_dir = blk_path
+                    .parent()
+                    .unwrap_or(&extracted.root_dir)
+                    .to_path_buf();
+                scoped.localization_blk = Some(blk_path.clone());
+                scoped.modular_csv_files = files.clone();
+                scoped.unreferenced_modular_csvs.clear();
+                Ok(extract_modular_overlay(
+                    id,
+                    display_name,
+                    &scoped,
+                    options.include_unreferenced_loc_csvs,
+                )?)
+            } else {
+                Ok(extract_modular_overlay(
+                    id,
+                    display_name,
+                    &detected,
+                    options.include_unreferenced_loc_csvs,
+                )?)
+            }
+        }
         LocParadigm::PackJsonBundle => Ok(extract_pack_json_overlay(
             id,
             display_name,
@@ -1700,6 +1733,7 @@ fn copy_sight_variant(
     extracted: &ExtractedSource,
     rel_root: &Path,
     has_usersights_structure: bool,
+    allowed_blks: &[String],
     dest_dir: &Path,
     allow_move: bool,
 ) -> Result<u64, ModsError> {
@@ -1707,6 +1741,10 @@ fn copy_sight_variant(
     let mut created_dirs: HashSet<PathBuf> = HashSet::new();
     created_dirs.insert(dest_dir.to_path_buf());
     let prefix = path_to_forward(rel_root);
+    let allowed_set: HashSet<String> = allowed_blks
+        .iter()
+        .map(|p| p.to_ascii_lowercase())
+        .collect();
     let mut total_bytes = 0u64;
 
     for f in &extracted.files {
@@ -1715,15 +1753,27 @@ fn copy_sight_variant(
         }
 
         let target = if has_usersights_structure {
-            let Some(sub_rel) = f
+            let sub_rel = if prefix.is_empty() {
+                f.relative_path.as_str()
+            } else if let Some(rest) = f
                 .relative_path
                 .strip_prefix(&prefix)
                 .and_then(|r| r.strip_prefix('/'))
-            else {
+            {
+                rest
+            } else {
                 continue;
             };
+            if !allowed_set.is_empty() && !allowed_set.contains(&sub_rel.to_ascii_lowercase()) {
+                continue;
+            }
             dest_dir.join(sub_rel.replace('/', std::path::MAIN_SEPARATOR_STR))
         } else {
+            if !allowed_set.is_empty()
+                && !allowed_set.contains(&f.relative_path.to_ascii_lowercase())
+            {
+                continue;
+            }
             let fname = f
                 .relative_path
                 .rsplit('/')
@@ -1740,6 +1790,44 @@ fn copy_sight_variant(
     }
 
     Ok(total_bytes)
+}
+
+fn collect_mission_payload_for_variant<'a>(
+    all_files: &'a [crate::archive::ExtractedFile],
+    relative_root: &Path,
+) -> Vec<(&'a crate::archive::ExtractedFile, String)> {
+    let prefix = path_to_forward(relative_root);
+    if prefix.is_empty()
+        || all_files.iter().any(|f| {
+            f.relative_path
+                .split('/')
+                .any(|seg| seg.eq_ignore_ascii_case("usermissions"))
+        })
+    {
+        return collect_mission_payload_files(all_files).1;
+    }
+    let mut out = Vec::new();
+    for f in all_files {
+        let Some(sub) = f
+            .relative_path
+            .strip_prefix(&prefix)
+            .and_then(|r| r.strip_prefix('/'))
+        else {
+            continue;
+        };
+        let lower = sub.to_ascii_lowercase();
+        if !sub.contains('/')
+            && (lower.ends_with(".txt")
+                || lower.ends_with(".md")
+                || lower.ends_with(".url")
+                || lower.ends_with(".lnk"))
+        {
+            continue;
+        }
+        out.push((f, sub.to_string()));
+    }
+    out.sort_by_key(|a| a.1.to_ascii_lowercase());
+    out
 }
 
 fn copy_mapped_payload(

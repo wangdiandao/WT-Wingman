@@ -65,6 +65,9 @@ pub struct DetectedLocPack {
     pub modular_csv_files: Vec<(String, PathBuf)>,
     /// Additional modular CSV files present in the same folder(s) on disk but not listed in `localization.blk`.
     pub unreferenced_modular_csvs: Vec<(String, PathBuf)>,
+    /// Additional Paradigm A `localization.blk` variants discovered in sibling subdirectories
+    /// (e.g. Simplified vs Traditional Chinese variants in one archive).
+    pub extra_modular_blks: Vec<(PathBuf, Vec<(String, PathBuf)>)>,
     /// Candidate localization CSVs (Paradigms B, C, D).
     pub csv_candidates: Vec<LocCsvCandidate>,
     /// Multi-variant groups where 2+ non-standard CSVs target the same inferred domain (Paradigm C).
@@ -73,6 +76,21 @@ pub struct DetectedLocPack {
     pub pack_json: Option<PackJsonMetadata>,
     /// Mission/testdrive CSVs (`usr_*.csv`) intentionally skipped.
     pub skipped_mission_csvs: Vec<PathBuf>,
+}
+
+/// Returns `true` when `table` looks like a valid War Thunder localization CSV
+/// (at least one recognized language column and at least one non-empty key row).
+#[must_use]
+pub fn is_valid_wt_loc_csv(table: &CsvTable) -> bool {
+    let lang_cols = table.language_columns();
+    if lang_cols.is_empty() {
+        return false;
+    }
+    let lang_indices: Vec<usize> = lang_cols.into_iter().map(|(i, _)| i).collect();
+    table.rows.iter().any(|row| {
+        let key = row.key().trim();
+        !key.is_empty() && !row.is_blank_or_divider(&lang_indices)
+    })
 }
 
 /// Returns `true` if `file_name` and `table` represent a user mission or test-drive CSV
@@ -168,6 +186,14 @@ pub fn infer_target_csv_domain(file_name: &str, table: &CsvTable) -> String {
             *scores.entry("unlocks_attachables.csv").or_default() += 2;
         } else if key.starts_with("location/") || key.starts_with("locations/") {
             *scores.entry("missions_locations.csv").or_default() += 2;
+        } else if key.starts_with("decals/") || key.starts_with("decal/") {
+            *scores.entry("unlocks_decals.csv").or_default() += 2;
+        } else if key.starts_with("streaks/") || key.starts_with("streak/") {
+            *scores.entry("unlocks_streaks.csv").or_default() += 2;
+        } else if key.starts_with("encyclopedia/") {
+            *scores.entry("encyclopedia.csv").or_default() += 2;
+        } else if key.starts_with("charServer/") || key.starts_with("award/") {
+            *scores.entry("menu.csv").or_default() += 2;
         } else if key.starts_with("country_") {
             *scores.entry("menu.csv").or_default() += 1;
         }
@@ -238,17 +264,34 @@ pub fn inspect_loc_directory(root: &Path) -> Result<DetectedLocPack, LocError> {
             .is_some_and(|n| n.eq_ignore_ascii_case("pack.json"))
     });
 
-    // Check for Paradigm A (`localization.blk`).
-    let blk_path = all_files.iter().find(|p| {
-        p.file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.eq_ignore_ascii_case("localization.blk"))
-    });
+    // Check for Paradigm A (`localization.blk`) — collect ALL matching files so sibling variants
+    // (e.g. Simplified vs Traditional Chinese) are preserved instead of silently dropped.
+    let blk_paths: Vec<&PathBuf> = all_files
+        .iter()
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("localization.blk"))
+        })
+        .collect();
 
-    if let Some(blk_file) = blk_path {
-        let blk = LocalizationBlk::parse_file(blk_file)?;
-        let custom_entries = blk.custom_overlay_entries();
-        if !custom_entries.is_empty() {
+    if !blk_paths.is_empty() {
+        struct ParsedModularBlk {
+            blk_file: PathBuf,
+            blk_dir: PathBuf,
+            modular_csv_files: Vec<(String, PathBuf)>,
+            unreferenced_modular_csvs: Vec<(String, PathBuf)>,
+        }
+        let mut valid_blks: Vec<ParsedModularBlk> = Vec::new();
+
+        for blk_file in blk_paths {
+            let Ok(blk) = LocalizationBlk::parse_file(blk_file) else {
+                continue;
+            };
+            let custom_entries = blk.custom_overlay_entries();
+            if custom_entries.is_empty() {
+                continue;
+            }
             let blk_dir = blk_file.parent().unwrap_or(root).to_path_buf();
             let mut modular_csv_files = Vec::new();
             let mut referenced_lower: BTreeSet<String> = BTreeSet::new();
@@ -263,6 +306,10 @@ pub fn inspect_loc_directory(root: &Path) -> Result<DetectedLocPack, LocError> {
                 if let Some((subdir, _)) = rel.split_once('/') {
                     custom_subdirs.insert(subdir.to_ascii_lowercase());
                 }
+            }
+
+            if modular_csv_files.is_empty() {
+                continue;
             }
 
             // Detect extra CSVs placed inside the custom modular subdirs (e.g. `cnmod_armour_class.csv` in #8730).
@@ -283,19 +330,32 @@ pub fn inspect_loc_directory(root: &Path) -> Result<DetectedLocPack, LocError> {
                 }
             }
 
-            if !modular_csv_files.is_empty() {
-                return Ok(DetectedLocPack {
-                    paradigm: LocParadigm::ModularBlkOverlay,
-                    root_dir: blk_dir,
-                    localization_blk: Some(blk_file.clone()),
-                    modular_csv_files,
-                    unreferenced_modular_csvs,
-                    csv_candidates: Vec::new(),
-                    multi_variant_groups: BTreeMap::new(),
-                    pack_json: None,
-                    skipped_mission_csvs: Vec::new(),
-                });
-            }
+            valid_blks.push(ParsedModularBlk {
+                blk_file: blk_file.clone(),
+                blk_dir,
+                modular_csv_files,
+                unreferenced_modular_csvs,
+            });
+        }
+
+        if !valid_blks.is_empty() {
+            let first = valid_blks.remove(0);
+            let extra_modular_blks: Vec<(PathBuf, Vec<(String, PathBuf)>)> = valid_blks
+                .into_iter()
+                .map(|entry| (entry.blk_file, entry.modular_csv_files))
+                .collect();
+            return Ok(DetectedLocPack {
+                paradigm: LocParadigm::ModularBlkOverlay,
+                root_dir: first.blk_dir,
+                localization_blk: Some(first.blk_file),
+                modular_csv_files: first.modular_csv_files,
+                unreferenced_modular_csvs: first.unreferenced_modular_csvs,
+                extra_modular_blks,
+                csv_candidates: Vec::new(),
+                multi_variant_groups: BTreeMap::new(),
+                pack_json: None,
+                skipped_mission_csvs: Vec::new(),
+            });
         }
     }
 
@@ -331,6 +391,9 @@ pub fn inspect_loc_directory(root: &Path) -> Result<DetectedLocPack, LocError> {
 
         if is_mission_or_testdrive_csv(&file_name, &table) {
             skipped_mission_csvs.push(path.clone());
+            continue;
+        }
+        if !is_valid_wt_loc_csv(&table) {
             continue;
         }
 
@@ -372,6 +435,7 @@ pub fn inspect_loc_directory(root: &Path) -> Result<DetectedLocPack, LocError> {
             localization_blk: None,
             modular_csv_files: Vec::new(),
             unreferenced_modular_csvs: Vec::new(),
+            extra_modular_blks: Vec::new(),
             csv_candidates,
             multi_variant_groups: BTreeMap::new(),
             pack_json: Some(metadata),
@@ -413,6 +477,7 @@ pub fn inspect_loc_directory(root: &Path) -> Result<DetectedLocPack, LocError> {
         localization_blk: None,
         modular_csv_files: Vec::new(),
         unreferenced_modular_csvs: Vec::new(),
+        extra_modular_blks: Vec::new(),
         csv_candidates,
         multi_variant_groups,
         pack_json: None,

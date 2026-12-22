@@ -14,11 +14,12 @@ use wingman_config::{
 use wingman_game::GamePaths;
 use wingman_loc::{LocSourceKind, LocSourceRecord, LocWorkspace};
 use wingman_mods::{
-    ArchiveFormat, ExtractBudget, ImportOptions, ImportedMod, ModKind, ModsError, ReconcileOptions,
-    RejectedReason, SecurityViolation, SniffOutcome, SniffWarning, SurfaceMask, VariantMetadata,
-    classify_bank_domain, compute_sound_conflicts, detect_source_format,
-    extract_loc_pack_for_diff_from_extracted, extract_source, fix_skin_extension_mismatches,
-    import_from_extracted, import_from_path, reconcile_playset, sanitize_archive_path,
+    ArchiveFormat, DuplicateMatchReason, ExtractBudget, ImportOptions, ImportedMod, ModKind,
+    ModsError, ReconcileOptions, RejectedReason, SecurityViolation, SniffOutcome, SniffWarning,
+    SurfaceMask, VariantMetadata, classify_bank_domain, compute_sound_conflicts,
+    detect_source_format, extract_loc_pack_for_diff_from_extracted, extract_source,
+    fix_skin_extension_mismatches, import_from_extracted, import_from_path,
+    populate_existing_matches, reconcile_playset, sanitize_archive_path,
     scan_and_adopt_user_sights, scan_and_adopt_user_skins, sniff_path, sniff_path_staged,
     sniff_path_with_budget,
 };
@@ -1667,4 +1668,262 @@ fn content_free_mission_uses_junction_and_parallel_bulk_deletion_cleans_up() {
     assert!(!pure_dst.exists());
     assert!(!content_dst.exists());
     assert!(!wt_root.join("content/pkg_local/levels/map.bin").exists());
+}
+
+#[test]
+fn mixed_kind_bundle_emits_all_categories_and_imports_cleanly() {
+    let dir = TempDir::new().unwrap();
+    let pack = dir.path().join("ThemeBundle");
+    fs::create_dir_all(pack.join("SkinA")).unwrap();
+    fs::create_dir_all(pack.join("Audio/sound/mod")).unwrap();
+    fs::create_dir_all(pack.join("germ_leopard_2a7v")).unwrap();
+
+    // Skin with `.tga` -> `.dds` extension mismatch
+    fs::write(
+        pack.join("SkinA/us_m1a2_abrams.blk"),
+        r#"name:t="user"
+replace_tex { from:t="us_m1a2_body_c*" to:t="body_c.tga" }
+"#,
+    )
+    .unwrap();
+    fs::write(pack.join("SkinA/body_c.dds"), b"DDS fake").unwrap();
+
+    // Sound with valid RIFF header + VWS domain
+    fs::write(
+        pack.join("Audio/sound/mod/aircraft_vws_zh.bank"),
+        b"RIFF\x24\x00\x00\x00FEV ",
+    )
+    .unwrap();
+
+    // Bare vehicle-folder sight without outer `UserSights/`
+    fs::write(
+        pack.join("germ_leopard_2a7v/leopard.blk"),
+        "crosshairHorVertSize:p2=3, 2\nthousandth:t=\"nato\"\ndrawLines {}\n",
+    )
+    .unwrap();
+
+    let sniff = sniff_path(&pack).unwrap();
+    let SniffOutcome::Ready {
+        variants,
+        mutually_exclusive,
+        ..
+    } = &sniff.outcome
+    else {
+        panic!("expected Ready for mixed bundle, got {:?}", sniff.outcome);
+    };
+    assert!(!mutually_exclusive);
+    assert_eq!(variants.len(), 3);
+    assert!(variants.iter().any(|v| v.kind == ModKind::Sound));
+    assert!(variants.iter().any(|v| v.kind == ModKind::Skin));
+    assert!(variants.iter().any(|v| v.kind == ModKind::Sight));
+
+    // Skin mismatch warning emitted
+    assert!(sniff.warnings.iter().any(|w| matches!(
+        w,
+        SniffWarning::SkinTextureExtensionMismatch { mismatched, .. } if mismatched.len() == 1
+    )));
+
+    // Bare `<vehicle_id>/*.blk` sight preserves structured vehicle scope
+    let sight_v = variants.iter().find(|v| v.kind == ModKind::Sight).unwrap();
+    match &sight_v.metadata {
+        VariantMetadata::Sight {
+            has_usersights_structure,
+            vehicle_targets,
+            ..
+        } => {
+            assert!(*has_usersights_structure);
+            assert_eq!(vehicle_targets, &vec!["germ_leopard_2a7v".to_string()]);
+        }
+        other => panic!("expected Sight metadata, got {other:?}"),
+    }
+
+    // VWS domain classified accurately
+    let sound_v = variants.iter().find(|v| v.kind == ModKind::Sound).unwrap();
+    match &sound_v.metadata {
+        VariantMetadata::Sound { domain_tags, .. } => {
+            assert!(domain_tags.contains(&SoundDomainTag::Vws));
+        }
+        other => panic!("expected Sound metadata, got {other:?}"),
+    }
+
+    // Import all 3 variants in one call and verify IdenticalContent fingerprint match
+    let data_dir = dir.path().join("data");
+    let data_paths = DataPaths::from_root(data_dir);
+    let mut library = ModLibrary::default();
+    let report =
+        import_from_path(&pack, &data_paths, &mut library, &ImportOptions::default()).unwrap();
+    assert_eq!(report.imported.len(), 3);
+    assert_eq!(library.skins.len(), 1);
+    assert_eq!(library.sounds.len(), 1);
+    assert_eq!(library.sights.len(), 1);
+
+    let mut resniff = sniff_path(&pack).unwrap();
+    populate_existing_matches(&mut resniff, &library);
+    let SniffOutcome::Ready { variants, .. } = &resniff.outcome else {
+        panic!("expected Ready");
+    };
+    for v in variants {
+        assert!(
+            v.existing_matches
+                .iter()
+                .any(|m| m.reason == DuplicateMatchReason::IdenticalContent),
+            "expected IdenticalContent for variant {:?}, got {:?}",
+            v.id,
+            v.existing_matches
+        );
+    }
+}
+
+#[test]
+fn multi_nested_archives_and_directory_archives_unwrap_with_outer_preview() {
+    let dir = TempDir::new().unwrap();
+
+    // Inner zip 1: sound v1
+    let z1 = dir.path().join("v1_pack.zip");
+    create_zip(
+        &z1,
+        &[(
+            b"v1/sound/mod/crew_dialogs_ground_zh.bank",
+            b"RIFF\x10\x00\x00\x00FEV ",
+            None,
+        )],
+    );
+    // Inner zip 2: sound v2 (same bank name -> mutually exclusive variants with meaningful names!)
+    let z2 = dir.path().join("v2_pack.zip");
+    create_zip(
+        &z2,
+        &[(
+            b"v2/sound/mod/crew_dialogs_ground_zh.bank",
+            b"RIFF\x12\x00\x00\x00FEV !!",
+            None,
+        )],
+    );
+
+    // Outer folder containing both zips + an outer preview image
+    let folder = dir.path().join("DownloadFolder");
+    fs::create_dir_all(&folder).unwrap();
+    fs::copy(&z1, folder.join("v1_pack.zip")).unwrap();
+    fs::copy(&z2, folder.join("v2_pack.zip")).unwrap();
+    fs::write(folder.join("preview.png"), b"\x89PNG\r\n\x1a\nfake").unwrap();
+
+    let sniff = sniff_path(&folder).unwrap();
+    assert!(sniff.preview_bytes.is_some());
+    let SniffOutcome::Ready {
+        kind,
+        variants,
+        mutually_exclusive,
+    } = &sniff.outcome
+    else {
+        panic!("expected Ready, got {:?}", sniff.outcome);
+    };
+    assert_eq!(*kind, ModKind::Sound);
+    assert!(*mutually_exclusive);
+    assert_eq!(variants.len(), 2);
+    // Labels must skip generic `sound`/`mod` segments
+    assert!(variants.iter().any(|v| v.label == "v1"));
+    assert!(variants.iter().any(|v| v.label == "v2"));
+}
+
+#[test]
+fn invalid_bank_header_and_binary_blk_emit_clear_warnings() {
+    let dir = TempDir::new().unwrap();
+    let pack = dir.path().join("DiagPack");
+    fs::create_dir_all(&pack).unwrap();
+    fs::write(pack.join("broken.bank"), b"NOT_FMOD_DATA").unwrap();
+    // Binary BLK header (`\x00BBF`)
+    fs::write(pack.join("compiled.blk"), b"\x00BBF\x03\x00\x00\x00").unwrap();
+
+    let sniff = sniff_path(&pack).unwrap();
+    assert!(sniff.warnings.iter().any(|w| matches!(
+        w,
+        SniffWarning::InvalidBankFiles { files } if files.iter().any(|f| f.ends_with("broken.bank"))
+    )));
+    assert!(sniff.warnings.iter().any(|w| matches!(
+        w,
+        SniffWarning::BinaryBlkSkipped { files } if files.iter().any(|f| f.ends_with("compiled.blk"))
+    )));
+}
+
+#[test]
+fn multi_paradigm_a_loc_variant_selection_extracts_chosen_blk_for_diff_and_import() {
+    let dir = TempDir::new().unwrap();
+    let pack = dir.path().join("MultiBlkLoc");
+    let sc_dir = pack.join("Simplified/lang");
+    let tc_dir = pack.join("Traditional/lang");
+    fs::create_dir_all(sc_dir.join("my_mod")).unwrap();
+    fs::create_dir_all(tc_dir.join("my_mod")).unwrap();
+
+    let blk = r#"locTable {
+  file:t="%lang/my_mod/menu_override.csv"
+}
+"#;
+    fs::write(sc_dir.join("localization.blk"), blk).unwrap();
+    fs::write(tc_dir.join("localization.blk"), blk).unwrap();
+    fs::write(
+        sc_dir.join("my_mod/menu_override.csv"),
+        "\"<ID|readonly|noverify>\";\"<English>\";\"<Chinese>\"\n\"mainmenu/btnPlay\";\"Play\";\"开始游戏\"\n",
+    )
+    .unwrap();
+    fs::write(
+        tc_dir.join("my_mod/menu_override.csv"),
+        "\"<ID|readonly|noverify>\";\"<English>\";\"<Chinese>\"\n\"mainmenu/btnPlay\";\"Play\";\"開始遊戲\"\n",
+    )
+    .unwrap();
+
+    let sniff = sniff_path(&pack).unwrap();
+    let SniffOutcome::Ready {
+        kind: ModKind::Localization,
+        variants,
+        mutually_exclusive,
+    } = &sniff.outcome
+    else {
+        panic!("expected Ready Localization, got {:?}", sniff.outcome);
+    };
+    assert!(*mutually_exclusive);
+    assert_eq!(variants.len(), 2);
+
+    let trad = variants
+        .iter()
+        .find(|v| v.label == "Traditional")
+        .expect("Traditional variant present");
+    assert_eq!(trad.id, "loc-a1");
+
+    // 1. Diff preview for loc-a1 must read Traditional's CSV, not Simplified's.
+    let diff = wingman_mods::extract_loc_pack_for_diff(&pack, Some(&trad.id), false).unwrap();
+    assert_eq!(diff.selected_variant_id, trad.id);
+    let trad_val = diff
+        .patches
+        .get("menu.csv")
+        .and_then(|m| m.get("mainmenu/btnPlay"))
+        .and_then(|l| l.get("Chinese"))
+        .map(String::as_str);
+    assert_eq!(trad_val, Some("開始遊戲"));
+
+    // 2. Importing loc-a1 must persist Traditional's overlay.
+    let data_dir = dir.path().join("data");
+    let data_paths = DataPaths::from_root(data_dir);
+    let mut library = ModLibrary::default();
+    let report = import_from_path(
+        &pack,
+        &data_paths,
+        &mut library,
+        &ImportOptions {
+            selected_variant_ids: vec![trad.id.clone()],
+            ..ImportOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(report.imported.len(), 1);
+    let ImportedMod::Localization(rec) = &report.imported[0] else {
+        panic!("expected ImportedMod::Localization");
+    };
+    let overlay =
+        wingman_loc::LocOverlay::load_json(&rec.stored_path.join("overlay.json")).unwrap();
+    let imported_val = overlay
+        .patches
+        .get("menu.csv")
+        .and_then(|m| m.get("mainmenu/btnPlay"))
+        .and_then(|l| l.get("Chinese"))
+        .map(String::as_str);
+    assert_eq!(imported_val, Some("開始遊戲"));
 }

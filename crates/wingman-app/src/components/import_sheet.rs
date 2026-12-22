@@ -1063,6 +1063,26 @@ fn format_warning(warning: &SniffWarning) -> (SemanticTone, String) {
             SemanticTone::Info,
             rust_i18n::t!("import.warning.nested_archive", name = inner_archive).into_owned(),
         ),
+        SniffWarning::SkinTextureExtensionMismatch {
+            variant_id,
+            mismatched,
+        } => (
+            SemanticTone::Warning,
+            rust_i18n::t!(
+                "import.warning.skin_ext_mismatch",
+                variant = variant_id,
+                count = mismatched.len()
+            )
+            .into_owned(),
+        ),
+        SniffWarning::BinaryBlkSkipped { files } => (
+            SemanticTone::Warning,
+            rust_i18n::t!("import.warning.binary_blk", count = files.len()).into_owned(),
+        ),
+        SniffWarning::InvalidBankFiles { files } => (
+            SemanticTone::Warning,
+            rust_i18n::t!("import.warning.invalid_bank", count = files.len()).into_owned(),
+        ),
     }
 }
 
@@ -1094,6 +1114,9 @@ fn format_variant_metadata(
 /// Formats a [`DuplicateMatchReason`] into a concise localized pill label.
 pub fn format_match_reason(reason: &DuplicateMatchReason) -> String {
     match reason {
+        DuplicateMatchReason::IdenticalContent => {
+            rust_i18n::t!("import_playset.match_reason.identical_content").into_owned()
+        }
         DuplicateMatchReason::SameDisplayName => {
             rust_i18n::t!("import_playset.match_reason.same_name").into_owned()
         }

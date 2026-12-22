@@ -53,7 +53,8 @@ pub use skin::{
 pub use sniff::{
     DuplicateMatchReason, ExistingModMatch, ImportPlan, ImportVariant, IncompleteReason, ModKind,
     RejectedReason, SniffOutcome, SniffResult, SniffWarning, UnsupportedKind, VariantMetadata,
-    detect_existing_matches, sniff_extracted, sniff_extracted_with_loc_cache, sniff_path,
+    compute_dir_fingerprint, detect_existing_matches, detect_variant_matches,
+    populate_existing_matches, sniff_extracted, sniff_extracted_with_loc_cache, sniff_path,
     sniff_path_staged, sniff_path_with_budget,
 };
 pub use sound::{
