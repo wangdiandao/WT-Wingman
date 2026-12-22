@@ -3289,9 +3289,6 @@ impl Render for AppShell {
                 });
             })
             .child(self.render_title_bar(window, cx))
-            .when_some(busy_msg, |root, msg| {
-                root.child(LinearProgress::new("wingman-busy-progress", msg).indeterminate())
-            })
             .child(
                 div()
                     .flex_1()
@@ -3302,6 +3299,7 @@ impl Render for AppShell {
                     .child(self.render_sidebar(window, cx))
                     .child(
                         div()
+                            .id("wingman-main-outlet")
                             .flex_1()
                             .min_w_0()
                             .min_h_0()
@@ -3309,6 +3307,20 @@ impl Render for AppShell {
                             .bg(role_color(ColorRole::Surface, window, cx))
                             .child(outlet),
                     )
+                    .when_some(busy_msg, |area, msg| {
+                        area.child(
+                            div()
+                                .id("wingman-busy-progress-overlay")
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .right_0()
+                                .child(
+                                    LinearProgress::new("wingman-busy-progress", msg)
+                                        .indeterminate(),
+                                ),
+                        )
+                    })
                     .when(dragging_external, |area| {
                         area.child(self.render_drag_overlay(window, cx))
                     }),
