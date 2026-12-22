@@ -73,11 +73,10 @@ impl Playset {
     /// Enables or disables a sound mod inside this playset.
     ///
     /// Newly enabled sound mods are appended at the lowest priority (end of `enabled_sounds`).
+    /// Per-bank customizations in `disabled_sound_banks` are preserved across disable/re-enable
+    /// toggles and are only pruned when the sound mod is removed from the library.
     pub fn set_sound_enabled(&mut self, mod_id: &str, enabled: bool) {
         toggle_vec_id(&mut self.enabled_sounds, mod_id, enabled);
-        if !enabled {
-            self.disabled_sound_banks.remove(mod_id);
-        }
     }
 
     /// Reorders enabled sound mods according to `ordered_ids`.

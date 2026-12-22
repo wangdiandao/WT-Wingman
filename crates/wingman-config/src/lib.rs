@@ -1141,4 +1141,48 @@ playsets = []
         assert!(idx.contains(ModKind::Mission, "mission-idx"));
         assert!(!idx.contains(ModKind::Skin, "snd-idx"));
     }
+
+    #[test]
+    fn sound_disable_preserves_disabled_banks_and_new_config_fields_roundtrip() {
+        // 1. Disabling and re-enabling a sound mod must preserve per-bank customizations.
+        let mut ps = Playset::new("ps-snd", "Audio");
+        ps.set_sound_enabled("snd-1", true);
+        ps.set_sound_bank_disabled("snd-1", "tanks_weapons.bank", true);
+        assert!(ps.is_sound_bank_disabled("snd-1", "tanks_weapons.bank"));
+
+        ps.set_sound_enabled("snd-1", false);
+        assert!(!ps.is_mod_enabled(ModKind::Sound, "snd-1"));
+        assert!(
+            ps.is_sound_bank_disabled("snd-1", "tanks_weapons.bank"),
+            "disabling a sound mod must preserve disabled_sound_banks"
+        );
+
+        ps.set_sound_enabled("snd-1", true);
+        assert!(ps.is_sound_bank_disabled("snd-1", "tanks_weapons.bank"));
+
+        // 2. LocalMachineConfig.user_sights_dir_override and DeploymentLedger.hangar_blk_managed
+        // round-trip cleanly and default safely for legacy configs.
+        let dir = TempDir::new().unwrap();
+        let paths = DataPaths::from_root(dir.path().join("data"));
+        paths.ensure_dirs().unwrap();
+
+        let mut store = ConfigStore::open(paths.clone()).unwrap();
+        let custom_sights = PathBuf::from(
+            r"C:\Users\Pilot\Documents\My Games\WarThunder\Saves\12345\production\UserSights",
+        );
+        store.local.user_sights_dir_override = Some(custom_sights.clone());
+        store.ledger.hangar_blk_managed = true;
+        store.save_all().unwrap();
+
+        let reopened = ConfigStore::open(paths).unwrap();
+        assert_eq!(
+            reopened.local.user_sights_dir_override.as_deref(),
+            Some(custom_sights.as_path())
+        );
+        assert!(reopened.ledger.hangar_blk_managed);
+
+        let mut cleared = reopened.ledger.clone();
+        cleared.clear();
+        assert!(!cleared.hangar_blk_managed);
+    }
 }
