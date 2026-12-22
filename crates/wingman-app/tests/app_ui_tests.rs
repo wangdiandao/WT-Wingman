@@ -1179,11 +1179,13 @@ fn hero_card_palette_distinguishes_light_green_running_and_idle_states() {
         assert_eq!(running.version_pill_bg, expected_content.opacity(0.14));
         assert_eq!(running.version_pill_fg, expected_content);
         assert_eq!(running.status_accent, Some(expected_accent));
+        assert_eq!(running.border, Some(expected_accent.opacity(0.34)));
         assert_eq!(idle_configured.status_accent, None);
+        assert_eq!(idle_configured.border, None);
         if is_dark {
             assert!(
                 running.container.l < 0.25,
-                "dark-mode running hero must remain glare-free deep sage (l < 0.25), got l={}",
+                "dark-mode running hero must remain glare-free deep slate-teal (l < 0.25), got l={}",
                 running.container.l
             );
             assert!(
@@ -1193,21 +1195,21 @@ fn hero_card_palette_distinguishes_light_green_running_and_idle_states() {
             );
         } else {
             assert!(
-                running.container.l > 0.75,
-                "light-mode running hero must stay clearly light green (l > 0.75), got l={}",
+                running.container.l > 0.85,
+                "light-mode running hero must stay softly tinted frost-teal (l > 0.85), got l={}",
                 running.container.l
             );
         }
         assert!(
-            running.container.s < 0.35,
-            "running hero in {appearance:?} must be soft and low-saturation (s < 0.35), got s={}",
+            running.container.s < 0.55,
+            "running hero in {appearance:?} must stay calm and glare-free (s < 0.55), got s={}",
             running.container.s
         );
 
         let [_, r, g, b] = expected_bg_argb.to_be_bytes();
         assert!(
-            g > r && g > b,
-            "running hero color in {appearance:?} must be green-dominant, got rgb({r},{g},{b})"
+            g > r && b > r,
+            "running hero color in {appearance:?} must be cool slate-teal (g,b > r), got rgb({r},{g},{b})"
         );
         assert_ne!(
             running.container, idle_configured.container,
@@ -5165,8 +5167,8 @@ drawCircles {
 
             let search_bounds = window.find("manage-search-input").bounds();
             assert!(
-                (f32::from(search_bounds.size.height) - 36.0).abs() <= 0.5,
-                "Manage search field must stay at exact 36px height, got {:?}",
+                (f32::from(search_bounds.size.height) - 32.0).abs() <= 0.5,
+                "Manage search field must stay at exact 32px height, got {:?}",
                 search_bounds.size.height
             );
             window.click("manage-search-input", cx);
@@ -5192,7 +5194,7 @@ drawCircles {
             window.click("manage-search-clear", cx);
             window.render_frame(cx);
 
-            // Localization toolbar: removed `loc-modified-only-chip` + locked 36px search box height
+            // Localization toolbar: removed `loc-modified-only-chip` + locked 32px search box height
             window.click(
                 (ElementId::from("manage-category-group"), "localization"),
                 cx,
@@ -5204,8 +5206,8 @@ drawCircles {
             );
             let loc_bounds = window.find("loc-search-input").bounds();
             assert!(
-                (f32::from(loc_bounds.size.height) - 36.0).abs() <= 0.5,
-                "Localization search field must stay at exact 36px height, got {:?}",
+                (f32::from(loc_bounds.size.height) - 32.0).abs() <= 0.5,
+                "Localization search field must stay at exact 32px height, got {:?}",
                 loc_bounds.size.height
             );
             window.click("loc-search-input", cx);

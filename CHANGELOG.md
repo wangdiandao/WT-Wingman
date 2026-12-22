@@ -4,6 +4,14 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 ## Unreleased
 
+## 0.1.1 - 2026-12-22
+
+### UI & UX
+
+- Refined WT-Wingman's default color palette to a crisp slate-and-avionics-blue scheme (`#4E9AF1` seed with tuned dark/light surface contrast and a calm slate-teal War Thunder running Hero Card) and streamlined the Manage filter toolbar to a compact `32px` hierarchy (ghost status toggles, icon-only favorite/sort/multi-select buttons, compact search input, and a `Filled` primary Import split button).
+
+**Full Changelog**: https://github.com/wangdiandao/WT-Wingman/compare/v0.1.0...v0.1.1
+
 ## 0.1.0 - 2026-12-22
 
 ### System & Packaging
