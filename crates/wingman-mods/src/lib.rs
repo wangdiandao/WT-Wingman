@@ -6,6 +6,7 @@
 //! user-customization surfaces (`UserSkins/`, `sound/mod/`, `UserSights/`, `UserMissions/`,
 //! `lang/`, root hangar `.blk`, `content/pkg_local/`, `config.blk`).
 
+pub mod adopt;
 pub mod archive;
 pub mod deployer;
 pub mod error;
@@ -17,6 +18,11 @@ pub mod skin;
 pub mod sniff;
 pub mod sound;
 
+pub use adopt::{
+    AdoptCandidate, AdoptCandidateMetadata, AdoptCommitOptions, AdoptCommitReport, AdoptSkipReason,
+    AdoptSkippedItem, AdoptWarning, AdoptedLocCandidate, LocalScanReport, commit_adopt_candidates,
+    scan_local_game_surfaces,
+};
 pub use archive::{
     ArchiveFormat, DANGEROUS_EXTENSIONS, DEFAULT_MAX_FILES, DEFAULT_MAX_NESTED_DEPTH,
     DEFAULT_MAX_TOTAL_BYTES, ExtractBudget, ExtractedFile, ExtractedSource, detect_archive_magic,

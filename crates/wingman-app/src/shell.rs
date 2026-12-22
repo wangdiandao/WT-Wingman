@@ -30,6 +30,7 @@ use wingman_core::{
     UnsupportedKind,
 };
 
+use crate::components::adopt_sheet::{AdoptSession, AdoptSheetCallbacks, render_adopt_sheet};
 use crate::components::import_sheet::{
     ImportSession, ImportSheetCallbacks, localized_import_preview_labels, needs_confirmation_sheet,
     render_import_sheet,
@@ -141,6 +142,12 @@ pub struct AppShell {
     import_error_dialog: Entity<DialogState>,
     import_error_message: SharedString,
 
+    // Two-stage Local Surface Adoption confirmation SideSheet
+    adopt_sheet_state: Entity<DialogState>,
+    adopt_sheet_scroll: ScrollHandle,
+    adopt_session: Option<AdoptSession>,
+    adopt_scanning: bool,
+
     // Tracks whether the active GPUI drag is an OS ExternalPaths file drop (never internal DnD)
     dragging_external_paths: bool,
 
@@ -190,6 +197,7 @@ impl AppShell {
         let import_sheet_state = cx.new(DialogState::new);
         let sight_scope_input = cx.new(|cx| TextFieldState::new(window, cx));
         let import_error_dialog = cx.new(DialogState::new);
+        let adopt_sheet_state = cx.new(DialogState::new);
 
         let toast_host = snackbar.clone();
         let make_toast = move || {
@@ -343,28 +351,12 @@ impl AppShell {
                     let _ = weak.update(cx, |shell, cx| shell.prompt_import_folder(window, cx));
                 })
             },
-            on_adopt_skins: {
+            on_adopt_local: {
                 let weak = weak_shell.clone();
-                Rc::new(move |window, cx| {
-                    let _ = weak.update(cx, |shell, cx| shell.run_adopt_skins(window, cx));
-                })
-            },
-            on_adopt_sights: {
-                let weak = weak_shell.clone();
-                Rc::new(move |window, cx| {
-                    let _ = weak.update(cx, |shell, cx| shell.run_adopt_sights(window, cx));
-                })
-            },
-            on_adopt_sounds: {
-                let weak = weak_shell.clone();
-                Rc::new(move |window, cx| {
-                    let _ = weak.update(cx, |shell, cx| shell.run_adopt_sounds(window, cx));
-                })
-            },
-            on_adopt_missions: {
-                let weak = weak_shell.clone();
-                Rc::new(move |window, cx| {
-                    let _ = weak.update(cx, |shell, cx| shell.run_adopt_missions(window, cx));
+                Rc::new(move |filter_kind, window, cx| {
+                    let _ = weak.update(cx, |shell, cx| {
+                        shell.run_scan_local_surfaces(filter_kind, window, cx);
+                    });
                 })
             },
             on_toggle_mod: {
@@ -574,6 +566,10 @@ impl AppShell {
             import_in_flight: false,
             import_error_dialog,
             import_error_message: SharedString::default(),
+            adopt_sheet_state,
+            adopt_sheet_scroll: ScrollHandle::new(),
+            adopt_session: None,
+            adopt_scanning: false,
             dragging_external_paths: false,
             store_notify_gen: 0,
             home_synced_gen: 0,
@@ -1403,144 +1399,155 @@ impl AppShell {
         .detach();
     }
 
-    fn run_adopt_skins(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (core, manage_playset_id) = {
-            let s = self.store.read(cx);
-            (s.core_handle(), s.manage_playset_id().map(str::to_owned))
-        };
-        let store = self.store.clone();
-        let snackbar = self.snackbar.clone();
+    fn run_scan_local_surfaces(
+        &mut self,
+        filter_kind: Option<ModKind>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.adopt_scanning {
+            return;
+        }
+        self.adopt_scanning = true;
+        self.store.update(cx, |s, cx| {
+            s.set_busy_message(Some(rust_i18n::t!("adopt.scanning").into_owned()), cx);
+        });
+        let core = self.store.read(cx).core_handle();
 
-        cx.spawn_in(window, async move |_, cx| {
-            let (res, active_snap, manage_snap) = cx
+        cx.spawn_in(window, async move |weak, cx| {
+            let res = cx
                 .background_executor()
                 .spawn(async move {
-                    lock_and_run_for_manage(&core, manage_playset_id, |c| {
-                        c.adopt_existing_user_skins().map_err(Box::new)
-                    })
+                    let mut guard = core.lock().expect("WingmanCore mutex poisoned");
+                    guard.scan_local_surfaces(filter_kind).map_err(Box::new)
                 })
                 .await;
 
-            let _ = cx.update(|window, cx| {
-                store.update(cx, |s, cx| s.apply_snapshots(active_snap, manage_snap, cx));
-                let msg = match res {
-                    Ok(adopted) if !adopted.is_empty() => {
-                        rust_i18n::t!("manage.adopt_skins_done", count = adopted.len()).into_owned()
+            let _ = weak.update_in(cx, |shell, window, cx| {
+                shell.adopt_scanning = false;
+                shell.store.update(cx, |s, cx| s.set_busy_message(None, cx));
+                match res {
+                    Ok(report) if report.candidates.is_empty() => {
+                        let msg = match filter_kind {
+                            Some(ModKind::Skin) => {
+                                rust_i18n::t!("manage.adopt_skins_none").into_owned()
+                            }
+                            Some(ModKind::Sight) => {
+                                rust_i18n::t!("manage.adopt_sights_none").into_owned()
+                            }
+                            Some(ModKind::Sound) => {
+                                rust_i18n::t!("manage.adopt_sounds_none").into_owned()
+                            }
+                            Some(ModKind::Hangar) => {
+                                rust_i18n::t!("manage.adopt_hangars_none").into_owned()
+                            }
+                            Some(ModKind::Mission) => {
+                                rust_i18n::t!("manage.adopt_missions_none").into_owned()
+                            }
+                            Some(ModKind::Localization) => {
+                                rust_i18n::t!("manage.adopt_localization_none").into_owned()
+                            }
+                            None => rust_i18n::t!("adopt.none_found").into_owned(),
+                        };
+                        shell.show_toast(msg, window, cx);
                     }
-                    Ok(_) => rust_i18n::t!("manage.adopt_skins_none").into_owned(),
-                    Err(err) => format_core_error(&err),
-                };
-                snackbar.update(cx, |host, cx| {
-                    host.replace(Snackbar::new(msg), window, cx);
-                });
+                    Ok(report) => {
+                        shell.adopt_session = Some(AdoptSession::from_report(report));
+                        shell
+                            .adopt_sheet_state
+                            .update(cx, |d, cx| d.open(window, cx));
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        shell.show_toast(format_core_error(&err), window, cx);
+                    }
+                }
             });
         })
         .detach();
     }
 
-    fn run_adopt_sights(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (core, manage_playset_id) = {
-            let s = self.store.read(cx);
-            (s.core_handle(), s.manage_playset_id().map(str::to_owned))
+    fn confirm_adopt_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.adopt_session.as_mut() else {
+            return;
         };
-        let store = self.store.clone();
-        let snackbar = self.snackbar.clone();
+        if session.committing {
+            return;
+        }
+        let selected_ids = session.ordered_selected_ids();
+        if selected_ids.is_empty() {
+            return;
+        }
+        let (core, manage_playset_id, enable_playset_id) = {
+            let s = self.store.read(cx);
+            let manage_id = s.manage_playset_id().map(str::to_owned);
+            let enable_id = if session.enable_in_playset && !s.is_manage_playset_locked() {
+                manage_id.clone()
+            } else {
+                None
+            };
+            (s.core_handle(), manage_id, enable_id)
+        };
+        session.committing = true;
+        self.store.update(cx, |s, cx| {
+            s.set_busy_message(Some(rust_i18n::t!("adopt.committing").into_owned()), cx);
+        });
+        cx.notify();
 
-        cx.spawn_in(window, async move |_, cx| {
+        cx.spawn_in(window, async move |weak, cx| {
             let (res, active_snap, manage_snap) = cx
                 .background_executor()
                 .spawn(async move {
                     lock_and_run_for_manage(&core, manage_playset_id, |c| {
-                        c.adopt_existing_user_sights().map_err(Box::new)
+                        c.commit_adopt_candidates(selected_ids, enable_playset_id)
+                            .map_err(Box::new)
                     })
                 })
                 .await;
 
-            let _ = cx.update(|window, cx| {
-                store.update(cx, |s, cx| s.apply_snapshots(active_snap, manage_snap, cx));
-                let msg = match res {
-                    Ok(adopted) if !adopted.is_empty() => {
-                        rust_i18n::t!("manage.adopt_sights_done", count = adopted.len())
-                            .into_owned()
-                    }
-                    Ok(_) => rust_i18n::t!("manage.adopt_sights_none").into_owned(),
-                    Err(err) => format_core_error(&err),
-                };
-                snackbar.update(cx, |host, cx| {
-                    host.replace(Snackbar::new(msg), window, cx);
+            let _ = weak.update_in(cx, |shell, window, cx| {
+                shell.store.update(cx, |s, cx| {
+                    s.set_busy_message(None, cx);
+                    s.apply_snapshots(active_snap, manage_snap, cx);
                 });
-            });
-        })
-        .detach();
-    }
+                shell.adopt_session = None;
+                shell
+                    .adopt_sheet_state
+                    .update(cx, |d, cx| d.close(window, cx));
 
-    fn run_adopt_sounds(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (core, manage_playset_id) = {
-            let s = self.store.read(cx);
-            (s.core_handle(), s.manage_playset_id().map(str::to_owned))
-        };
-        let store = self.store.clone();
-        let snackbar = self.snackbar.clone();
+                match res {
+                    Ok(report) => {
+                        let adopted_count = report.adopted.len();
+                        let failed_count = report.failed.len();
+                        if adopted_count > 0 {
+                            let msg = if failed_count > 0 {
+                                rust_i18n::t!(
+                                    "adopt.done_with_failures_toast",
+                                    count = adopted_count,
+                                    failed = failed_count
+                                )
+                                .into_owned()
+                            } else {
+                                rust_i18n::t!("adopt.done_toast", count = adopted_count)
+                                    .into_owned()
+                            };
+                            shell.show_toast(msg, window, cx);
+                        } else if let Some((_, err_msg)) = report.failed.first() {
+                            shell.show_toast(err_msg.clone(), window, cx);
+                        }
 
-        cx.spawn_in(window, async move |_, cx| {
-            let (res, active_snap, manage_snap) = cx
-                .background_executor()
-                .spawn(async move {
-                    lock_and_run_for_manage(&core, manage_playset_id, |c| {
-                        c.adopt_existing_sound_mods().map_err(Box::new)
-                    })
-                })
-                .await;
-
-            let _ = cx.update(|window, cx| {
-                store.update(cx, |s, cx| s.apply_snapshots(active_snap, manage_snap, cx));
-                let msg = match res {
-                    Ok(adopted) if !adopted.is_empty() => {
-                        rust_i18n::t!("manage.adopt_sounds_done", count = adopted.len())
-                            .into_owned()
+                        if let Some(first_loc) = report.loc_candidates.first() {
+                            shell.open_loc_diff_preview_async(
+                                first_loc.source_path.clone(),
+                                window,
+                                cx,
+                            );
+                        }
                     }
-                    Ok(_) => rust_i18n::t!("manage.adopt_sounds_none").into_owned(),
-                    Err(err) => format_core_error(&err),
-                };
-                snackbar.update(cx, |host, cx| {
-                    host.replace(Snackbar::new(msg), window, cx);
-                });
-            });
-        })
-        .detach();
-    }
-
-    fn run_adopt_missions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (core, manage_playset_id) = {
-            let s = self.store.read(cx);
-            (s.core_handle(), s.manage_playset_id().map(str::to_owned))
-        };
-        let store = self.store.clone();
-        let snackbar = self.snackbar.clone();
-
-        cx.spawn_in(window, async move |_, cx| {
-            let (res, active_snap, manage_snap) = cx
-                .background_executor()
-                .spawn(async move {
-                    lock_and_run_for_manage(&core, manage_playset_id, |c| {
-                        c.adopt_existing_user_missions().map_err(Box::new)
-                    })
-                })
-                .await;
-
-            let _ = cx.update(|window, cx| {
-                store.update(cx, |s, cx| s.apply_snapshots(active_snap, manage_snap, cx));
-                let msg = match res {
-                    Ok(adopted) if !adopted.is_empty() => {
-                        rust_i18n::t!("manage.adopt_missions_done", count = adopted.len())
-                            .into_owned()
+                    Err(err) => {
+                        shell.show_toast(format_core_error(&err), window, cx);
                     }
-                    Ok(_) => rust_i18n::t!("manage.adopt_missions_none").into_owned(),
-                    Err(err) => format_core_error(&err),
-                };
-                snackbar.update(cx, |host, cx| {
-                    host.replace(Snackbar::new(msg), window, cx);
-                });
+                }
             });
         })
         .detach();
@@ -2004,7 +2011,15 @@ impl AppShell {
                         } else {
                             rust_i18n::t!("import.imported_multi", count = count).into_owned()
                         };
-                        shell.navigate_to_manage(Some(ManageCategory::from_mod_kind(kind)), cx);
+                        let target_kind = report
+                            .import_report
+                            .imported
+                            .first()
+                            .map_or(kind, |m| m.kind());
+                        shell.navigate_to_manage(
+                            Some(ManageCategory::from_mod_kind(target_kind)),
+                            cx,
+                        );
                         shell.show_toast(msg, window, cx);
                         shell.process_next_import(window, cx);
                     }
@@ -2472,9 +2487,10 @@ impl Render for AppShell {
             SidebarRoute::Settings => self.settings.clone().into_any_element(),
         };
 
-        let (busy_msg, import_target_playset_name, vehicle_names) = {
+        let (busy_msg, import_target_playset_name, adopt_enable_disabled, vehicle_names) = {
             let store = self.store.read(cx);
-            let target_name = if store.is_manage_playset_locked() {
+            let locked = store.is_manage_playset_locked();
+            let target_name = if locked {
                 None
             } else {
                 store.manage_playset_name().map(str::to_owned)
@@ -2482,6 +2498,7 @@ impl Render for AppShell {
             (
                 store.busy_message().map(str::to_owned),
                 target_name,
+                locked,
                 std::sync::Arc::clone(&store.snapshot().overview.vehicle_names),
             )
         };
@@ -2687,6 +2704,94 @@ impl Render for AppShell {
             cx,
         );
 
+        let weak_adopt = cx.entity().downgrade();
+        let adopt_callbacks = AdoptSheetCallbacks {
+            on_toggle_candidate: {
+                let weak = weak_adopt.clone();
+                Rc::new(move |id, _, cx| {
+                    let _ = weak.update(cx, |shell, cx| {
+                        if let Some(sess) = shell.adopt_session.as_mut() {
+                            sess.toggle_candidate(&id);
+                            cx.notify();
+                        }
+                    });
+                })
+            },
+            on_toggle_all: {
+                let weak = weak_adopt.clone();
+                Rc::new(move |_, cx| {
+                    let _ = weak.update(cx, |shell, cx| {
+                        if let Some(sess) = shell.adopt_session.as_mut() {
+                            sess.toggle_all();
+                            cx.notify();
+                        }
+                    });
+                })
+            },
+            on_toggle_skipped: {
+                let weak = weak_adopt.clone();
+                Rc::new(move |_, cx| {
+                    let _ = weak.update(cx, |shell, cx| {
+                        if let Some(sess) = shell.adopt_session.as_mut() {
+                            sess.show_skipped = !sess.show_skipped;
+                            cx.notify();
+                        }
+                    });
+                })
+            },
+            on_toggle_enable: {
+                let weak = weak_adopt.clone();
+                Rc::new(move |checked, _, cx| {
+                    let _ = weak.update(cx, |shell, cx| {
+                        if let Some(sess) = shell.adopt_session.as_mut() {
+                            sess.enable_in_playset = checked;
+                            cx.notify();
+                        }
+                    });
+                })
+            },
+            on_confirm: {
+                let weak = weak_adopt.clone();
+                Rc::new(move |window, cx| {
+                    let _ = weak.update(cx, |shell, cx| shell.confirm_adopt_sheet(window, cx));
+                })
+            },
+            on_cancel: {
+                let weak = weak_adopt.clone();
+                Rc::new(move |window, cx| {
+                    let _ = weak.update(cx, |shell, cx| {
+                        shell.adopt_session = None;
+                        shell
+                            .adopt_sheet_state
+                            .update(cx, |d, cx| d.close(window, cx));
+                        cx.notify();
+                    });
+                })
+            },
+            on_closed: {
+                let weak = weak_adopt;
+                Rc::new(move |_, _, cx| {
+                    let _ = weak.update(cx, |shell, _| {
+                        if shell.adopt_session.as_ref().is_some_and(|s| !s.committing) {
+                            shell.adopt_session = None;
+                        }
+                    });
+                })
+            },
+        };
+
+        let adopt_sheet = render_adopt_sheet(
+            &self.adopt_sheet_state,
+            self.adopt_session.as_ref(),
+            import_target_playset_name.as_deref(),
+            adopt_enable_disabled,
+            &vehicle_names,
+            &self.adopt_sheet_scroll,
+            adopt_callbacks,
+            window,
+            cx,
+        );
+
         div()
             .id("wingman-root-drop-zone")
             .track_focus(&self.focus_handle)
@@ -2763,6 +2868,7 @@ impl Render for AppShell {
             .child(self.render_delete_mod_dialog(cx))
             .child(self.render_import_error_dialog(cx))
             .child(import_sheet)
+            .child(adopt_sheet)
             .when_some(import_lightbox, |root, overlay| root.child(overlay))
             .child(
                 div()
