@@ -61,9 +61,8 @@ use crate::components::sight_detail_sheet::{
 };
 use crate::components::skin_detail_sheet::{
     SkinDetailCallbacks, SkinDetailExtensions, SkinDetailSession,
-    clean_skin_orphan_textures_on_core, clone_skin_for_vehicle_on_core,
-    create_skin_blk_editor_state, read_skin_blk_text_on_core, render_skin_detail_sheet_ext,
-    save_skin_blk_text_on_core,
+    clean_skin_orphan_textures_on_core, create_skin_blk_editor_state, read_skin_blk_text_on_core,
+    render_skin_detail_sheet_ext, save_skin_blk_text_on_core,
 };
 use crate::components::sound_detail_sheet::{
     SoundDetailCallbacks, SoundDetailSession, render_effective_banks_sheet,
@@ -544,7 +543,6 @@ pub struct ManageView {
     skin_detail_scroll: ScrollHandle,
     skin_detail_session: Option<SkinDetailSession>,
     skin_blk_editor: Option<Entity<EditorState>>,
-    skin_clone_search_input: Entity<TextFieldState>,
 
     // Scoped floating Sound Detail & Effective `.bank` Map SideSheets
     sound_detail_sheet: Entity<DialogState>,
@@ -585,7 +583,6 @@ impl ManageView {
         let sight_detail_sheet = cx.new(DialogState::new);
         let sight_detail_search_input = cx.new(|cx| TextFieldState::new(window, cx));
         let skin_detail_sheet = cx.new(DialogState::new);
-        let skin_clone_search_input = cx.new(|cx| TextFieldState::new(window, cx));
         let sound_detail_sheet = cx.new(DialogState::new);
         let sound_effective_sheet = cx.new(DialogState::new);
         let resource_detail_sheet = cx.new(DialogState::new);
@@ -650,15 +647,6 @@ impl ManageView {
             ),
             cx.subscribe_in(
                 &sight_detail_search_input,
-                window,
-                |_this, _, event: &TextFieldEvent, _, cx| {
-                    if matches!(event, TextFieldEvent::Change) {
-                        cx.notify();
-                    }
-                },
-            ),
-            cx.subscribe_in(
-                &skin_clone_search_input,
                 window,
                 |_this, _, event: &TextFieldEvent, _, cx| {
                     if matches!(event, TextFieldEvent::Change) {
@@ -787,7 +775,6 @@ impl ManageView {
             skin_detail_scroll: ScrollHandle::new(),
             skin_detail_session: None,
             skin_blk_editor: None,
-            skin_clone_search_input,
             sound_detail_sheet,
             sound_detail_scroll: ScrollHandle::new(),
             sound_detail_session: None,
@@ -3320,88 +3307,6 @@ impl ManageView {
                             s.blk_editor_error = Some(msg.clone().into());
                         }
                         on_toast(msg.into(), window, cx);
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    fn clone_skin_detail_to_vehicle(
-        &mut self,
-        source_blk_rel: String,
-        target_vehicle_id: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(sess) = self.skin_detail_session.as_mut() else {
-            return;
-        };
-        if sess.saving {
-            return;
-        }
-        let skin_id = sess.skin_id.clone();
-        sess.saving = true;
-        cx.notify();
-
-        let core = self.store.read(cx).core_handle();
-        let manage_playset_id = self.store.read(cx).manage_playset_id().map(str::to_owned);
-        let store = self.store.clone();
-        let on_toast = Rc::clone(&self.callbacks.on_toast);
-        let id_for_inspect = skin_id.clone();
-        let id_for_lookup = skin_id.clone();
-
-        cx.spawn_in(window, async move |weak, cx| {
-            let (res, active_snap, manage_snap, refreshed_details) = cx
-                .background_executor()
-                .spawn(async move {
-                    let (r, active_snap, manage_snap) = clone_skin_for_vehicle_on_core(
-                        &core,
-                        manage_playset_id,
-                        &skin_id,
-                        &source_blk_rel,
-                        &target_vehicle_id,
-                    );
-                    let details = if r.is_ok() {
-                        inspect_skin_on_core(&core, &id_for_inspect).ok()
-                    } else {
-                        None
-                    };
-                    (r, active_snap, manage_snap, details)
-                })
-                .await;
-
-            let _ = weak.update_in(cx, |view, window, cx| {
-                let updated_names = manage_snap
-                    .skins
-                    .items
-                    .iter()
-                    .find(|i| i.record.id == id_for_lookup)
-                    .map(|i| (i.vehicle_display_names.clone(), i.record.byte_size));
-                store.update(cx, |s, cx| s.apply_snapshots(active_snap, manage_snap, cx));
-                match res {
-                    Ok(new_blk_name) => {
-                        view.skin_clone_search_input
-                            .update(cx, |tf, cx| tf.set_value("", window, cx));
-                        if let Some(s) = view.skin_detail_session.as_mut() {
-                            s.saving = false;
-                            s.clone_picker_open = false;
-                            if let Some((names, byte_size)) = updated_names {
-                                s.vehicle_display_names = names;
-                                s.byte_size = byte_size;
-                            }
-                            if let Some(det) = refreshed_details {
-                                s.details = det;
-                            }
-                        }
-                        on_toast(new_blk_name.into(), window, cx);
-                    }
-                    Err(err) => {
-                        if let Some(s) = view.skin_detail_session.as_mut() {
-                            s.saving = false;
-                        }
-                        on_toast(format_core_error(&err).into(), window, cx);
                     }
                 }
                 cx.notify();
@@ -7604,9 +7509,7 @@ impl Render for ManageView {
             },
         };
         let skin_detail_ext = SkinDetailExtensions {
-            vehicle_names: Some(ov.vehicle_names.as_ref()),
             blk_editor_state: self.skin_blk_editor.as_ref(),
-            clone_search_input: Some(&self.skin_clone_search_input),
             on_clean_orphan_textures: Some({
                 let weak = weak_detail.clone();
                 Rc::new(move |window, cx| {
@@ -7641,34 +7544,6 @@ impl Render for ManageView {
                             sess.blk_editor_error = None;
                         }
                         cx.notify();
-                    });
-                })
-            }),
-            on_toggle_clone_picker: Some({
-                let weak = weak_detail.clone();
-                Rc::new(move |window, cx| {
-                    let _ = weak.update(cx, |view, cx| {
-                        if let Some(sess) = view.skin_detail_session.as_mut() {
-                            sess.clone_picker_open = !sess.clone_picker_open;
-                            if !sess.clone_picker_open {
-                                view.skin_clone_search_input
-                                    .update(cx, |tf, cx| tf.set_value("", window, cx));
-                            }
-                            cx.notify();
-                        }
-                    });
-                })
-            }),
-            on_clone_to_vehicle: Some({
-                let weak = weak_detail.clone();
-                Rc::new(move |source_blk_rel, target_vehicle_id, window, cx| {
-                    let _ = weak.update(cx, |view, cx| {
-                        view.clone_skin_detail_to_vehicle(
-                            source_blk_rel,
-                            target_vehicle_id,
-                            window,
-                            cx,
-                        );
                     });
                 })
             }),

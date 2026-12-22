@@ -198,9 +198,6 @@ manage:
     edit_blk_btn: "编辑 .blk"
     blk_save_btn: "保存 .blk"
     blk_close_btn: "关闭"
-    clone_vehicle_btn: "克隆到载具"
-    clone_search_placeholder: "搜索载具名称或输入载具 ID..."
-    clone_empty: "未找到匹配的载具"
   sound_detail:
     title: "音效详情"
     stale_list_banner: "有 %{count} 个音效包创建于旧大版本，建议在游戏更新后核验"

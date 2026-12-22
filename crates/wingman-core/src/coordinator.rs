@@ -7,8 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use wingman_blk::{
-    HangarParamPatch, SightGeometry, SightParamPatch, decode_blk_bytes,
-    extract_vehicle_id_from_skin_filename, parse_blk,
+    HangarParamPatch, SightGeometry, SightParamPatch, decode_blk_bytes, parse_blk,
     patch_hangar_params as blk_patch_hangar_params, patch_mission_player_unit,
     patch_sight_params as blk_patch_sight_params,
 };
@@ -40,7 +39,7 @@ use wingman_mods::{
     MissionDetails, ModKind, ReconcileOptions, ReconcileReport, SavedPreview, SightDetails,
     SightPatchReport, SkinDetails, SkinFixReport, SkinOrphanCleanReport, SniffOutcome, SniffResult,
     SniffWarning, SurfaceMask, classify_bank_domain, classify_bank_locales,
-    clean_skin_orphan_textures as mods_clean_skin_orphan_textures, clone_skin_blk_for_vehicle,
+    clean_skin_orphan_textures as mods_clean_skin_orphan_textures,
     commit_adopt_candidates as mods_commit_adopt_candidates, compute_sight_conflicts,
     compute_skin_dds_summary, compute_sound_conflicts, expand_paired_bank_names,
     extract_loc_pack_for_diff, extract_loc_pack_for_diff_from_extracted,
@@ -1479,86 +1478,6 @@ impl<P: ProcessChecker> WingmanCore<P> {
             self.rebuild_snapshot_domains(DomainMask::SKINS | DomainMask::OVERVIEW);
         }
         Ok(report)
-    }
-
-    /// Clones an existing skin `.blk` inside `skin_id`'s library folder to
-    /// `<target_vehicle_id>.blk`, refreshes the skin record (`blk_files`, `vehicle_ids`,
-    /// `missing_textures`, `byte_size`), reconciles if active, and returns the new `.blk` filename.
-    pub fn clone_skin_for_vehicle(
-        &mut self,
-        skin_id: &str,
-        source_blk_rel: &str,
-        target_vehicle_id: &str,
-    ) -> Result<String, CoreError> {
-        let skin_snapshot = self
-            .store
-            .library
-            .get_skin(skin_id)
-            .cloned()
-            .ok_or_else(|| CoreError::ModNotFound(skin_id.to_string()))?;
-
-        let enabled_in_active = self
-            .store
-            .syncable
-            .active_playset()
-            .is_some_and(|ps| ps.is_mod_enabled(ModKind::Skin, skin_id));
-        if enabled_in_active {
-            self.ensure_game_not_running()?;
-        }
-
-        let new_blk_path = clone_skin_blk_for_vehicle(
-            &skin_snapshot.stored_path,
-            source_blk_rel,
-            target_vehicle_id,
-        )?;
-        let new_blk_name = new_blk_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(str::to_owned)
-            .ok_or_else(|| {
-                wingman_mods::ModsError::InvalidImport("cloned .blk has invalid filename".into())
-            })?;
-
-        let total_bytes = directory_total_bytes(&skin_snapshot.stored_path)?;
-        let inferred_vid = extract_vehicle_id_from_skin_filename(&new_blk_name)
-            .unwrap_or_else(|| target_vehicle_id.trim().to_owned());
-
-        let mut updated_record = skin_snapshot;
-        if !updated_record
-            .blk_files
-            .iter()
-            .any(|b| b.eq_ignore_ascii_case(&new_blk_name))
-        {
-            updated_record.blk_files.push(new_blk_name.clone());
-            updated_record.blk_files.sort();
-        }
-        if !updated_record
-            .vehicle_ids
-            .iter()
-            .any(|v| v.eq_ignore_ascii_case(&inferred_vid))
-        {
-            updated_record.vehicle_ids.push(inferred_vid);
-            updated_record.vehicle_ids.sort();
-        }
-        updated_record.byte_size = total_bytes;
-        let refreshed = inspect_skin_record(&updated_record)?;
-        updated_record.missing_textures = refreshed.missing_textures;
-
-        if let Some(skin) = self.store.library.get_skin_mut(skin_id) {
-            *skin = updated_record;
-        }
-        self.store.save_library()?;
-
-        if enabled_in_active {
-            let _ = self.reconcile_if_game_configured_scoped(
-                SurfaceMask::USER_SKINS,
-                None,
-                DomainMask::SKINS,
-            )?;
-        } else {
-            self.rebuild_snapshot_domains(DomainMask::SKINS | DomainMask::OVERVIEW);
-        }
-        Ok(new_blk_name)
     }
 
     /// Reads the decoded text of a `.blk` file belonging to a managed mod (`Skin`, `Sight`,

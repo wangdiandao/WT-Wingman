@@ -11,7 +11,6 @@
 //! - Missing texture notice & lossless one-click `.tga` ↔ `.dds` extension mismatch repair
 //! - Custom tags & optional source URL metadata
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
@@ -35,16 +34,10 @@ use crate::components::detail_meta::{
     DetailMetaCallbacks, DetailMetaState, render_detail_footer, render_detail_header_bar,
     render_detail_preview_pane, render_detail_tags_and_source,
 };
-use crate::components::{
-    DETAIL_RENAME_ROW_HEIGHT_PX, TOOLBAR_CONTROL_HEIGHT_PX, render_toolbar_search_field, tonal_pill,
-};
+use crate::components::{DETAIL_RENAME_ROW_HEIGHT_PX, tonal_pill};
 use crate::icons::symbol_icon;
-use crate::store::{
-    AppCore, StoreResult, format_bytes, localized_vehicle_name, lock_and_run_for_manage,
-};
+use crate::store::{AppCore, StoreResult, format_bytes, lock_and_run_for_manage};
 use crate::theme::role_color;
-
-const MAX_CLONE_VEHICLE_RESULTS: usize = 8;
 
 /// Active Skin Detail inspection/edit session owned locally by `ManageView`.
 #[derive(Debug, Clone)]
@@ -61,7 +54,7 @@ pub struct SkinDetailSession {
     pub details: SkinDetails,
     /// `true` while a display-name rename is in flight.
     pub renaming: bool,
-    /// `true` while a `.blk` extension repair, orphan cleanup, or vehicle clone is in flight.
+    /// `true` while a `.blk` extension repair or orphan cleanup is in flight.
     pub saving: bool,
     /// `true` when the embedded `.blk` code editor card is open.
     pub blk_editor_open: bool,
@@ -75,8 +68,6 @@ pub struct SkinDetailSession {
     pub blk_editor_rel: Option<String>,
     /// Original `.blk` text loaded into the embedded editor (for dirty detection).
     pub blk_editor_original: String,
-    /// `true` when the compact "Clone to vehicle" search picker is expanded.
-    pub clone_picker_open: bool,
 }
 
 impl SkinDetailSession {
@@ -96,11 +87,10 @@ impl SkinDetailSession {
             blk_editor_error: None,
             blk_editor_rel: None,
             blk_editor_original: String::new(),
-            clone_picker_open: false,
         }
     }
 
-    /// Returns the primary `.blk` relative path for editing or cloning, if any.
+    /// Returns the primary `.blk` relative path for editing, if any.
     #[must_use]
     pub fn primary_blk_rel(&self) -> Option<&str> {
         self.blk_editor_rel
@@ -119,19 +109,13 @@ pub type SkinDetailClosedFn = Rc<dyn Fn(DialogCloseReason, &mut Window, &mut App
 pub type SkinBlkOpenFn = Rc<dyn Fn(String, &mut Window, &mut App)>;
 /// Callback invoked to save edited `.blk` text `(blk_rel, content)`.
 pub type SkinBlkSaveFn = Rc<dyn Fn(String, String, &mut Window, &mut App)>;
-/// Callback invoked to clone `(source_blk_rel, target_vehicle_id)` via `clone_skin_for_vehicle`.
-pub type SkinCloneVehicleFn = Rc<dyn Fn(String, String, &mut Window, &mut App)>;
 
 /// Optional extended data and callbacks for [`render_skin_detail_sheet_ext`], keeping
 /// [`render_skin_detail_sheet`] and [`SkinDetailCallbacks`] backwards-compatible.
 #[derive(Clone, Default)]
 pub struct SkinDetailExtensions<'a> {
-    /// Localized vehicle name map (`vehicle_id -> localized_name`) for "Clone to vehicle".
-    pub vehicle_names: Option<&'a BTreeMap<String, String>>,
     /// Embedded `wingman_editor::CodeEditor` state for `.blk` editing when open.
     pub blk_editor_state: Option<&'a Entity<EditorState>>,
-    /// Search input state for the compact "Clone to vehicle" picker.
-    pub clone_search_input: Option<&'a Entity<TextFieldState>>,
     /// Runs one-click cleanup via `WingmanCore::clean_skin_orphan_textures`.
     pub on_clean_orphan_textures: Option<SkinDetailActionFn>,
     /// Opens the embedded `.blk` editor for `blk_rel` (`read_mod_blk_text`).
@@ -140,10 +124,6 @@ pub struct SkinDetailExtensions<'a> {
     pub on_save_blk_editor: Option<SkinBlkSaveFn>,
     /// Closes the embedded `.blk` editor card.
     pub on_close_blk_editor: Option<SkinDetailActionFn>,
-    /// Toggles the compact "Clone to vehicle" picker open/closed.
-    pub on_toggle_clone_picker: Option<SkinDetailActionFn>,
-    /// Clones `source_blk_rel` to `target_vehicle_id` via `WingmanCore::clone_skin_for_vehicle`.
-    pub on_clone_to_vehicle: Option<SkinCloneVehicleFn>,
 }
 
 /// Creates a configured [`EditorState`] (`EditorLanguage::Blk`) for editing a skin `.blk` file.
@@ -165,21 +145,6 @@ pub fn clean_skin_orphan_textures_on_core(
 ) -> (StoreResult<SkinOrphanCleanReport>, AppSnapshot, AppSnapshot) {
     lock_and_run_for_manage(core, manage_playset_id, |c| {
         c.clean_skin_orphan_textures(skin_id).map_err(Box::new)
-    })
-}
-
-/// Runs [`wingman_core::WingmanCore::clone_skin_for_vehicle`] on a background thread and returns
-/// refreshed active + manage snapshots for `AppStore::apply_snapshots`.
-pub fn clone_skin_for_vehicle_on_core(
-    core: &Arc<Mutex<AppCore>>,
-    manage_playset_id: Option<String>,
-    skin_id: &str,
-    source_blk_rel: &str,
-    target_vehicle_id: &str,
-) -> (StoreResult<String>, AppSnapshot, AppSnapshot) {
-    lock_and_run_for_manage(core, manage_playset_id, |c| {
-        c.clone_skin_for_vehicle(skin_id, source_blk_rel, target_vehicle_id)
-            .map_err(Box::new)
     })
 }
 
@@ -261,7 +226,7 @@ pub fn render_skin_detail_sheet(
 }
 
 /// Renders the floating detached Skin Detail `SideSheet` with extended diagnostics (missing
-/// mipmaps, orphan texture cleanup), embedded `.blk` code editing, and "Clone to vehicle".
+/// mipmaps, orphan texture cleanup) and embedded `.blk` code editing.
 #[allow(clippy::too_many_arguments)]
 pub fn render_skin_detail_sheet_ext(
     sheet_state: &Entity<DialogState>,
@@ -629,77 +594,13 @@ fn render_body(
                 .flex_col()
                 .gap(px(8.))
                 .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.))
-                        .child(
-                            Text::title_small(
-                                rust_i18n::t!("manage.skin_detail.vehicles_title").into_owned(),
-                            )
-                            .color(ColorRole::OnSurface),
-                        )
-                        .when_some(
-                            (!sess.details.blk_files.is_empty())
-                                .then(|| ext.on_toggle_clone_picker.clone())
-                                .flatten()
-                                .filter(|_| ext.on_clone_to_vehicle.is_some()),
-                            |row, on_toggle_clone| {
-                                row.child(
-                                    Button::text(
-                                        "skin-detail-clone-toggle",
-                                        rust_i18n::t!("manage.skin_detail.clone_vehicle_btn")
-                                            .into_owned(),
-                                    )
-                                    .size(ControlSize::ExtraSmall)
-                                    .leading_icon(symbol_icon(Symbol::CONTENT_COPY))
-                                    .disabled(is_locked || sess.saving)
-                                    .on_activate(move |window, cx| on_toggle_clone(window, cx)),
-                                )
-                            },
-                        ),
+                    Text::title_small(
+                        rust_i18n::t!("manage.skin_detail.vehicles_title").into_owned(),
+                    )
+                    .color(ColorRole::OnSurface),
                 )
                 .child(pills),
         );
-    } else if !sess.details.blk_files.is_empty()
-        && let Some(on_toggle_clone) = ext.on_toggle_clone_picker.clone()
-        && ext.on_clone_to_vehicle.is_some()
-    {
-        content = content.child(
-            div().w_full().flex().justify_start().child(
-                Button::tonal(
-                    "skin-detail-clone-toggle",
-                    rust_i18n::t!("manage.skin_detail.clone_vehicle_btn").into_owned(),
-                )
-                .size(ControlSize::Small)
-                .leading_icon(symbol_icon(Symbol::CONTENT_COPY))
-                .disabled(is_locked || sess.saving)
-                .on_activate(move |window, cx| on_toggle_clone(window, cx)),
-            ),
-        );
-    }
-
-    // Compact "Clone to vehicle" search picker when expanded
-    if sess.clone_picker_open
-        && let (Some(source_blk), Some(search_input), Some(vehicle_names), Some(on_clone)) = (
-            sess.primary_blk_rel(),
-            ext.clone_search_input,
-            ext.vehicle_names,
-            ext.on_clone_to_vehicle.clone(),
-        )
-    {
-        content = content.child(render_skin_clone_picker(
-            sess,
-            source_blk,
-            search_input,
-            vehicle_names,
-            is_locked,
-            on_clone,
-            window,
-            cx,
-        ));
     }
 
     // Shared custom tags & optional source URL section
@@ -869,193 +770,4 @@ fn render_skin_blk_editor_card(
                     .readonly(is_locked || sess.blk_editor_saving),
             ),
         )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_skin_clone_picker(
-    sess: &SkinDetailSession,
-    source_blk_rel: &str,
-    search_input: &Entity<TextFieldState>,
-    vehicle_names: &BTreeMap<String, String>,
-    is_locked: bool,
-    on_clone: SkinCloneVehicleFn,
-    window: &Window,
-    cx: &App,
-) -> impl IntoElement {
-    let query = search_input.read(cx).value().trim().to_owned();
-    let candidates = search_clone_target_vehicles(&sess.details.vehicle_ids, vehicle_names, &query);
-    let fg = role_color(ColorRole::OnSurface, window, cx);
-    let muted = role_color(ColorRole::OnSurfaceVariant, window, cx);
-    let hover_bg = role_color(ColorRole::SecondaryContainer, window, cx);
-    let hover_fg = role_color(ColorRole::OnSecondaryContainer, window, cx);
-    let disabled = is_locked || sess.saving;
-
-    let mut card = div()
-        .id("skin-detail-clone-picker")
-        .w_full()
-        .p(px(12.))
-        .rounded(px(14.))
-        .bg(role_color(ColorRole::SurfaceContainerLow, window, cx))
-        .border_1()
-        .border_color(role_color(ColorRole::OutlineVariant, window, cx))
-        .flex()
-        .flex_col()
-        .gap(px(8.))
-        .child(render_toolbar_search_field(
-            "skin-detail-clone-search",
-            "skin-detail-clone-search-clear",
-            rust_i18n::t!("manage.skin_detail.clone_vehicle_btn").into_owned(),
-            rust_i18n::t!("manage.skin_detail.clone_search_placeholder").into_owned(),
-            search_input,
-            TOOLBAR_CONTROL_HEIGHT_PX,
-            None,
-            window,
-            cx,
-        ));
-
-    if !query.is_empty() {
-        let mut results = div().w_full().flex().flex_col().gap(px(2.));
-        if candidates.is_empty() {
-            results = results.child(
-                div().px(px(8.)).py(px(6.)).child(
-                    Text::body_medium(rust_i18n::t!("manage.skin_detail.clone_empty").into_owned())
-                        .color(ColorRole::OnSurfaceVariant),
-                ),
-            );
-        } else {
-            for (vehicle_id, display_name) in candidates {
-                let src = source_blk_rel.to_owned();
-                let vid = vehicle_id.clone();
-                let cb = Rc::clone(&on_clone);
-                results = results.child(
-                    gpui_base::Button::new(SharedString::from(format!(
-                        "skin-clone-option-{vehicle_id}"
-                    )))
-                    .role(Role::Button)
-                    .accessibility_label(display_name.clone())
-                    .disabled(disabled)
-                    .w_full()
-                    .px(px(10.))
-                    .py(px(7.))
-                    .rounded(px(8.))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.))
-                    .text_color(fg)
-                    .when(!disabled, |b| {
-                        b.cursor_pointer()
-                            .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
-                            .on_click(move |_, window, cx| {
-                                cb(src.clone(), vid.clone(), window, cx);
-                            })
-                    })
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            Text::body_medium(display_name)
-                                .color_override(fg)
-                                .truncate_to_container(),
-                        ),
-                    )
-                    .child(
-                        symbol_icon(Symbol::CONTENT_COPY)
-                            .size(px(15.))
-                            .color_override(muted),
-                    ),
-                );
-            }
-        }
-        card = card.child(results);
-    }
-
-    card
-}
-
-/// Searches `vehicle_names` for candidate vehicles to clone a skin `.blk` onto, excluding vehicles
-/// already present in `existing_vehicle_ids`.
-pub fn search_clone_target_vehicles(
-    existing_vehicle_ids: &[String],
-    vehicle_names: &BTreeMap<String, String>,
-    query: &str,
-) -> Vec<(String, String)> {
-    let tokens: Vec<String> = query
-        .split_whitespace()
-        .map(str::to_lowercase)
-        .filter(|t| !t.is_empty())
-        .collect();
-    if tokens.is_empty() {
-        return Vec::new();
-    }
-
-    let existing: BTreeSet<String> = existing_vehicle_ids
-        .iter()
-        .map(|v| v.to_ascii_lowercase())
-        .collect();
-
-    let mut scored: Vec<(u8, String, String)> = Vec::new();
-    for vehicle_id in vehicle_names.keys() {
-        let id_lower = vehicle_id.to_ascii_lowercase();
-        if existing.contains(&id_lower) {
-            continue;
-        }
-        let display = localized_vehicle_name(vehicle_names, vehicle_id);
-        let display_lower = display.to_lowercase();
-        if !tokens
-            .iter()
-            .all(|tok| display_lower.contains(tok) || id_lower.contains(tok))
-        {
-            continue;
-        }
-        let first = &tokens[0];
-        let rank = if display_lower == *first || id_lower == *first {
-            0
-        } else if display_lower.starts_with(first) {
-            1
-        } else if id_lower.starts_with(first) {
-            2
-        } else {
-            3
-        };
-        scored.push((rank, vehicle_id.clone(), display));
-    }
-
-    // Allow cloning to an explicit raw vehicle ID when not present in `units.csv`
-    let trimmed = query.trim();
-    if !trimmed.contains(char::is_whitespace)
-        && !existing.contains(&trimmed.to_ascii_lowercase())
-        && !scored
-            .iter()
-            .any(|(_, id, _)| id.eq_ignore_ascii_case(trimmed))
-    {
-        scored.push((3, trimmed.to_owned(), trimmed.to_owned()));
-    }
-
-    scored.sort_by(|a, b| {
-        a.0.cmp(&b.0)
-            .then_with(|| a.2.to_lowercase().cmp(&b.2.to_lowercase()))
-            .then_with(|| a.1.cmp(&b.1))
-    });
-    scored
-        .into_iter()
-        .take(MAX_CLONE_VEHICLE_RESULTS)
-        .map(|(_, id, display)| (id, display))
-        .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn search_clone_target_vehicles_excludes_existing_and_ranks_exact_first() {
-        let mut names = BTreeMap::new();
-        names.insert("us_m1a2_abrams".to_owned(), "M1A2 Abrams".to_owned());
-        names.insert("us_m1a2_sep".to_owned(), "M1A2 SEP".to_owned());
-        names.insert("ussr_t_80bvm".to_owned(), "T-80BVM".to_owned());
-
-        let existing = vec!["us_m1a2_abrams".to_owned()];
-        let results = search_clone_target_vehicles(&existing, &names, "m1a2");
-        assert_eq!(results[0].0, "us_m1a2_sep");
-        assert!(results.iter().all(|(id, _)| id != "us_m1a2_abrams"));
-    }
 }
