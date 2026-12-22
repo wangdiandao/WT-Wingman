@@ -198,9 +198,6 @@ manage:
     edit_blk_btn: "Edit .blk"
     blk_save_btn: "Save .blk"
     blk_close_btn: "Close"
-    clone_vehicle_btn: "Clone to vehicle"
-    clone_search_placeholder: "Search vehicle name or enter vehicle ID..."
-    clone_empty: "No matching vehicles found"
   sound_detail:
     title: "Audio Details"
     stale_list_banner: "%{count} sound pack(s) were imported for an older major game version"

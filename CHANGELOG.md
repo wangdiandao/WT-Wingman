@@ -4,6 +4,10 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 ## Unreleased
 
+### Changed
+
+- Removed the "Clone to vehicle" feature from Skins (UI picker in `SkinDetailSheet`, `WingmanCore::clone_skin_for_vehicle`, and `wingman_mods::clone_skin_blk_for_vehicle`).
+
 ### Fixed
 
 - Filtered out local adoption candidates whose content is already byte-for-byte present in the managed library during `Scan & Adopt` (recording them under skipped items as `AlreadyInLibrary`), so re-scanning after adopting no longer resurfaces already-adopted mods.

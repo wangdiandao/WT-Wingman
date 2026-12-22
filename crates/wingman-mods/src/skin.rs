@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::fs::{self, File};
+use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -670,100 +670,6 @@ pub fn clean_skin_orphan_textures(skin: &SkinRecord) -> Result<SkinOrphanCleanRe
     })
 }
 
-/// Copies an existing skin `.blk` inside `skin_dir` to `<target_vehicle_id>.blk` so the skin can
-/// be adapted to another vehicle without duplicating its textures.
-///
-/// Validates `target_vehicle_id` as a safe single filename segment (rejecting path traversal and
-/// Windows reserved device names) and refuses to overwrite an existing `.blk` file.
-pub fn clone_skin_blk_for_vehicle(
-    skin_dir: &Path,
-    source_blk_rel: &str,
-    target_vehicle_id: &str,
-) -> Result<PathBuf, ModsError> {
-    if !skin_dir.is_dir() {
-        return Err(ModsError::NotFound(skin_dir.display().to_string()));
-    }
-
-    let vehicle_id = validate_target_vehicle_id(target_vehicle_id)?;
-    let source_rel = validate_safe_relative_path(source_blk_rel)?;
-    let source_path = skin_dir.join(&source_rel);
-    if !source_path.is_file() {
-        return Err(ModsError::NotFound(source_path.display().to_string()));
-    }
-
-    let canonical_root = fs::canonicalize(skin_dir).map_err(|e| ModsError::io(skin_dir, e))?;
-    let canonical_source =
-        fs::canonicalize(&source_path).map_err(|e| ModsError::io(&source_path, e))?;
-    if !canonical_source.starts_with(&canonical_root) {
-        return Err(SecurityViolation::SymlinkEscape(source_blk_rel.to_owned()).into());
-    }
-
-    let dest_path = skin_dir.join(format!("{vehicle_id}.blk"));
-    if dest_path.exists() {
-        return Err(ModsError::io(
-            &dest_path,
-            io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                format!("target skin .blk already exists: {vehicle_id}.blk"),
-            ),
-        ));
-    }
-
-    let bytes = fs::read(&source_path).map_err(|e| ModsError::io(&source_path, e))?;
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&dest_path)
-        .map_err(|e| ModsError::io(&dest_path, e))?;
-    file.write_all(&bytes)
-        .map_err(|e| ModsError::io(&dest_path, e))?;
-    file.sync_all().map_err(|e| ModsError::io(&dest_path, e))?;
-
-    Ok(dest_path)
-}
-
-fn validate_target_vehicle_id(raw: &str) -> Result<&str, ModsError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(ModsError::InvalidImport(
-            "target vehicle ID must not be empty".to_owned(),
-        ));
-    }
-    if trimmed == "."
-        || trimmed == ".."
-        || trimmed.contains("..")
-        || trimmed.contains(['/', '\\', ':', '\0'])
-    {
-        return Err(SecurityViolation::PathTraversal(raw.to_owned()).into());
-    }
-    if trimmed.starts_with('.')
-        || trimmed.ends_with('.')
-        || trimmed
-            .chars()
-            .any(|c| c.is_control() || matches!(c, '<' | '>' | '"' | '|' | '?' | '*'))
-    {
-        return Err(ModsError::InvalidImport(format!(
-            "invalid characters in target vehicle ID: {raw}"
-        )));
-    }
-
-    let mut comps = Path::new(trimmed).components();
-    match (comps.next(), comps.next()) {
-        (Some(Component::Normal(_)), None) => {}
-        _ => return Err(SecurityViolation::PathTraversal(raw.to_owned()).into()),
-    }
-
-    let stem = trimmed.split('.').next().unwrap_or(trimmed);
-    if WINDOWS_RESERVED_NAMES
-        .iter()
-        .any(|res| res.eq_ignore_ascii_case(stem))
-    {
-        return Err(SecurityViolation::ReservedWindowsName(raw.to_owned()).into());
-    }
-
-    Ok(trimmed)
-}
-
 fn validate_safe_relative_path(raw: &str) -> Result<PathBuf, ModsError> {
     if raw.is_empty() || raw.contains('\0') {
         return Err(SecurityViolation::PathTraversal(raw.to_owned()).into());
@@ -1008,60 +914,5 @@ replace_tex{ from:t="j_35d_n*"; to:t="wing_n.tga"; }
         let report = clean_skin_orphan_textures(&skin).unwrap();
         assert_eq!(report.removed_count, 0);
         assert!(skin_dir.join("body.dds").exists());
-    }
-
-    #[test]
-    fn clone_skin_blk_for_vehicle_copies_and_enforces_safety() {
-        let tmp = TempDir::new().unwrap();
-        let skin_dir = tmp.path().join("skin");
-        fs::create_dir_all(&skin_dir).unwrap();
-
-        let blk_content = r#"
-name:t="user"
-replace_tex{ from:t="j_35d_c*"; to:t="body_c.dds"; }
-"#;
-        fs::write(skin_dir.join("j_35d.blk"), blk_content).unwrap();
-
-        let cloned = clone_skin_blk_for_vehicle(&skin_dir, "j_35d.blk", "j_35xs").unwrap();
-        assert_eq!(cloned, skin_dir.join("j_35xs.blk"));
-        assert_eq!(fs::read_to_string(&cloned).unwrap(), blk_content);
-
-        // Refuses to overwrite existing file
-        let err = clone_skin_blk_for_vehicle(&skin_dir, "j_35d.blk", "j_35xs").unwrap_err();
-        assert!(
-            matches!(
-                err,
-                ModsError::Io { ref source, .. } if source.kind() == io::ErrorKind::AlreadyExists
-            ),
-            "expected AlreadyExists error, got {err:?}"
-        );
-
-        // Path traversal & invalid vehicle IDs rejected
-        for bad_id in [
-            "../evil",
-            "sub/j_35xs",
-            r"sub\j_35xs",
-            "..",
-            ".",
-            "C:evil",
-            "CON",
-            "nul",
-            "COM1",
-            "",
-            "   ",
-            "bad*name",
-            "bad?name",
-            ".hidden",
-            "trailing.",
-        ] {
-            assert!(
-                clone_skin_blk_for_vehicle(&skin_dir, "j_35d.blk", bad_id).is_err(),
-                "expected target_vehicle_id `{bad_id}` to be rejected"
-            );
-        }
-
-        // Source traversal and missing source rejected
-        assert!(clone_skin_blk_for_vehicle(&skin_dir, "../outside.blk", "f_16c").is_err());
-        assert!(clone_skin_blk_for_vehicle(&skin_dir, "missing.blk", "f_16c").is_err());
     }
 }

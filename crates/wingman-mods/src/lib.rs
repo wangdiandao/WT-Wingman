@@ -52,9 +52,9 @@ pub use sight::{
 };
 pub use skin::{
     DdsTextureInfo, SkinDetails, SkinExtensionMismatch, SkinFixReport, SkinOrphanCleanReport,
-    clean_skin_orphan_textures, clone_skin_blk_for_vehicle, compute_skin_dds_summary,
-    fix_skin_extension_mismatches, inspect_skin_record, read_dds_header,
-    sanitize_deploy_folder_name, unique_skin_deploy_folder_name,
+    clean_skin_orphan_textures, compute_skin_dds_summary, fix_skin_extension_mismatches,
+    inspect_skin_record, read_dds_header, sanitize_deploy_folder_name,
+    unique_skin_deploy_folder_name,
 };
 pub use sniff::{
     DuplicateMatchReason, ExistingModMatch, ImportPlan, ImportVariant, IncompleteReason, ModKind,

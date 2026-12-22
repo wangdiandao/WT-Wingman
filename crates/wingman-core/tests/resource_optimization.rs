@@ -67,7 +67,7 @@ fn open_test_core(tmp: &TempDir) -> (WingmanCore<MockProcessChecker>, std::path:
 }
 
 #[test]
-fn skins_orphan_clean_clone_and_generic_blk_edit() {
+fn skins_orphan_clean_and_generic_blk_edit() {
     let tmp = TempDir::new().unwrap();
     let (mut core, game_dir) = open_test_core(&tmp);
 
@@ -109,18 +109,9 @@ fn skins_orphan_clean_clone_and_generic_blk_edit() {
     let details_after = core.inspect_skin(&skin_id).unwrap();
     assert!(details_after.orphan_textures.is_empty());
 
-    // Clone skin .blk for another vehicle
-    let cloned_blk = core
-        .clone_skin_for_vehicle(&skin_id, "f_16a.blk", "f_16c_block_50")
-        .unwrap();
-    assert_eq!(cloned_blk, "f_16c_block_50.blk");
-    let rec = core.store().library.get_skin(&skin_id).unwrap();
-    assert!(rec.blk_files.iter().any(|b| b == "f_16c_block_50.blk"));
-    assert!(rec.vehicle_ids.iter().any(|v| v == "f_16c_block_50"));
-
     // Read & save generic .blk text (and reject invalid syntax / traversal)
     let raw_blk = core
-        .read_mod_blk_text(ModKind::Skin, &skin_id, "f_16c_block_50.blk")
+        .read_mod_blk_text(ModKind::Skin, &skin_id, "f_16a.blk")
         .unwrap();
     assert!(raw_blk.contains("f_16a_c.dds"));
 
@@ -129,19 +120,19 @@ fn skins_orphan_clean_clone_and_generic_blk_edit() {
             .is_err()
     );
     assert!(
-        core.save_mod_blk_text(ModKind::Skin, &skin_id, "f_16c_block_50.blk", "broken {")
+        core.save_mod_blk_text(ModKind::Skin, &skin_id, "f_16a.blk", "broken {")
             .is_err()
     );
 
     let updated_blk = "name:t=\"user\"\r\nreplace_tex {\r\n  from:t=\"f_16c_c*\"\r\n  to:t=\"f_16a_c.dds\"\r\n}\r\n";
-    core.save_mod_blk_text(ModKind::Skin, &skin_id, "f_16c_block_50.blk", updated_blk)
+    core.save_mod_blk_text(ModKind::Skin, &skin_id, "f_16a.blk", updated_blk)
         .unwrap();
     let re_read = core
-        .read_mod_blk_text(ModKind::Skin, &skin_id, "f_16c_block_50.blk")
+        .read_mod_blk_text(ModKind::Skin, &skin_id, "f_16a.blk")
         .unwrap();
     assert!(re_read.contains("f_16c_c*"));
 
-    // Verify deployed skin folder contains the cloned & edited .blk
+    // Verify deployed skin folder contains the edited .blk
     let folder_name = core
         .store()
         .library
@@ -152,7 +143,7 @@ fn skins_orphan_clean_clone_and_generic_blk_edit() {
     let deployed_blk = game_dir
         .join("UserSkins")
         .join(folder_name)
-        .join("f_16c_block_50.blk");
+        .join("f_16a.blk");
     assert!(deployed_blk.is_file());
     assert!(
         fs::read_to_string(&deployed_blk)
