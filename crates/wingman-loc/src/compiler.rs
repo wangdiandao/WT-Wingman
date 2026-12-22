@@ -266,7 +266,7 @@ pub fn deploy_workspace_modular(
 
 /// Serializes a single `target_csv`'s workspace overrides directly into UTF-8 CRLF semicolon CSV
 /// bytes without constructing intermediate [`LocOverlay`] or [`CsvTable`] clones.
-fn serialize_workspace_target_csv(
+pub(crate) fn serialize_workspace_target_csv(
     entries: &BTreeMap<String, BTreeMap<String, LocOverrideEntry>>,
 ) -> Vec<u8> {
     let mut lang_set: BTreeSet<&str> = BTreeSet::new();

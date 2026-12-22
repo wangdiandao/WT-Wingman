@@ -8,6 +8,7 @@
 pub mod config_blk;
 pub mod discovery;
 pub mod error;
+pub mod launcher;
 pub mod vdf;
 pub mod version;
 
@@ -21,6 +22,10 @@ pub use discovery::{
     validate_game_root_with_source,
 };
 pub use error::GameError;
+pub use launcher::{
+    EPIC_LAUNCH_URI, LaunchTarget, STEAM_LAUNCH_URI, build_launch_command, launch_game,
+    launch_target,
+};
 pub use vdf::{
     parse_epic_manifest, parse_steam_app_manifest_installdir, parse_steam_library_folders,
 };

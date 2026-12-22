@@ -2,6 +2,8 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
+use serde::{Deserialize, Serialize};
+
 use crate::LocError;
 
 /// Known official War Thunder `lang/*.csv` filenames shipped by Gaijin in `localization.blk`.
@@ -131,6 +133,133 @@ impl LocalizationBlk {
                 is_official.then(|| rel.to_string())
             })
             .collect()
+    }
+
+    /// Diagnoses consistency between `locTable` and `locTableFull` and verifies whether
+    /// referenced custom (and official) CSV files exist on disk under `lang_dir`.
+    pub fn diagnose_tables(&self, lang_dir: &Path) -> LocBlkDiagnostics {
+        let mut diag = LocBlkDiagnostics {
+            has_loc_table_full: !self.loc_table_full.is_empty(),
+            loc_table_count: self.loc_table.len(),
+            loc_table_full_count: self.loc_table_full.len(),
+            ..LocBlkDiagnostics::default()
+        };
+
+        let mut seen_loc_table: BTreeSet<String> = BTreeSet::new();
+        let mut seen_loc_table_full: BTreeSet<String> = BTreeSet::new();
+        let mut checked_missing_custom: BTreeSet<String> = BTreeSet::new();
+        let mut checked_missing_official: BTreeSet<String> = BTreeSet::new();
+        let mut checked_unsafe: BTreeSet<String> = BTreeSet::new();
+
+        for raw in &self.loc_table {
+            let norm = normalize_blk_lang_entry(raw);
+            let norm_lower = norm.to_ascii_lowercase();
+            if !seen_loc_table.insert(norm_lower.clone()) {
+                diag.duplicate_loc_table_entries.push(raw.clone());
+            }
+
+            if let Some(rel) = strip_lang_prefix(raw) {
+                if validate_lang_relative_entry(rel).is_err() {
+                    if checked_unsafe.insert(norm_lower) {
+                        diag.unsafe_entries.push(raw.clone());
+                    }
+                    continue;
+                }
+                let is_custom = rel.contains('/') || !is_official_lang_csv_name(rel);
+                let disk_path = lang_dir.join(rel);
+                if !disk_path.is_file() {
+                    if is_custom {
+                        if checked_missing_custom.insert(norm_lower) {
+                            diag.missing_custom_csvs.push(rel.to_string());
+                        }
+                    } else if checked_missing_official.insert(norm_lower) {
+                        diag.missing_official_csvs.push(rel.to_string());
+                    }
+                }
+            }
+        }
+
+        for raw in &self.loc_table_full {
+            let norm = normalize_blk_lang_entry(raw);
+            let norm_lower = norm.to_ascii_lowercase();
+            if !seen_loc_table_full.insert(norm_lower.clone()) {
+                diag.duplicate_loc_table_full_entries.push(raw.clone());
+            }
+
+            if !seen_loc_table.contains(&norm_lower) {
+                diag.only_in_loc_table_full.push(raw.clone());
+            }
+
+            if let Some(rel) = strip_lang_prefix(raw) {
+                if validate_lang_relative_entry(rel).is_err() {
+                    if checked_unsafe.insert(norm_lower) {
+                        diag.unsafe_entries.push(raw.clone());
+                    }
+                    continue;
+                }
+                let is_custom = rel.contains('/') || !is_official_lang_csv_name(rel);
+                if is_custom
+                    && !lang_dir.join(rel).is_file()
+                    && checked_missing_custom.insert(norm_lower)
+                {
+                    diag.missing_custom_csvs.push(rel.to_string());
+                }
+            }
+        }
+
+        if diag.has_loc_table_full {
+            let mut reported_custom: BTreeSet<String> = BTreeSet::new();
+            for rel in self.custom_overlay_entries() {
+                let norm_lower = normalize_blk_lang_entry(&rel).to_ascii_lowercase();
+                if !seen_loc_table_full.contains(&norm_lower) && reported_custom.insert(norm_lower)
+                {
+                    diag.custom_missing_from_loc_table_full.push(rel);
+                }
+            }
+        }
+
+        diag
+    }
+}
+
+/// Structured diagnostics for `<WT_ROOT>/lang/localization.blk` `locTable` & `locTableFull`
+/// consistency and referenced CSV presence on disk.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct LocBlkDiagnostics {
+    /// Whether `locTableFull` contained at least one entry.
+    pub has_loc_table_full: bool,
+    /// Total entries in `locTable`.
+    pub loc_table_count: usize,
+    /// Total entries in `locTableFull`.
+    pub loc_table_full_count: usize,
+    /// Custom overlay CSV relative paths referenced in `locTable` or `locTableFull` that do not
+    /// exist under `lang_dir`.
+    pub missing_custom_csvs: Vec<String>,
+    /// Official CSV relative paths referenced in `locTable` that do not exist under `lang_dir`.
+    pub missing_official_csvs: Vec<String>,
+    /// Raw entries present in `locTableFull` that are absent from `locTable`.
+    pub only_in_loc_table_full: Vec<String>,
+    /// Custom overlay relative paths present in `locTable` that are absent from `locTableFull`
+    /// (populated only when `locTableFull` is non-empty).
+    pub custom_missing_from_loc_table_full: Vec<String>,
+    /// Duplicate entries found within `locTable`.
+    pub duplicate_loc_table_entries: Vec<String>,
+    /// Duplicate entries found within `locTableFull`.
+    pub duplicate_loc_table_full_entries: Vec<String>,
+    /// Entries failing [`validate_lang_relative_entry`] (e.g. `..` traversal).
+    pub unsafe_entries: Vec<String>,
+}
+
+impl LocBlkDiagnostics {
+    /// Returns `true` when there are no missing custom CSVs, table inconsistencies, duplicates,
+    /// or unsafe relative paths.
+    pub fn is_healthy(&self) -> bool {
+        self.missing_custom_csvs.is_empty()
+            && self.only_in_loc_table_full.is_empty()
+            && self.custom_missing_from_loc_table_full.is_empty()
+            && self.duplicate_loc_table_entries.is_empty()
+            && self.duplicate_loc_table_full_entries.is_empty()
+            && self.unsafe_entries.is_empty()
     }
 }
 
@@ -376,4 +505,95 @@ fn parse_file_t_line(trimmed: &str) -> Option<&str> {
     let rest = rest.strip_prefix('"')?;
     let end = rest.find('"')?;
     Some(&rest[..end])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn diagnose_tables_reports_healthy_when_consistent_and_files_exist() {
+        let dir = TempDir::new().unwrap();
+        let lang = dir.path();
+        fs::create_dir_all(lang.join("custom_pack")).unwrap();
+        fs::write(
+            lang.join("menu.csv"),
+            "<ID|readonly|noverify>;<Chinese>\r\n",
+        )
+        .unwrap();
+        fs::write(
+            lang.join("units.csv"),
+            "<ID|readonly|noverify>;<Chinese>\r\n",
+        )
+        .unwrap();
+        fs::write(
+            lang.join("custom_pack/mod_units.csv"),
+            "<ID|readonly|noverify>;<Chinese>\r\n",
+        )
+        .unwrap();
+
+        let blk_text = "locTable{\r\n\
+                          file:t=\"%lang/menu.csv\"\r\n\
+                          file:t=\"%lang/units.csv\"\r\n\
+                          file:t=\"%lang/custom_pack/mod_units.csv\"\r\n\
+                        }\r\n\
+                        locTableFull{\r\n\
+                          file:t=\"%lang/units.csv\"\r\n\
+                          file:t=\"%lang/custom_pack/mod_units.csv\"\r\n\
+                        }\r\n";
+        let blk = LocalizationBlk::parse(blk_text).unwrap();
+        let diag = blk.diagnose_tables(lang);
+        assert!(
+            diag.is_healthy(),
+            "expected healthy diagnostics, got {diag:?}"
+        );
+        assert!(diag.has_loc_table_full);
+        assert_eq!(diag.loc_table_count, 3);
+        assert_eq!(diag.loc_table_full_count, 2);
+        assert!(diag.missing_official_csvs.is_empty());
+    }
+
+    #[test]
+    fn diagnose_tables_detects_missing_custom_csvs_mismatches_duplicates_and_unsafe_paths() {
+        let dir = TempDir::new().unwrap();
+        let lang = dir.path();
+        fs::write(
+            lang.join("menu.csv"),
+            "<ID|readonly|noverify>;<Chinese>\r\n",
+        )
+        .unwrap();
+
+        let blk_text = "locTable{\r\n\
+                          file:t=\"%lang/menu.csv\"\r\n\
+                          file:t=\"%lang/menu.csv\"\r\n\
+                          file:t=\"%lang/custom/missing_a.csv\"\r\n\
+                          file:t=\"%lang/../escape.csv\"\r\n\
+                        }\r\n\
+                        locTableFull{\r\n\
+                          file:t=\"%lang/custom/only_full.csv\"\r\n\
+                          file:t=\"%lang/custom/only_full.csv\"\r\n\
+                        }\r\n";
+        let blk = LocalizationBlk::parse(blk_text).unwrap();
+        let diag = blk.diagnose_tables(lang);
+        assert!(!diag.is_healthy());
+        assert_eq!(
+            diag.missing_custom_csvs,
+            vec!["custom/missing_a.csv", "custom/only_full.csv"]
+        );
+        assert_eq!(
+            diag.only_in_loc_table_full,
+            vec!["%lang/custom/only_full.csv", "%lang/custom/only_full.csv"]
+        );
+        assert_eq!(
+            diag.custom_missing_from_loc_table_full,
+            vec!["custom/missing_a.csv", "../escape.csv"]
+        );
+        assert_eq!(diag.duplicate_loc_table_entries, vec!["%lang/menu.csv"]);
+        assert_eq!(
+            diag.duplicate_loc_table_full_entries,
+            vec!["%lang/custom/only_full.csv"]
+        );
+        assert_eq!(diag.unsafe_entries, vec!["%lang/../escape.csv"]);
+    }
 }

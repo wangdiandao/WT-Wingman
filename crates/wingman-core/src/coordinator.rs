@@ -6,36 +6,51 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use wingman_blk::SightGeometry;
+use wingman_blk::{
+    HangarParamPatch, SightGeometry, SightParamPatch, decode_blk_bytes,
+    extract_vehicle_id_from_skin_filename, parse_blk,
+    patch_hangar_params as blk_patch_hangar_params, patch_mission_player_unit,
+    patch_sight_params as blk_patch_sight_params,
+};
 use wingman_config::{
-    ConfigStore, DataPaths, DeployStrategy, DetectedGameDirRecord, GameDirSource, Language,
+    BackupExportOptions, BackupExportReport, BackupImportReport, ConfigStore, DataPaths,
+    DeployStrategy, DetectedGameDirRecord, DiagnosticsInfo, GameDirSource, HangarRecord, Language,
     LocParadigm, ManagedSurface, MissionRecord, Playset, SightRecord, SightScope, SkinRecord,
     SoundDomainTag, SoundModRecord, StoreNotice, ThemeMode, UiDensity, WindowGeometry,
-    backups_dir_for, library_dir_for, normalize_mod_tags, normalize_source_url,
+    atomic_write_raw, backups_dir_for, export_config_backup_zip_with_options,
+    export_diagnostics_zip as config_export_diagnostics_zip,
+    import_config_backup_zip as config_import_config_backup_zip, library_dir_for,
+    normalize_mod_tags, normalize_source_url, validate_relative_path,
 };
 use wingman_game::{
     ConfigBlkManager, ConfigBlkStatus, ConfigPatchRequest, DetectedInstallation, GamePaths,
     InstallSource, UserSightsLocation, discover_installations, discover_user_sights_dirs,
-    read_game_version, validate_game_root,
+    launch_game, read_game_version, validate_game_root, validate_game_root_with_source,
 };
 use wingman_loc::{
-    LocBaseCatalog, LocDiffApplyItem, LocDiffPlan, LocOverlay, LocQueryParams, LocRowView,
-    LocSourceKind, LocSourceRecord, LocWorkspace, MANUAL_SOURCE_ID, apply_diff_items_to_workspace,
-    compile_overlays_onto_table, compute_pack_diff, query_workspace_rows,
+    LocBaseCatalog, LocBaseFingerprint, LocDiffApplyItem, LocDiffPlan, LocExportReport, LocOverlay,
+    LocQueryParams, LocRowView, LocSourceKind, LocSourceRecord, LocValidationIssue, LocWorkspace,
+    MANUAL_SOURCE_ID, apply_diff_items_to_workspace, compile_overlays_onto_table,
+    compute_pack_diff, export_workspace_as_paradigm_a_dir, is_base_stale, query_workspace_rows,
+    validate_loc_entry,
 };
 use wingman_mods::{
     AdoptCommitOptions, AdoptCommitReport, ExtractBudget, ExtractedLocPackForDiff, ExtractedSource,
     HangarDetails, ImportOptions, ImportReport, ImportVariant, ImportedMod, LocalScanReport,
     MissionDetails, ModKind, ReconcileOptions, ReconcileReport, SavedPreview, SightDetails,
-    SightPatchReport, SkinDetails, SkinFixReport, SniffOutcome, SniffResult, SniffWarning,
-    SurfaceMask, classify_bank_domain, commit_adopt_candidates as mods_commit_adopt_candidates,
-    compute_skin_dds_summary, compute_sound_conflicts, extract_loc_pack_for_diff,
-    extract_loc_pack_for_diff_from_extracted, fix_skin_extension_mismatches,
-    generate_skin_dds_preview as mods_generate_skin_dds_preview, import_from_extracted,
-    import_from_path, inspect_hangar_record, inspect_mission_record, inspect_sight_record,
-    inspect_skin_record, is_sound_version_stale, load_sight_geometry as mods_load_sight_geometry,
-    normalize_sight_scope, patch_sight_dir_match_exp_class, populate_existing_matches,
-    reconcile_playset, remove_preview, save_preview_from_bytes, save_preview_from_path,
+    SightPatchReport, SkinDetails, SkinFixReport, SkinOrphanCleanReport, SniffOutcome, SniffResult,
+    SniffWarning, SurfaceMask, classify_bank_domain, classify_bank_locales,
+    clean_skin_orphan_textures as mods_clean_skin_orphan_textures, clone_skin_blk_for_vehicle,
+    commit_adopt_candidates as mods_commit_adopt_candidates, compute_sight_conflicts,
+    compute_skin_dds_summary, compute_sound_conflicts, expand_paired_bank_names,
+    extract_loc_pack_for_diff, extract_loc_pack_for_diff_from_extracted,
+    fix_skin_extension_mismatches, generate_skin_dds_preview as mods_generate_skin_dds_preview,
+    has_masterbank, import_from_extracted, import_from_path, inspect_game_fmod_version,
+    inspect_hangar_record, inspect_mission_record, inspect_sight_record, inspect_skin_record,
+    is_fmod_version_compatible, is_sound_version_stale,
+    load_sight_geometry as mods_load_sight_geometry, normalize_sight_scope,
+    patch_sight_dir_match_exp_class, populate_existing_matches, reconcile_playset, remove_preview,
+    save_preview_from_bytes, save_preview_from_path, scan_and_adopt_hangar,
     scan_and_adopt_sound_mods, scan_and_adopt_user_missions, scan_and_adopt_user_sights,
     scan_and_adopt_user_skins, scan_local_game_surfaces, sniff_path,
     sniff_path_staged as mods_sniff_path_staged, thumb_rel_path, unique_skin_deploy_folder_name,
@@ -248,6 +263,7 @@ pub struct WingmanCore<P: ProcessChecker = SystemProcessChecker> {
     override_user_sights_dir: Option<PathBuf>,
     cached_config_blk: Option<ConfigBlkStatus>,
     cached_game_version: Option<String>,
+    cached_game_fmod_version: Option<u32>,
     cached_running_processes: Vec<String>,
     cached_vehicle_names: VehicleNameCache,
     cached_active_vehicle_names_lang: Language,
@@ -255,6 +271,7 @@ pub struct WingmanCore<P: ProcessChecker = SystemProcessChecker> {
     cached_library_same_volume: Option<bool>,
     cached_has_lang_dir: bool,
     cached_has_localization_blk: bool,
+    cached_loc_base_fingerprint: Option<LocBaseFingerprint>,
     cached_preview_paths: PreviewPathCache,
     cached_skin_dds_summaries: HashMap<String, (u64, Option<String>)>,
     loc_base_catalog: Arc<LocBaseCatalog>,
@@ -311,12 +328,14 @@ impl<P: ProcessChecker> WingmanCore<P> {
             None,
             None,
             None,
+            None,
             &[],
             &empty_names,
             &empty_active_names,
             None,
             false,
             false,
+            None,
             &empty_preview_paths,
             &empty_dds_cache,
             &empty_catalog,
@@ -333,6 +352,7 @@ impl<P: ProcessChecker> WingmanCore<P> {
             override_user_sights_dir: initial_sights_override,
             cached_config_blk: None,
             cached_game_version: None,
+            cached_game_fmod_version: None,
             cached_running_processes: Vec::new(),
             cached_vehicle_names: empty_names,
             cached_active_vehicle_names_lang: initial_lang,
@@ -340,6 +360,7 @@ impl<P: ProcessChecker> WingmanCore<P> {
             cached_library_same_volume: None,
             cached_has_lang_dir: false,
             cached_has_localization_blk: false,
+            cached_loc_base_fingerprint: None,
             cached_preview_paths: empty_preview_paths,
             cached_skin_dds_summaries: empty_dds_cache,
             loc_base_catalog: empty_catalog,
@@ -384,6 +405,7 @@ impl<P: ProcessChecker> WingmanCore<P> {
             &self.store,
             viewed_ps,
             self.cached_game_version.as_deref(),
+            self.cached_game_fmod_version,
             &self.cached_preview_paths,
         );
         let sights = build_sights_slice(&self.store, viewed_ps, &self.cached_preview_paths);
@@ -392,8 +414,10 @@ impl<P: ProcessChecker> WingmanCore<P> {
             &lib_paths,
             viewed_playset_id,
             viewed_ps,
+            self.cached_game_version.as_deref(),
             self.cached_has_lang_dir,
             self.cached_has_localization_blk,
+            self.cached_loc_base_fingerprint.as_ref(),
             &self.loc_base_catalog,
             &self.loc_workspace_cache,
             &self.loc_workspace_bytes,
@@ -471,6 +495,7 @@ impl<P: ProcessChecker> WingmanCore<P> {
         if let Some(game_dir) = &self.store.local.game_dir {
             let gp = GamePaths::new(game_dir.clone());
             self.cached_game_version = read_game_version(game_dir);
+            self.cached_game_fmod_version = inspect_game_fmod_version(game_dir);
             let mgr = ConfigBlkManager::with_process_checker(
                 game_dir,
                 BorrowedProcessChecker(&self.process_checker),
@@ -482,13 +507,20 @@ impl<P: ProcessChecker> WingmanCore<P> {
             self.cached_has_localization_blk = gp.localization_blk().is_file();
             self.loc_base_catalog =
                 Arc::new(LocBaseCatalog::load_from_lang_dir(&lang_dir).unwrap_or_default());
+            self.cached_loc_base_fingerprint = if self.cached_has_lang_dir {
+                LocBaseFingerprint::compute(&lang_dir, self.cached_game_version.as_deref()).ok()
+            } else {
+                None
+            };
             self.cached_vehicle_names = self.loc_base_catalog.extract_vehicle_names();
         } else {
             self.cached_game_version = None;
+            self.cached_game_fmod_version = None;
             self.cached_config_blk = None;
             self.discovered_user_sights = discover_user_sights_dirs(None);
             self.cached_has_lang_dir = false;
             self.cached_has_localization_blk = false;
+            self.cached_loc_base_fingerprint = None;
             self.cached_vehicle_names.clear();
             self.loc_base_catalog = Arc::new(LocBaseCatalog::default());
         }
@@ -679,6 +711,26 @@ impl<P: ProcessChecker> WingmanCore<P> {
         self.store.local.user_sights_dir_override = dir;
         let _ = self.store.save_local();
         self.rebuild_snapshot_domains(DomainMask::OVERVIEW | DomainMask::SETTINGS);
+    }
+
+    /// Configures additional `UserSights` directories that receive mirrored sight deployments
+    /// alongside the primary `UserSights` directory (e.g. multiple War Thunder account UIDs).
+    pub fn set_extra_user_sights_dirs(&mut self, dirs: Vec<PathBuf>) -> Result<(), CoreError> {
+        let mut deduped = Vec::new();
+        let mut seen = BTreeSet::new();
+        for dir in dirs {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            let key = dir.to_string_lossy().to_ascii_lowercase();
+            if seen.insert(key) {
+                deduped.push(dir);
+            }
+        }
+        self.store.local.extra_user_sights_dirs = deduped;
+        self.store.save_local()?;
+        self.rebuild_snapshot_domains(DomainMask::SETTINGS | DomainMask::OVERVIEW);
+        Ok(())
     }
 
     /// Inspects any dropped or selected archive (`.zip`, `.rar`, `.7z`), raw folder, or single
@@ -1195,6 +1247,28 @@ impl<P: ProcessChecker> WingmanCore<P> {
         Ok(adopted)
     }
 
+    /// Scans `<WT_ROOT>/config.blk` for a pre-existing unmanaged custom hangar (`hangarBlk:t=...`)
+    /// and adopts a clean copy of the hangar `.blk`, companion mission `.blk`, and custom
+    /// `content/pkg_local/` assets into the managed library without mutating `<WT_ROOT>`.
+    pub fn adopt_existing_hangars(&mut self) -> Result<Option<HangarRecord>, CoreError> {
+        let game_dir = self
+            .store
+            .local
+            .game_dir
+            .clone()
+            .ok_or(CoreError::NoGameDirConfigured)?;
+        let lib_paths = self.library_data_paths();
+        let adopted =
+            scan_and_adopt_hangar(&game_dir, &lib_paths.library_dir(), &self.store.library)?;
+        if let Some(ref rec) = adopted {
+            self.store.library.upsert_hangar(rec.clone());
+            self.update_preview_cache_entry(rec.preview_image.as_deref());
+            self.store.save_library()?;
+            self.rebuild_snapshot_domains(DomainMask::HANGARS | DomainMask::OVERVIEW);
+        }
+        Ok(adopted)
+    }
+
     /// Renames any managed mod across all 6 categories.
     ///
     /// For [`ModKind::Skin`], also updates the human-readable `deploy_folder_name` used under
@@ -1343,6 +1417,216 @@ impl<P: ProcessChecker> WingmanCore<P> {
         Ok((report, reconcile))
     }
 
+    /// Safely deletes verified unreferenced orphan `.dds`/`.tga` texture files inside a managed
+    /// skin's library folder, refreshes `byte_size`, and reconciles `<WT_ROOT>` if active.
+    pub fn clean_skin_orphan_textures(
+        &mut self,
+        skin_id: &str,
+    ) -> Result<SkinOrphanCleanReport, CoreError> {
+        let skin_snapshot = self
+            .store
+            .library
+            .get_skin(skin_id)
+            .cloned()
+            .ok_or_else(|| CoreError::ModNotFound(skin_id.to_string()))?;
+
+        let enabled_in_active = self
+            .store
+            .syncable
+            .active_playset()
+            .is_some_and(|ps| ps.is_mod_enabled(ModKind::Skin, skin_id));
+        if enabled_in_active {
+            self.ensure_game_not_running()?;
+        }
+
+        let report = mods_clean_skin_orphan_textures(&skin_snapshot)?;
+        if let Some(skin) = self.store.library.get_skin_mut(skin_id) {
+            skin.byte_size = report.total_bytes;
+        }
+        self.store.save_library()?;
+
+        if enabled_in_active && report.removed_count > 0 {
+            let _ = self.reconcile_if_game_configured_scoped(
+                SurfaceMask::USER_SKINS,
+                None,
+                DomainMask::SKINS,
+            )?;
+        } else {
+            self.rebuild_snapshot_domains(DomainMask::SKINS | DomainMask::OVERVIEW);
+        }
+        Ok(report)
+    }
+
+    /// Clones an existing skin `.blk` inside `skin_id`'s library folder to
+    /// `<target_vehicle_id>.blk`, refreshes the skin record (`blk_files`, `vehicle_ids`,
+    /// `missing_textures`, `byte_size`), reconciles if active, and returns the new `.blk` filename.
+    pub fn clone_skin_for_vehicle(
+        &mut self,
+        skin_id: &str,
+        source_blk_rel: &str,
+        target_vehicle_id: &str,
+    ) -> Result<String, CoreError> {
+        let skin_snapshot = self
+            .store
+            .library
+            .get_skin(skin_id)
+            .cloned()
+            .ok_or_else(|| CoreError::ModNotFound(skin_id.to_string()))?;
+
+        let enabled_in_active = self
+            .store
+            .syncable
+            .active_playset()
+            .is_some_and(|ps| ps.is_mod_enabled(ModKind::Skin, skin_id));
+        if enabled_in_active {
+            self.ensure_game_not_running()?;
+        }
+
+        let new_blk_path = clone_skin_blk_for_vehicle(
+            &skin_snapshot.stored_path,
+            source_blk_rel,
+            target_vehicle_id,
+        )?;
+        let new_blk_name = new_blk_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                wingman_mods::ModsError::InvalidImport("cloned .blk has invalid filename".into())
+            })?;
+
+        let total_bytes = directory_total_bytes(&skin_snapshot.stored_path)?;
+        let inferred_vid = extract_vehicle_id_from_skin_filename(&new_blk_name)
+            .unwrap_or_else(|| target_vehicle_id.trim().to_owned());
+
+        let mut updated_record = skin_snapshot;
+        if !updated_record
+            .blk_files
+            .iter()
+            .any(|b| b.eq_ignore_ascii_case(&new_blk_name))
+        {
+            updated_record.blk_files.push(new_blk_name.clone());
+            updated_record.blk_files.sort();
+        }
+        if !updated_record
+            .vehicle_ids
+            .iter()
+            .any(|v| v.eq_ignore_ascii_case(&inferred_vid))
+        {
+            updated_record.vehicle_ids.push(inferred_vid);
+            updated_record.vehicle_ids.sort();
+        }
+        updated_record.byte_size = total_bytes;
+        let refreshed = inspect_skin_record(&updated_record)?;
+        updated_record.missing_textures = refreshed.missing_textures;
+
+        if let Some(skin) = self.store.library.get_skin_mut(skin_id) {
+            *skin = updated_record;
+        }
+        self.store.save_library()?;
+
+        if enabled_in_active {
+            let _ = self.reconcile_if_game_configured_scoped(
+                SurfaceMask::USER_SKINS,
+                None,
+                DomainMask::SKINS,
+            )?;
+        } else {
+            self.rebuild_snapshot_domains(DomainMask::SKINS | DomainMask::OVERVIEW);
+        }
+        Ok(new_blk_name)
+    }
+
+    /// Reads the decoded text of a `.blk` file belonging to a managed mod (`Skin`, `Sight`,
+    /// `Hangar`, or `Mission`) after validating that `blk_rel` stays strictly inside the mod's
+    /// library directory.
+    pub fn read_mod_blk_text(
+        &self,
+        kind: ModKind,
+        mod_id: &str,
+        blk_rel: &str,
+    ) -> Result<String, CoreError> {
+        let mod_root = self.resolve_blk_editable_mod_root(kind, mod_id)?;
+        let target_path = resolve_mod_blk_path(&mod_root, blk_rel)?;
+        let bytes = fs::read(&target_path).map_err(|e| CoreError::io(&target_path, e))?;
+        let decoded = decode_blk_bytes(&bytes)?;
+        Ok(decoded.text)
+    }
+
+    /// Validates `.blk` syntax, atomically writes `content` to `blk_rel` inside the managed mod's
+    /// library folder, refreshes library metadata, and reconciles `<WT_ROOT>` if the mod is active.
+    pub fn save_mod_blk_text(
+        &mut self,
+        kind: ModKind,
+        mod_id: &str,
+        blk_rel: &str,
+        content: &str,
+    ) -> Result<(), CoreError> {
+        let mod_root = self.resolve_blk_editable_mod_root(kind, mod_id)?;
+        let target_path = resolve_mod_blk_path(&mod_root, blk_rel)?;
+
+        let enabled_in_active = self
+            .store
+            .syncable
+            .active_playset()
+            .is_some_and(|ps| ps.is_mod_enabled(kind, mod_id));
+        if enabled_in_active {
+            self.ensure_game_not_running()?;
+        }
+
+        // Validate BLK syntax before writing anything to disk.
+        let _ = parse_blk(content)?;
+        atomic_write_raw(&target_path, content.as_bytes())?;
+
+        let total_bytes = directory_total_bytes(&mod_root)?;
+        match kind {
+            ModKind::Skin => {
+                if let Some(skin_clone) = self.store.library.get_skin(mod_id).cloned() {
+                    let refreshed = inspect_skin_record(&skin_clone)?;
+                    if let Some(skin) = self.store.library.get_skin_mut(mod_id) {
+                        skin.byte_size = total_bytes;
+                        skin.missing_textures = refreshed.missing_textures;
+                    }
+                    self.cached_skin_dds_summaries.remove(mod_id);
+                }
+            }
+            ModKind::Sight => {
+                if let Some(sight) = self.store.library.get_sight_mut(mod_id) {
+                    sight.byte_size = total_bytes;
+                }
+            }
+            ModKind::Hangar => {
+                if let Some(hangar) = self.store.library.get_hangar_mut(mod_id) {
+                    hangar.byte_size = total_bytes;
+                }
+            }
+            ModKind::Mission => {
+                if let Some(mission) = self.store.library.get_mission_mut(mod_id) {
+                    mission.byte_size = total_bytes;
+                }
+            }
+            ModKind::Sound | ModKind::Localization => {}
+        }
+        self.store.save_library()?;
+
+        let domain = DomainMask::from_mod_kind(kind);
+        if enabled_in_active {
+            for entry in &mut self.store.ledger.entries {
+                if entry.mod_id == mod_id {
+                    entry.source_mtime_secs = None;
+                }
+            }
+            let _ = self.reconcile_if_game_configured_scoped(
+                mod_kind_to_surface_mask(kind),
+                None,
+                domain,
+            )?;
+        } else {
+            self.rebuild_snapshot_domains(domain | DomainMask::OVERVIEW);
+        }
+        Ok(())
+    }
+
     /// Marks a sound mod as verified compatible with the currently detected War Thunder client
     /// version, clearing any FMOD major-version staleness notice.
     pub fn mark_sound_verified(&mut self, sound_id: &str) -> Result<(), CoreError> {
@@ -1412,6 +1696,112 @@ impl<P: ProcessChecker> WingmanCore<P> {
             enabled_hangar,
             &other_missions,
         )?)
+    }
+
+    /// Losslessly patches custom hangar parameters (`dof_near_amount`, `dof_far_amount`, `env`,
+    /// `weather`) in `hangar_id`'s entry `.blk`, updates library `byte_size`, and reconciles
+    /// `<WT_ROOT>` if active.
+    pub fn patch_hangar_params(
+        &mut self,
+        hangar_id: &str,
+        patch: &HangarParamPatch,
+    ) -> Result<(), CoreError> {
+        let hangar = self
+            .store
+            .library
+            .get_hangar(hangar_id)
+            .cloned()
+            .ok_or_else(|| CoreError::ModNotFound(hangar_id.to_string()))?;
+
+        let enabled_in_active = self
+            .store
+            .syncable
+            .active_playset()
+            .is_some_and(|ps| ps.is_mod_enabled(ModKind::Hangar, hangar_id));
+        if enabled_in_active {
+            self.ensure_game_not_running()?;
+        }
+
+        let target_path = resolve_mod_blk_path(&hangar.stored_path, &hangar.entry_blk)?;
+        let bytes = fs::read(&target_path).map_err(|e| CoreError::io(&target_path, e))?;
+        let decoded = decode_blk_bytes(&bytes)?;
+        let patched = blk_patch_hangar_params(&decoded.text, patch)?;
+        atomic_write_raw(&target_path, patched.as_bytes())?;
+
+        let total_bytes = directory_total_bytes(&hangar.stored_path)?;
+        if let Some(rec) = self.store.library.get_hangar_mut(hangar_id) {
+            rec.byte_size = total_bytes;
+        }
+        self.store.save_library()?;
+
+        if enabled_in_active {
+            for entry in &mut self.store.ledger.entries {
+                if entry.mod_id == hangar_id {
+                    entry.source_mtime_secs = None;
+                }
+            }
+            let _ = self.reconcile_if_game_configured_scoped(
+                SurfaceMask::HANGAR,
+                None,
+                DomainMask::HANGARS,
+            )?;
+        } else {
+            self.rebuild_snapshot_domains(DomainMask::HANGARS | DomainMask::OVERVIEW);
+        }
+        Ok(())
+    }
+
+    /// Losslessly replaces the player unit's `unit_class:t=...` inside a managed mission's `.blk`
+    /// file, updates library `byte_size`, and reconciles `<WT_ROOT>` if active.
+    pub fn replace_mission_player_vehicle(
+        &mut self,
+        mission_id: &str,
+        blk_rel: &str,
+        new_unit_class: &str,
+    ) -> Result<(), CoreError> {
+        let mission = self
+            .store
+            .library
+            .get_mission(mission_id)
+            .cloned()
+            .ok_or_else(|| CoreError::ModNotFound(mission_id.to_string()))?;
+
+        let enabled_in_active = self
+            .store
+            .syncable
+            .active_playset()
+            .is_some_and(|ps| ps.is_mod_enabled(ModKind::Mission, mission_id));
+        if enabled_in_active {
+            self.ensure_game_not_running()?;
+        }
+
+        let target_path = resolve_mod_blk_path(&mission.stored_path, blk_rel)?;
+        let bytes = fs::read(&target_path).map_err(|e| CoreError::io(&target_path, e))?;
+        let decoded = decode_blk_bytes(&bytes)?;
+        let patched = patch_mission_player_unit(&decoded.text, new_unit_class)?;
+        atomic_write_raw(&target_path, patched.as_bytes())?;
+
+        let total_bytes = directory_total_bytes(&mission.stored_path)?;
+        if let Some(rec) = self.store.library.get_mission_mut(mission_id) {
+            rec.byte_size = total_bytes;
+        }
+        self.store.save_library()?;
+
+        if enabled_in_active {
+            for entry in &mut self.store.ledger.entries {
+                if entry.mod_id == mission_id {
+                    entry.source_mtime_secs = None;
+                }
+            }
+            let _ = self.reconcile_if_game_configured_scoped(
+                SurfaceMask::USER_MISSIONS,
+                None,
+                DomainMask::MISSIONS,
+            )?;
+        } else {
+            self.rebuild_snapshot_domains(DomainMask::MISSIONS | DomainMask::OVERVIEW);
+        }
+        Ok(())
     }
 
     /// Creates a new named playset.
@@ -1649,12 +2039,21 @@ impl<P: ProcessChecker> WingmanCore<P> {
             self.ensure_game_not_running()?;
         }
 
+        let banks_to_toggle = self
+            .store
+            .library
+            .get_sound(sound_mod_id)
+            .map(|rec| expand_paired_bank_names(bank_name, &rec.bank_files))
+            .unwrap_or_else(|| vec![bank_name.to_owned()]);
+
         let ps = self
             .store
             .syncable
             .get_playset_mut(playset_id)
             .ok_or_else(|| wingman_config::ConfigError::PlaysetNotFound(playset_id.to_string()))?;
-        ps.set_sound_bank_disabled(sound_mod_id, bank_name, disabled);
+        for target_bank in &banks_to_toggle {
+            ps.set_sound_bank_disabled(sound_mod_id, target_bank, disabled);
+        }
 
         self.store.save_settings()?;
         if is_active {
@@ -2531,6 +2930,7 @@ impl<P: ProcessChecker> WingmanCore<P> {
         let options = ReconcileOptions {
             strategy: self.store.syncable.deploy_strategy,
             user_sights_dir: effective_sights,
+            extra_user_sights_dirs: self.store.local.extra_user_sights_dirs.clone(),
             sync_config_blk: true,
             loc_workspaces_dir: Some(self.library_data_paths().loc_workspaces_dir()),
             surfaces,
@@ -2839,6 +3239,59 @@ impl<P: ProcessChecker> WingmanCore<P> {
         Ok((patch_report, reconcile_report))
     }
 
+    /// Losslessly patches visual/scaling parameters in a managed sight's `.blk` file, updates
+    /// library `byte_size`, and reconciles `UserSights` if active.
+    pub fn patch_sight_params(
+        &mut self,
+        sight_id: &str,
+        blk_rel: &str,
+        patch: &SightParamPatch,
+    ) -> Result<(), CoreError> {
+        let sight = self
+            .store
+            .library
+            .get_sight(sight_id)
+            .cloned()
+            .ok_or_else(|| CoreError::ModNotFound(sight_id.to_string()))?;
+
+        let enabled_in_active = self
+            .store
+            .syncable
+            .active_playset()
+            .is_some_and(|ps| ps.is_mod_enabled(ModKind::Sight, sight_id));
+        if enabled_in_active {
+            self.ensure_game_not_running()?;
+        }
+
+        let target_path = resolve_mod_blk_path(&sight.stored_path, blk_rel)?;
+        let bytes = fs::read(&target_path).map_err(|e| CoreError::io(&target_path, e))?;
+        let decoded = decode_blk_bytes(&bytes)?;
+        let patched = blk_patch_sight_params(&decoded.text, patch)?;
+        atomic_write_raw(&target_path, patched.as_bytes())?;
+
+        let total_bytes = directory_total_bytes(&sight.stored_path)?;
+        if let Some(rec) = self.store.library.get_sight_mut(sight_id) {
+            rec.byte_size = total_bytes;
+        }
+        self.store.save_library()?;
+
+        if enabled_in_active {
+            for entry in &mut self.store.ledger.entries {
+                if entry.mod_id == sight_id {
+                    entry.source_mtime_secs = None;
+                }
+            }
+            let _ = self.reconcile_if_game_configured_scoped(
+                SurfaceMask::USER_SIGHTS,
+                None,
+                DomainMask::SIGHTS,
+            )?;
+        } else {
+            self.rebuild_snapshot_domains(DomainMask::SIGHTS | DomainMask::OVERVIEW);
+        }
+        Ok(())
+    }
+
     /// Enables `debug { testLocalization:b=yes }` in `<WT_ROOT>/config.blk` so War Thunder
     /// generates the official `<WT_ROOT>/lang/` CSV base files on next launch.
     pub fn enable_test_localization(&mut self) -> Result<(), CoreError> {
@@ -2871,16 +3324,107 @@ impl<P: ProcessChecker> WingmanCore<P> {
             self.cached_has_localization_blk = gp.localization_blk().is_file();
             self.loc_base_catalog =
                 Arc::new(LocBaseCatalog::load_from_lang_dir(&lang_dir).unwrap_or_default());
+            self.cached_loc_base_fingerprint = if self.cached_has_lang_dir {
+                LocBaseFingerprint::compute(&lang_dir, self.cached_game_version.as_deref()).ok()
+            } else {
+                None
+            };
             self.cached_vehicle_names = self.loc_base_catalog.extract_vehicle_names();
         } else {
             self.cached_has_lang_dir = false;
             self.cached_has_localization_blk = false;
+            self.cached_loc_base_fingerprint = None;
             self.cached_vehicle_names.clear();
             self.loc_base_catalog = Arc::new(LocBaseCatalog::default());
         }
         self.rebuild_active_vehicle_names_cache();
         self.rebuild_snapshot_domains(DomainMask::LOC | DomainMask::OVERVIEW | DomainMask::SKINS);
         self.snapshot.clone()
+    }
+
+    /// Validates an edited localization string against its official base text from
+    /// `<WT_ROOT>/lang/<target_csv>` (checks balanced `<color=...>` tags and placeholder parity).
+    #[must_use]
+    pub fn validate_loc_entry_text(
+        &self,
+        target_csv: &str,
+        key: &str,
+        language: &str,
+        edited: &str,
+    ) -> Vec<LocValidationIssue> {
+        let base_val = self
+            .loc_base_catalog
+            .get_base_value(target_csv, key, language)
+            .unwrap_or("");
+        validate_loc_entry(base_val, edited)
+    }
+
+    /// Exports a playset's localization workspace (or Vanilla) as a clean standalone Paradigm A
+    /// pack directory under `out_dir` (`lang/localization.blk` + `lang/<pack>/<pack>_*.csv`).
+    pub fn export_loc_workspace_as_pack(
+        &self,
+        playset_id: Option<&str>,
+        pack_name: &str,
+        out_dir: &Path,
+    ) -> Result<LocExportReport, CoreError> {
+        let ws = self.load_loc_workspace(playset_id);
+        Ok(export_workspace_as_paradigm_a_dir(&ws, pack_name, out_dir)?)
+    }
+
+    /// Copies overridden localization values from `from_lang` to `to_lang` across the target
+    /// playset's workspace (defaulting to the active playset when `playset_id` is `None`).
+    ///
+    /// Returns the number of cells copied and reconciles `<WT_ROOT>/lang/` if the target playset
+    /// is active.
+    pub fn copy_loc_language_column(
+        &mut self,
+        playset_id: Option<&str>,
+        from_lang: &str,
+        to_lang: &str,
+        only_empty: bool,
+    ) -> Result<usize, CoreError> {
+        let target_id = match playset_id {
+            Some(id) => {
+                if self.store.syncable.get_playset(id).is_none() {
+                    return Err(wingman_config::ConfigError::PlaysetNotFound(id.to_string()).into());
+                }
+                id.to_owned()
+            }
+            None => self
+                .store
+                .syncable
+                .active_playset_id
+                .clone()
+                .ok_or(CoreError::NoActivePlayset)?,
+        };
+
+        let is_active =
+            self.store.syncable.active_playset_id.as_deref() == Some(target_id.as_str());
+        if is_active {
+            self.ensure_game_not_running()?;
+        }
+
+        let lib_paths = self.library_data_paths();
+        let ws_path = lib_paths.loc_workspace_file(&target_id);
+        let mut ws = self.load_loc_workspace(Some(&target_id));
+        let copied = ws.copy_language_column(from_lang, to_lang, only_empty, MANUAL_SOURCE_ID);
+        if copied == 0 {
+            return Ok(0);
+        }
+
+        ws.save_json(&ws_path)?;
+        let bytes = fs::metadata(&ws_path).map(|m| m.len()).unwrap_or(0);
+        self.loc_workspace_cache
+            .insert(target_id.clone(), Arc::new(ws));
+        self.loc_workspace_bytes.insert(target_id, bytes);
+
+        if is_active {
+            let _ =
+                self.reconcile_if_game_configured_scoped(SurfaceMask::LANG, None, DomainMask::LOC)?;
+        } else {
+            self.rebuild_snapshot_domains(DomainMask::LOC | DomainMask::OVERVIEW);
+        }
+        Ok(copied)
     }
 
     /// Loads the localization workspace for `playset_id` (or an empty workspace for Vanilla),
@@ -3552,6 +4096,194 @@ impl<P: ProcessChecker> WingmanCore<P> {
         Ok(())
     }
 
+    /// Restores `<WT_ROOT>/config.blk` from `<WT_ROOT>/config.blk.wt-wingman.bak` (refusing while
+    /// War Thunder is running) and refreshes live environment state.
+    pub fn restore_config_blk_backup(&mut self) -> Result<(), CoreError> {
+        let game_dir = self
+            .store
+            .local
+            .game_dir
+            .clone()
+            .ok_or(CoreError::NoGameDirConfigured)?;
+        self.ensure_game_not_running()?;
+        let mgr = ConfigBlkManager::with_process_checker(
+            &game_dir,
+            BorrowedProcessChecker(&self.process_checker),
+        );
+        mgr.restore_from_backup()?;
+        self.refresh_environment();
+        Ok(())
+    }
+
+    /// Launches the configured War Thunder installation using the appropriate Steam URI, Epic
+    /// launcher/URI, Gaijin `launcher.exe`, or `aces.exe` fallback.
+    pub fn launch_war_thunder(&self) -> Result<(), CoreError> {
+        let game_dir = self
+            .store
+            .local
+            .game_dir
+            .as_ref()
+            .ok_or(CoreError::NoGameDirConfigured)?;
+
+        let install = if let Some(found) = self
+            .discovered_installations
+            .iter()
+            .find(|inst| inst.root == *game_dir)
+        {
+            found.clone()
+        } else {
+            let source = self
+                .store
+                .local
+                .known_game_dirs
+                .iter()
+                .find(|rec| rec.path == *game_dir)
+                .map(|rec| map_game_dir_source(rec.source))
+                .unwrap_or(InstallSource::Manual);
+            validate_game_root_with_source(game_dir, source)?
+        };
+
+        launch_game(&install)?;
+        Ok(())
+    }
+
+    /// Exports `settings.toml`, optional `local.toml`, and `loc_workspaces/*.json` into `out_zip`.
+    pub fn export_config_backup_zip(
+        &self,
+        out_zip: &Path,
+        include_local: bool,
+    ) -> Result<BackupExportReport, CoreError> {
+        let options = BackupExportOptions {
+            include_local_config: include_local,
+        };
+        Ok(export_config_backup_zip_with_options(
+            self.store.paths(),
+            out_zip,
+            &options,
+        )?)
+    }
+
+    /// Restores configuration and localization workspaces from `zip_path` (refusing while War
+    /// Thunder is running), reloads [`ConfigStore`] from disk, and refreshes the snapshot.
+    pub fn import_config_backup_zip(
+        &mut self,
+        zip_path: &Path,
+    ) -> Result<BackupImportReport, CoreError> {
+        self.ensure_game_not_running()?;
+        let data_paths = self.store.paths().clone();
+        let report = config_import_config_backup_zip(zip_path, &data_paths)?;
+        self.store = ConfigStore::open(data_paths)?;
+        self.loc_workspace_cache.clear();
+        self.loc_workspace_bytes.clear();
+        self.staged_imports.clear();
+        self.refresh_environment();
+        Ok(report)
+    }
+
+    /// Exports a redacted diagnostics `.zip` bundle (settings, ledger summary, redacted logs, and
+    /// runtime metadata) to `out_zip`.
+    pub fn export_diagnostics_zip(&self, out_zip: &Path) -> Result<PathBuf, CoreError> {
+        let install_source = self
+            .store
+            .local
+            .game_dir
+            .as_ref()
+            .and_then(|g| {
+                self.store
+                    .local
+                    .known_game_dirs
+                    .iter()
+                    .find(|rec| &rec.path == g)
+            })
+            .map(|rec| match rec.source {
+                GameDirSource::Steam => "steam".to_owned(),
+                GameDirSource::GaijinLauncher => "gaijin".to_owned(),
+                GameDirSource::Manual => "manual".to_owned(),
+            });
+
+        let mut extra = BTreeMap::new();
+        if let Some(ref ps_id) = self.store.syncable.active_playset_id {
+            extra.insert("active_playset_id".to_owned(), ps_id.clone());
+        }
+        if let Some(fmod_ver) = self.cached_game_fmod_version {
+            extra.insert("game_fmod_version".to_owned(), fmod_ver.to_string());
+        }
+        extra.insert(
+            "library_skins".to_owned(),
+            self.store.library.skins.len().to_string(),
+        );
+        extra.insert(
+            "library_sounds".to_owned(),
+            self.store.library.sounds.len().to_string(),
+        );
+        extra.insert(
+            "library_sights".to_owned(),
+            self.store.library.sights.len().to_string(),
+        );
+        extra.insert(
+            "library_hangars".to_owned(),
+            self.store.library.hangars.len().to_string(),
+        );
+        extra.insert(
+            "library_missions".to_owned(),
+            self.store.library.missions.len().to_string(),
+        );
+
+        let info = DiagnosticsInfo {
+            app_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+            os_info: Some(format!(
+                "{} {}",
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            )),
+            game_version: self.cached_game_version.clone(),
+            install_source,
+            extra,
+        };
+        Ok(config_export_diagnostics_zip(
+            self.store.paths(),
+            &info,
+            out_zip,
+        )?)
+    }
+
+    fn resolve_blk_editable_mod_root(
+        &self,
+        kind: ModKind,
+        mod_id: &str,
+    ) -> Result<PathBuf, CoreError> {
+        match kind {
+            ModKind::Skin => self
+                .store
+                .library
+                .get_skin(mod_id)
+                .map(|r| r.stored_path.clone())
+                .ok_or_else(|| CoreError::ModNotFound(mod_id.to_string())),
+            ModKind::Sight => self
+                .store
+                .library
+                .get_sight(mod_id)
+                .map(|r| r.stored_path.clone())
+                .ok_or_else(|| CoreError::ModNotFound(mod_id.to_string())),
+            ModKind::Hangar => self
+                .store
+                .library
+                .get_hangar(mod_id)
+                .map(|r| r.stored_path.clone())
+                .ok_or_else(|| CoreError::ModNotFound(mod_id.to_string())),
+            ModKind::Mission => self
+                .store
+                .library
+                .get_mission(mod_id)
+                .map(|r| r.stored_path.clone())
+                .ok_or_else(|| CoreError::ModNotFound(mod_id.to_string())),
+            ModKind::Sound | ModKind::Localization => Err(wingman_mods::ModsError::InvalidImport(
+                format!("mod kind {kind:?} does not support direct .blk editing"),
+            )
+            .into()),
+        }
+    }
+
     fn resolve_effective_user_sights_dir(&self) -> Option<PathBuf> {
         if let Some(explicit) = &self.override_user_sights_dir {
             return Some(explicit.clone());
@@ -3944,6 +4676,7 @@ impl<P: ProcessChecker> WingmanCore<P> {
                 &self.store,
                 active_ps,
                 self.cached_game_version.as_deref(),
+                self.cached_game_fmod_version,
                 &self.cached_preview_paths,
             )
         } else {
@@ -3962,8 +4695,10 @@ impl<P: ProcessChecker> WingmanCore<P> {
                 &lib_paths,
                 active_id,
                 active_ps,
+                self.cached_game_version.as_deref(),
                 self.cached_has_lang_dir,
                 self.cached_has_localization_blk,
+                self.cached_loc_base_fingerprint.as_ref(),
                 &self.loc_base_catalog,
                 &self.loc_workspace_cache,
                 &self.loc_workspace_bytes,
@@ -4151,6 +4886,7 @@ fn build_sounds_slice(
     store: &ConfigStore,
     viewed_ps: Option<&Playset>,
     game_version: Option<&str>,
+    game_fmod_version: Option<u32>,
     preview_paths: &PreviewPathCache,
 ) -> Arc<SoundsSlice> {
     let sound_graph = if let Some(ps) = viewed_ps {
@@ -4180,6 +4916,17 @@ fn build_sounds_slice(
                 .collect();
             let is_version_stale =
                 is_sound_version_stale(rec.verified_game_version.as_deref(), game_version);
+            let fmod_format_version = rec.fmod_format_version;
+            let fmod_incompatible = matches!(
+                (fmod_format_version, game_fmod_version),
+                (Some(bv), Some(gv)) if !is_fmod_version_compatible(bv, gv)
+            );
+            let locales = if rec.locales.is_empty() {
+                classify_bank_locales(&rec.bank_files)
+            } else {
+                rec.locales.clone()
+            };
+            let has_mb = rec.has_masterbank || has_masterbank(&rec.bank_files);
             let (preview_path, thumb_path) =
                 lookup_cached_preview(preview_paths, rec.preview_image.as_deref());
             SoundViewItem {
@@ -4189,6 +4936,10 @@ fn build_sounds_slice(
                 disabled_banks,
                 conflicting_banks,
                 is_version_stale,
+                fmod_format_version,
+                fmod_incompatible,
+                locales,
+                has_masterbank: has_mb,
                 preview_path,
                 thumb_path,
                 preview_dimensions: rec.preview_dimensions,
@@ -4212,6 +4963,8 @@ fn build_sounds_slice(
         total_count: sound_items.len(),
         enabled_count,
         stale_count,
+        game_fmod_version,
+        pair_mismatches: sound_graph.pair_mismatches,
         items: sound_items,
         conflicts: sound_graph.conflicts,
         effective_banks: sound_graph.effective_banks,
@@ -4225,6 +4978,10 @@ fn build_sights_slice(
 ) -> Arc<SightsSlice> {
     let enabled_sights_set: BTreeSet<&str> = viewed_ps
         .map(|p| p.enabled_sights.iter().map(String::as_str).collect())
+        .unwrap_or_default();
+
+    let sight_conflicts = viewed_ps
+        .map(|ps| compute_sight_conflicts(&ps.enabled_sights, &store.library))
         .unwrap_or_default();
 
     let sight_items: Vec<SightViewItem> = store
@@ -4249,6 +5006,7 @@ fn build_sights_slice(
         total_count: sight_items.len(),
         enabled_count,
         items: sight_items,
+        sight_conflicts,
     })
 }
 
@@ -4258,8 +5016,10 @@ fn build_loc_slice(
     lib_paths: &DataPaths,
     viewed_playset_id: Option<&str>,
     viewed_ps: Option<&Playset>,
+    game_version: Option<&str>,
     has_lang_dir: bool,
     has_localization_blk: bool,
+    cached_base_fingerprint: Option<&LocBaseFingerprint>,
     loc_base_catalog: &LocBaseCatalog,
     loc_workspace_cache: &HashMap<String, Arc<LocWorkspace>>,
     loc_workspace_bytes: &HashMap<String, u64>,
@@ -4330,6 +5090,20 @@ fn build_loc_slice(
             .then_with(|| a.file_name.cmp(&b.file_name))
     });
 
+    let base_stale = if has_lang_dir {
+        store
+            .local
+            .game_dir
+            .as_ref()
+            .map(|g| {
+                let lang_dir = GamePaths::new(g.clone()).lang_dir();
+                is_base_stale(game_version, cached_base_fingerprint, &lang_dir)
+            })
+            .unwrap_or(false)
+    } else {
+        false
+    };
+
     Arc::new(LocSlice {
         total_count: loc_items.len(),
         enabled_count,
@@ -4344,6 +5118,7 @@ fn build_loc_slice(
         modified_file_count: viewed_ws.modified_file_count(),
         favorite_entry_count: viewed_ws.favorite_count(),
         workspace_byte_size: viewed_ws_bytes,
+        base_stale,
     })
 }
 
@@ -4512,12 +5287,14 @@ fn build_snapshot_full(
     active_user_sights_dir: Option<PathBuf>,
     config_blk: Option<ConfigBlkStatus>,
     game_version: Option<String>,
+    game_fmod_version: Option<u32>,
     running_processes: &[String],
     vehicle_names: &VehicleNameCache,
     active_vehicle_names: &Arc<BTreeMap<String, String>>,
     library_same_volume: Option<bool>,
     has_lang_dir: bool,
     has_localization_blk: bool,
+    cached_loc_base_fingerprint: Option<&LocBaseFingerprint>,
     preview_paths: &PreviewPathCache,
     skin_dds_summaries: &HashMap<String, (u64, Option<String>)>,
     loc_base_catalog: &LocBaseCatalog,
@@ -4535,15 +5312,23 @@ fn build_snapshot_full(
         preview_paths,
         skin_dds_summaries,
     );
-    let sounds = build_sounds_slice(store, viewed_ps, game_version.as_deref(), preview_paths);
+    let sounds = build_sounds_slice(
+        store,
+        viewed_ps,
+        game_version.as_deref(),
+        game_fmod_version,
+        preview_paths,
+    );
     let sights = build_sights_slice(store, viewed_ps, preview_paths);
     let localization = build_loc_slice(
         store,
         &lib_paths,
         viewed_playset_id,
         viewed_ps,
+        game_version.as_deref(),
         has_lang_dir,
         has_localization_blk,
+        cached_loc_base_fingerprint,
         loc_base_catalog,
         loc_workspace_cache,
         loc_workspace_bytes,
@@ -4687,6 +5472,60 @@ fn unix_timestamp_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+fn map_game_dir_source(source: GameDirSource) -> InstallSource {
+    match source {
+        GameDirSource::Steam => InstallSource::Steam,
+        GameDirSource::GaijinLauncher => InstallSource::Gaijin,
+        GameDirSource::Manual => InstallSource::Manual,
+    }
+}
+
+fn resolve_mod_blk_path(mod_root: &Path, blk_rel: &str) -> Result<PathBuf, CoreError> {
+    let normalized = blk_rel.trim().replace('\\', "/");
+    let clean_rel = validate_relative_path(Path::new(&normalized))?;
+    let is_blk = clean_rel
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("blk"));
+    if !is_blk {
+        return Err(wingman_mods::ModsError::InvalidImport(format!(
+            "target file must have .blk extension: {blk_rel}"
+        ))
+        .into());
+    }
+    let candidate = mod_root.join(&clean_rel);
+    if !candidate.is_file() {
+        return Err(wingman_mods::ModsError::NotFound(candidate.display().to_string()).into());
+    }
+    let canonical_root = fs::canonicalize(mod_root).map_err(|e| CoreError::io(mod_root, e))?;
+    let canonical_target =
+        fs::canonicalize(&candidate).map_err(|e| CoreError::io(&candidate, e))?;
+    if !canonical_target.starts_with(&canonical_root) {
+        let err: wingman_mods::ModsError =
+            wingman_mods::SecurityViolation::SymlinkEscape(blk_rel.to_owned()).into();
+        return Err(err.into());
+    }
+    Ok(candidate)
+}
+
+fn directory_total_bytes(dir: &Path) -> Result<u64, CoreError> {
+    if !dir.is_dir() {
+        return Ok(0);
+    }
+    let mut total = 0u64;
+    for entry in fs::read_dir(dir).map_err(|e| CoreError::io(dir, e))? {
+        let entry = entry.map_err(|e| CoreError::io(dir, e))?;
+        let path = entry.path();
+        let meta = entry.metadata().map_err(|e| CoreError::io(&path, e))?;
+        if meta.is_dir() {
+            total = total.saturating_add(directory_total_bytes(&path)?);
+        } else if meta.is_file() {
+            total = total.saturating_add(meta.len());
+        }
+    }
+    Ok(total)
 }
 
 struct BorrowedProcessChecker<'a, P: ProcessChecker>(&'a P);

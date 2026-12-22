@@ -1,5 +1,6 @@
 use crate::ast::{BlkBlock, BlkDocument, BlkItem, BlkProperty, BlkValue, BlkValueType, Span};
-use crate::encoding::{DecodedBlkText, decode_blk_bytes};
+use crate::binary::decode_binary_blk;
+use crate::encoding::{DecodedBlkText, TextEncoding, decode_blk_bytes, detect_binary_blk};
 use crate::error::BlkError;
 
 const MAX_NESTING_DEPTH: usize = 64;
@@ -11,8 +12,21 @@ pub fn parse_blk(source: &str) -> Result<BlkDocument, BlkError> {
     Ok(BlkDocument { items })
 }
 
-/// Decodes raw `.blk` bytes (UTF-8 / UTF-8 BOM / GB18030) and parses them into a [`BlkDocument`].
+/// Decodes raw `.blk` bytes (UTF-8 / UTF-8 BOM / GB18030, or supported binary `.blk` formats)
+/// and parses them into a [`BlkDocument`].
 pub fn parse_blk_bytes(bytes: &[u8]) -> Result<(BlkDocument, DecodedBlkText), BlkError> {
+    if let Some(format) = detect_binary_blk(bytes) {
+        return match decode_binary_blk(bytes) {
+            Ok(doc) => Ok((
+                doc,
+                DecodedBlkText {
+                    text: String::new(),
+                    encoding: TextEncoding::Binary(format),
+                },
+            )),
+            Err(_) => Err(BlkError::BinaryFile { format }),
+        };
+    }
     let decoded = decode_blk_bytes(bytes)?;
     let doc = parse_blk(&decoded.text)?;
     Ok((doc, decoded))

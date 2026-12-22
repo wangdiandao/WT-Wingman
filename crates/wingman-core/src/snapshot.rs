@@ -9,7 +9,7 @@ use wingman_config::{
 };
 use wingman_game::{ConfigBlkStatus, DetectedInstallation, UserSightsLocation};
 use wingman_loc::LocSourceSummary;
-use wingman_mods::{BankConflict, EffectiveBankEntry};
+use wingman_mods::{BankConflict, BankPairMismatch, EffectiveBankEntry, SightConflict};
 
 /// Summary of a user-defined playset for navigation / switcher UIs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,6 +112,19 @@ pub struct SoundViewItem {
     /// `record.verified_game_version`.
     #[serde(default)]
     pub is_version_stale: bool,
+    /// FMOD Studio bank format version parsed from the sound mod's `.bank` header, if detected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fmod_format_version: Option<u32>,
+    /// `true` when `fmod_format_version` is incompatible with the game's `masterbank.bank`
+    /// FMOD format version.
+    #[serde(default)]
+    pub fmod_incompatible: bool,
+    /// Language/locale tags inferred from the sound mod's `.bank` filenames.
+    #[serde(default)]
+    pub locales: Vec<String>,
+    /// `true` when the sound mod ships a `masterbank*.bank` file.
+    #[serde(default)]
+    pub has_masterbank: bool,
     /// Absolute path to the main preview image on disk under `<data_root>/previews/`, if present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview_path: Option<PathBuf>,
@@ -135,6 +148,12 @@ pub struct SoundsSlice {
     /// major.minor version.
     #[serde(default)]
     pub stale_count: usize,
+    /// FMOD Studio bank format version detected from `<WT_ROOT>/sound/masterbank.bank`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub game_fmod_version: Option<u32>,
+    /// Detected `.bank` <-> `.assets.bank` pair mismatches across or within enabled sound mods.
+    #[serde(default)]
+    pub pair_mismatches: Vec<BankPairMismatch>,
 }
 
 /// Read projection of a single managed sight for the `sights` slice.
@@ -159,6 +178,9 @@ pub struct SightsSlice {
     pub items: Vec<SightViewItem>,
     pub total_count: usize,
     pub enabled_count: usize,
+    /// Detected `(target_dir, blk_name)` overlaps across enabled sights in the viewed playset.
+    #[serde(default)]
+    pub sight_conflicts: Vec<SightConflict>,
 }
 
 /// Summary of an official War Thunder CSV file inside `<WT_ROOT>/lang/`.
@@ -200,6 +222,10 @@ pub struct LocSlice {
     pub favorite_entry_count: usize,
     /// Byte size of the viewed playset's workspace JSON on disk.
     pub workspace_byte_size: u64,
+    /// `true` when `<WT_ROOT>/lang/` CSV base files or game version have changed since the base
+    /// catalog was last loaded.
+    #[serde(default)]
+    pub base_stale: bool,
 }
 
 /// Read projection of a single managed custom hangar for the `hangars` slice.

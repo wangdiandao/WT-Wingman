@@ -6,14 +6,15 @@ use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render, Role,
-    ScrollHandle, StatefulInteractiveElement, Styled, Window, div, px,
+    App, AppContext as _, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render,
+    Role, ScrollHandle, StatefulInteractiveElement, Styled, Window, div, px,
 };
 use gpui_base::TestSupportExt as _;
 use gpui_material::foundation::{apply_corner_shape, current_material_theme};
 use gpui_material::theme::{ColorRole, CornerRole, LogicalEdges};
 use gpui_material::{
-    Banner, Button, Card, CardColors, ControlSize, Divider, Scrollbar, SemanticTone, Text,
+    Banner, Button, Card, CardColors, ControlSize, Dialog, DialogState, Divider, Scrollbar,
+    SemanticTone, Text,
 };
 use gpui_material_symbols::Symbol;
 use wingman_core::AppSnapshot;
@@ -23,7 +24,10 @@ use crate::components::playset_menu::{
 };
 use crate::components::tonal_pill;
 use crate::icons::{symbol_icon, symbol_icon_filled};
-use crate::store::{AppStore, ManageCategory, format_bytes, format_store_notice};
+use crate::store::{
+    AppStore, ManageCategory, format_bytes, format_core_error, format_store_notice,
+    lock_and_run_for_manage,
+};
 use crate::theme::{hero_card_palette, role_color, warning_dot_color};
 
 type OpenManageFn = Rc<dyn Fn(Option<ManageCategory>, &mut Window, &mut App)>;
@@ -39,6 +43,10 @@ pub struct HomeView {
     on_open_manage: OpenManageFn,
     on_open_settings: OpenSettingsFn,
     on_auto_detect: AutoDetectFn,
+    restore_backup_dialog: Option<Entity<DialogState>>,
+    launching_game: bool,
+    restoring_backup: bool,
+    action_banner: Option<(SemanticTone, String)>,
 }
 
 struct CategoryCardSpec {
@@ -73,7 +81,81 @@ impl HomeView {
             on_open_manage: Rc::new(on_open_manage),
             on_open_settings: Rc::new(on_open_settings),
             on_auto_detect: Rc::new(on_auto_detect),
+            restore_backup_dialog: None,
+            launching_game: false,
+            restoring_backup: false,
+            action_banner: None,
         }
+    }
+
+    fn run_launch_war_thunder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.launching_game {
+            return;
+        }
+        let core = self.store.read(cx).core_handle();
+        self.launching_game = true;
+        self.action_banner = None;
+        cx.notify();
+
+        cx.spawn_in(window, async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let guard = core.lock().expect("WingmanCore mutex poisoned");
+                    guard.launch_war_thunder().map_err(Box::new)
+                })
+                .await;
+
+            let _ = weak.update(cx, |view, cx| {
+                view.launching_game = false;
+                if let Err(err) = res {
+                    view.action_banner = Some((SemanticTone::Danger, format_core_error(&err)));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn run_restore_config_blk_backup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.restoring_backup {
+            return;
+        }
+        let (core, manage_playset_id) = {
+            let s = self.store.read(cx);
+            (s.core_handle(), s.manage_playset_id().map(str::to_owned))
+        };
+        let store = self.store.clone();
+        self.restoring_backup = true;
+        self.action_banner = None;
+        cx.notify();
+
+        cx.spawn_in(window, async move |weak, cx| {
+            let (res, active_snap, manage_snap) = cx
+                .background_executor()
+                .spawn(async move {
+                    lock_and_run_for_manage(&core, manage_playset_id, |c| {
+                        c.restore_config_blk_backup().map_err(Box::new)
+                    })
+                })
+                .await;
+
+            let _ = cx.update(|_window, cx| {
+                store.update(cx, |s, cx| s.apply_snapshots(active_snap, manage_snap, cx));
+                let _ = weak.update(cx, |view, cx| {
+                    view.restoring_backup = false;
+                    view.action_banner = Some(match res {
+                        Ok(()) => (
+                            SemanticTone::Success,
+                            rust_i18n::t!("home.restore_backup_done").into_owned(),
+                        ),
+                        Err(err) => (SemanticTone::Danger, format_core_error(&err)),
+                    });
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
     }
 
     fn render_category_card(
@@ -259,15 +341,21 @@ impl Render for HomeView {
         let on_settings = Rc::clone(&self.on_open_settings);
         let store_dismiss_notice = self.store.clone();
 
-        let (sound_flag, loc_flag, blk_exists, blk_readonly) = match &ov.config_blk {
+        let (sound_flag, loc_flag, blk_exists, blk_readonly, blk_has_backup) = match &ov.config_blk
+        {
             Some(status) => (
                 status.switches.enable_sound_mod.unwrap_or(false),
                 status.switches.test_localization.unwrap_or(false),
                 status.exists,
                 status.is_read_only,
+                status.has_backup,
             ),
-            None => (false, false, false, false),
+            None => (false, false, false, false, false),
         };
+        let restore_dialog_state = self
+            .restore_backup_dialog
+            .get_or_insert_with(|| cx.new(DialogState::new))
+            .clone();
         let hangar_blk_value = ov
             .hangar_blk
             .as_deref()
@@ -296,6 +384,27 @@ impl Render for HomeView {
                     .icon(symbol_icon(Symbol::WARNING))
                     .on_dismiss(move |_, cx| {
                         store_dismiss_notice.update(cx, |s, cx| s.dismiss_startup_notices(cx));
+                    }),
+            );
+        }
+
+        // Transient launch / config.blk restore feedback banner (if any)
+        if let Some((tone, ref msg)) = self.action_banner {
+            let weak_dismiss = cx.entity().downgrade();
+            let icon = match tone {
+                SemanticTone::Danger => Symbol::ERROR,
+                SemanticTone::Success => Symbol::CHECK_CIRCLE,
+                _ => Symbol::INFO,
+            };
+            col = col.child(
+                Banner::new("home-action-feedback-banner", msg.clone())
+                    .tone(tone)
+                    .icon(symbol_icon(icon))
+                    .on_dismiss(move |_, cx| {
+                        let _ = weak_dismiss.update(cx, |view, cx| {
+                            view.action_banner = None;
+                            cx.notify();
+                        });
                     }),
             );
         }
@@ -411,7 +520,35 @@ impl Render for HomeView {
                                 })
                                 .child(hero_left),
                         )
-                        .child(div().flex_shrink_0().child(playset_menu)),
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .flex_shrink_0()
+                                .child({
+                                    let weak_launch = cx.entity().downgrade();
+                                    let launch_disabled = ov.game_running
+                                        || ov.game_dir.is_none()
+                                        || self.launching_game;
+                                    Button::filled(
+                                        "home-launch-game-btn",
+                                        rust_i18n::t!("home.launch_game").into_owned(),
+                                    )
+                                    .size(ControlSize::Small)
+                                    .leading_icon(symbol_icon(Symbol::PLAY_ARROW))
+                                    .disabled(launch_disabled)
+                                    .loading(self.launching_game)
+                                    .on_activate(
+                                        move |window, cx| {
+                                            let _ = weak_launch.update(cx, |view, cx| {
+                                                view.run_launch_war_thunder(window, cx);
+                                            });
+                                        },
+                                    )
+                                })
+                                .child(playset_menu),
+                        ),
                 ),
         );
 
@@ -602,16 +739,44 @@ impl Render for HomeView {
                                     .monospace(true)
                                     .color(ColorRole::OnSurface),
                                 )
-                                .when(blk_readonly, |row| {
-                                    row.child(tonal_pill(
-                                        &rust_i18n::t!("home.flag_readonly"),
-                                        ColorRole::ErrorContainer,
-                                        ColorRole::OnErrorContainer,
-                                        false,
-                                        window,
-                                        cx,
-                                    ))
-                                }),
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .flex_shrink_0()
+                                        .when(blk_readonly, |row| {
+                                            row.child(tonal_pill(
+                                                &rust_i18n::t!("home.flag_readonly"),
+                                                ColorRole::ErrorContainer,
+                                                ColorRole::OnErrorContainer,
+                                                false,
+                                                window,
+                                                cx,
+                                            ))
+                                        })
+                                        .when(blk_has_backup, |row| {
+                                            let dialog_open = restore_dialog_state.clone();
+                                            let restore_disabled =
+                                                ov.game_running || self.restoring_backup;
+                                            row.child(
+                                                Button::outlined(
+                                                    "home-restore-backup-btn",
+                                                    rust_i18n::t!("home.restore_backup_btn")
+                                                        .into_owned(),
+                                                )
+                                                .size(ControlSize::ExtraSmall)
+                                                .leading_icon(symbol_icon(Symbol::RESTORE))
+                                                .disabled(restore_disabled)
+                                                .loading(self.restoring_backup)
+                                                .on_activate(move |window, cx| {
+                                                    dialog_open.update(cx, |d, cx| {
+                                                        d.open(window, cx);
+                                                    });
+                                                }),
+                                            )
+                                        }),
+                                ),
                         )
                         .child(flag_row(
                             rust_i18n::t!("home.flag_sound").into_owned(),
@@ -696,11 +861,31 @@ impl Render for HomeView {
             .track_scroll(&self.scroll)
             .child(col);
 
+        let weak_restore = cx.entity().downgrade();
+        let restore_dialog = Dialog::new(
+            "home-restore-backup-dialog",
+            &restore_dialog_state,
+            rust_i18n::t!("home.restore_backup_title").into_owned(),
+        )
+        .width(px(440.))
+        .icon(symbol_icon(Symbol::RESTORE).size(px(24.)))
+        .description(rust_i18n::t!("home.restore_backup_desc").into_owned())
+        .confirm_tone(SemanticTone::Warning)
+        .on_confirm(
+            rust_i18n::t!("home.restore_backup_confirm").into_owned(),
+            move |window, cx| {
+                let _ = weak_restore.update(cx, |view, cx| {
+                    view.run_restore_config_blk_backup(window, cx);
+                });
+            },
+        );
+
         div()
             .relative()
             .size_full()
             .child(content)
             .child(Scrollbar::vertical("home-scrollbar", &self.scroll))
+            .child(restore_dialog)
     }
 }
 

@@ -172,6 +172,15 @@ pub struct SoundModRecord {
     /// Optional user-provided `http://` or `https://` source URL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_url: Option<String>,
+    /// FMOD Studio binary format version parsed from `.bank` `FMT ` chunk headers, if detected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fmod_format_version: Option<u32>,
+    /// Deduplicated locale/nation tags extracted from `bank_files` (e.g. `["en", "zh"]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub locales: Vec<String>,
+    /// Whether this sound mod bundles `masterbank.bank` or `masterbank.strings.bank` (high-risk).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub has_masterbank: bool,
 }
 
 /// Deployment scope for a custom tank sight (`UserSights/`).

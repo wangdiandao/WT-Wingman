@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
 use wingman_config::{LocParadigm, atomic_write_with_backup};
@@ -522,6 +523,105 @@ impl LocWorkspace {
         applied
     }
 
+    /// Batch-copies overrides from `from_lang` to `to_lang` across every `(target_csv, key)` in
+    /// this workspace (for example `Chinese` -> `HChinese`).
+    ///
+    /// - When `only_empty == true`, skips keys that already have a non-empty `to_lang` override.
+    /// - When `only_empty == false`, overwrites any existing `to_lang` override.
+    /// - Preserves `\t`, literal `\\t`, and `\u{200B}` verbatim and records `source_id` on copied
+    ///   entries.
+    /// - Returns the number of cells copied/updated.
+    pub fn copy_language_column(
+        &mut self,
+        from_lang: &str,
+        to_lang: &str,
+        only_empty: bool,
+        source_id: &str,
+    ) -> usize {
+        if from_lang.trim().is_empty()
+            || to_lang.trim().is_empty()
+            || from_lang.eq_ignore_ascii_case(to_lang)
+        {
+            return 0;
+        }
+
+        let mut copied = 0usize;
+
+        for keys in self.overrides.values_mut() {
+            for langs in keys.values_mut() {
+                let Some(src_value) = find_lang_in_map(langs, from_lang).map(|e| e.value.clone())
+                else {
+                    continue;
+                };
+
+                let existing_key = if langs.contains_key(to_lang) {
+                    Some(to_lang.to_string())
+                } else {
+                    langs
+                        .keys()
+                        .find(|k| k.eq_ignore_ascii_case(to_lang))
+                        .cloned()
+                };
+
+                if only_empty
+                    && let Some(ref k) = existing_key
+                    && langs.get(k).is_some_and(|e| !e.value.is_empty())
+                {
+                    continue;
+                }
+
+                let new_entry = LocOverrideEntry {
+                    value: src_value,
+                    source_id: source_id.to_string(),
+                };
+
+                if let Some(ref k) = existing_key
+                    && k == to_lang
+                    && langs.get(k) == Some(&new_entry)
+                {
+                    continue;
+                }
+
+                if let Some(prev_key) = existing_key
+                    && prev_key != to_lang
+                {
+                    langs.remove(&prev_key);
+                }
+
+                langs.insert(to_lang.to_string(), new_entry);
+                copied += 1;
+            }
+        }
+
+        if copied > 0 {
+            if !self.sources.contains_key(source_id) {
+                let kind = if source_id == MANUAL_SOURCE_ID {
+                    LocSourceKind::Manual
+                } else {
+                    LocSourceKind::ImportedPack
+                };
+                let label = if source_id == MANUAL_SOURCE_ID {
+                    "Manual".to_string()
+                } else {
+                    source_id.to_string()
+                };
+                self.sources.insert(
+                    source_id.to_string(),
+                    LocSourceRecord {
+                        id: source_id.to_string(),
+                        label,
+                        kind,
+                        created_at: 0,
+                        paradigm: None,
+                    },
+                );
+            }
+            self.prune_unused_sources();
+        }
+
+        copied
+    }
+
     /// Converts this workspace into a pure, metadata-free [`LocOverlay`] ready for Paradigm A
     /// `localization.blk` deployment.
     ///
@@ -613,6 +713,131 @@ impl LocBaseFile {
     }
 }
 
+/// Deterministic staleness fingerprint for War Thunder's official `<WT_ROOT>/lang/` CSV files.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocBaseFingerprint {
+    /// War Thunder game version string when the base catalog was fingerprinted (e.g. `"2.43.0.15"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub game_version: Option<String>,
+    /// Number of official CSV files included in this fingerprint.
+    pub file_count: usize,
+    /// Deterministic FNV-1a 64-bit hash of sorted official CSV `(filename, size, mtime_secs, mtime_nanos)`.
+    pub content_hash: String,
+}
+
+impl LocBaseFingerprint {
+    /// Computes a deterministic staleness fingerprint for official CSV files under `lang_dir`.
+    pub fn compute(lang_dir: &Path, game_version: Option<&str>) -> Result<Self, LocError> {
+        const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+        const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+        #[inline]
+        fn fnv_update(mut hash: u64, bytes: &[u8]) -> u64 {
+            for &b in bytes {
+                hash ^= u64::from(b);
+                hash = hash.wrapping_mul(FNV_PRIME);
+            }
+            hash
+        }
+
+        if !lang_dir.is_dir() {
+            return Ok(Self {
+                game_version: game_version.map(str::to_owned),
+                file_count: 0,
+                content_hash: format!("v1:{FNV_OFFSET_BASIS:016x}:0"),
+            });
+        }
+
+        let candidate_names = collect_official_csv_candidates(lang_dir);
+        let mut hash = FNV_OFFSET_BASIS;
+        let mut file_count = 0usize;
+
+        for name in candidate_names {
+            let path = lang_dir.join(&name);
+            if !path.is_file() {
+                continue;
+            }
+            let meta = fs::metadata(&path).map_err(|e| LocError::io(&path, e))?;
+            let size = meta.len();
+            let (mtime_secs, mtime_nanos) = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or((0u64, 0u32), |d| (d.as_secs(), d.subsec_nanos()));
+
+            file_count += 1;
+            hash = fnv_update(hash, b"F");
+            hash = fnv_update(hash, &(name.len() as u64).to_le_bytes());
+            hash = fnv_update(hash, name.as_bytes());
+            hash = fnv_update(hash, &size.to_le_bytes());
+            hash = fnv_update(hash, &mtime_secs.to_le_bytes());
+            hash = fnv_update(hash, &mtime_nanos.to_le_bytes());
+        }
+
+        Ok(Self {
+            game_version: game_version.map(str::to_owned),
+            file_count,
+            content_hash: format!("v1:{hash:016x}:{file_count}"),
+        })
+    }
+}
+
+/// Returns `true` when the cached official `lang/` base catalog should be considered stale
+/// (missing fingerprint, game version changed, or official CSV count/sizes/mtimes changed).
+pub fn is_base_stale(
+    current_game_version: Option<&str>,
+    cached_fingerprint: Option<&LocBaseFingerprint>,
+    lang_dir: &Path,
+) -> bool {
+    let Some(cached) = cached_fingerprint else {
+        return true;
+    };
+    if cached.game_version.as_deref() != current_game_version {
+        return true;
+    }
+    let Ok(fresh) = LocBaseFingerprint::compute(lang_dir, current_game_version) else {
+        return true;
+    };
+    fresh.file_count != cached.file_count || fresh.content_hash != cached.content_hash
+}
+
+fn collect_official_csv_candidates(lang_dir: &Path) -> BTreeSet<String> {
+    let mut candidate_names: BTreeSet<String> = BTreeSet::new();
+    let blk_path = lang_dir.join("localization.blk");
+    if blk_path.is_file()
+        && let Ok(blk) = LocalizationBlk::parse_file(&blk_path)
+    {
+        for rel in blk.official_entries() {
+            if !rel.contains('/') {
+                candidate_names.insert(rel);
+            }
+        }
+    }
+
+    if let Ok(read_dir) = fs::read_dir(lang_dir) {
+        for entry in read_dir.filter_map(Result::ok) {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !name.to_ascii_lowercase().ends_with(".csv") {
+                continue;
+            }
+            if name.to_ascii_lowercase().starts_with("usr_") {
+                continue;
+            }
+            if candidate_names.is_empty() || is_official_lang_csv_name(name) {
+                candidate_names.insert(name.to_string());
+            }
+        }
+    }
+
+    candidate_names
+}
+
 /// In-memory read-only catalog of all official War Thunder CSV files loaded from `<WT_ROOT>/lang/`.
 #[derive(Debug, Clone, Default)]
 pub struct LocBaseCatalog {
@@ -633,38 +858,7 @@ impl LocBaseCatalog {
             return Ok(Self::default());
         }
 
-        let mut candidate_names: BTreeSet<String> = BTreeSet::new();
-        let blk_path = lang_dir.join("localization.blk");
-        if blk_path.is_file()
-            && let Ok(blk) = LocalizationBlk::parse_file(&blk_path)
-        {
-            for rel in blk.official_entries() {
-                if !rel.contains('/') {
-                    candidate_names.insert(rel);
-                }
-            }
-        }
-
-        if let Ok(read_dir) = fs::read_dir(lang_dir) {
-            for entry in read_dir.filter_map(Result::ok) {
-                let path = entry.path();
-                if !path.is_file() {
-                    continue;
-                }
-                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                    continue;
-                };
-                if !name.to_ascii_lowercase().ends_with(".csv") {
-                    continue;
-                }
-                if name.to_ascii_lowercase().starts_with("usr_") {
-                    continue;
-                }
-                if candidate_names.is_empty() || is_official_lang_csv_name(name) {
-                    candidate_names.insert(name.to_string());
-                }
-            }
-        }
+        let candidate_names = collect_official_csv_candidates(lang_dir);
 
         let mut tasks: Vec<(String, PathBuf, u64)> = candidate_names
             .into_iter()
@@ -2537,5 +2731,123 @@ mod tests {
             Some(&(Some("豹2A7".into()), Some("Leopard 2A7".into())))
         );
         assert!(!names.contains_key("non_vehicle_key"));
+    }
+
+    #[test]
+    fn base_fingerprint_detects_version_file_count_and_size_changes() {
+        let dir = TempDir::new().unwrap();
+        let lang = dir.path();
+        fs::write(
+            lang.join("localization.blk"),
+            "locTable{\r\n  file:t=\"%lang/menu.csv\"\r\n  file:t=\"%lang/units.csv\"\r\n}\r\n",
+        )
+        .unwrap();
+        fs::write(
+            lang.join("menu.csv"),
+            "<ID|readonly|noverify>;<English>;<Chinese>\r\nmenu/ok;OK;确定\r\n",
+        )
+        .unwrap();
+        fs::write(
+            lang.join("units.csv"),
+            "<ID|readonly|noverify>;<English>;<Chinese>\r\nu/1;Tank;坦克\r\n",
+        )
+        .unwrap();
+        // Mission CSVs must be ignored by the official base fingerprint.
+        fs::write(lang.join("usr_mission.csv"), "k;v\r\n").unwrap();
+
+        let fp = LocBaseFingerprint::compute(lang, Some("2.43.0.15")).unwrap();
+        assert_eq!(fp.game_version.as_deref(), Some("2.43.0.15"));
+        assert_eq!(fp.file_count, 2);
+
+        // Unchanged dir & version -> not stale.
+        assert!(!is_base_stale(Some("2.43.0.15"), Some(&fp), lang));
+        // Missing cached fingerprint -> stale.
+        assert!(is_base_stale(Some("2.43.0.15"), None, lang));
+        // Game version bump -> stale immediately.
+        assert!(is_base_stale(Some("2.43.0.20"), Some(&fp), lang));
+        // Mutating an official CSV size -> stale.
+        fs::write(
+            lang.join("menu.csv"),
+            "<ID|readonly|noverify>;<English>;<Chinese>\r\nmenu/ok;OK;确定\r\nmenu/new;New;新增\r\n",
+        )
+        .unwrap();
+        assert!(is_base_stale(Some("2.43.0.15"), Some(&fp), lang));
+
+        // Recomputing fingerprint makes it fresh again; adding another official CSV makes it stale.
+        let fp2 = LocBaseFingerprint::compute(lang, Some("2.43.0.15")).unwrap();
+        assert!(!is_base_stale(Some("2.43.0.15"), Some(&fp2), lang));
+        fs::write(
+            lang.join("ui.csv"),
+            "<ID|readonly|noverify>;<English>;<Chinese>\r\nui/a;A;甲\r\n",
+        )
+        .unwrap();
+        assert!(is_base_stale(Some("2.43.0.15"), Some(&fp2), lang));
+    }
+
+    #[test]
+    fn copy_language_column_respects_only_empty_preserves_special_chars_and_tracks_source() {
+        let mut ws = LocWorkspace::new("ps-copy");
+        let manual = LocSourceRecord {
+            id: MANUAL_SOURCE_ID.into(),
+            label: "Manual".into(),
+            kind: LocSourceKind::Manual,
+            created_at: 10,
+            paradigm: None,
+        };
+        ws.set_override(
+            "menu.csv",
+            "kill/air",
+            "Chinese",
+            "击\u{200B}落\\t敌\t机".into(),
+            None,
+            manual.clone(),
+        );
+        ws.set_override(
+            "menu.csv",
+            "kill/ground",
+            "Chinese",
+            "摧毁地面".into(),
+            None,
+            manual.clone(),
+        );
+        ws.set_override(
+            "menu.csv",
+            "kill/ground",
+            "HChinese",
+            "已有繁体".into(),
+            None,
+            manual,
+        );
+
+        // Same language is a no-op.
+        assert_eq!(
+            ws.copy_language_column("Chinese", "chinese", false, "copy_batch"),
+            0
+        );
+
+        // only_empty = true copies only `kill/air` and preserves existing `kill/ground` HChinese.
+        let copied_empty = ws.copy_language_column("Chinese", "HChinese", true, "copy_zh_to_hzh");
+        assert_eq!(copied_empty, 1);
+        assert_eq!(
+            ws.get_override("menu.csv", "kill/air", "HChinese")
+                .map(|e| (e.value.as_str(), e.source_id.as_str())),
+            Some(("击\u{200B}落\\t敌\t机", "copy_zh_to_hzh"))
+        );
+        assert_eq!(
+            ws.get_override("menu.csv", "kill/ground", "HChinese")
+                .map(|e| (e.value.as_str(), e.source_id.as_str())),
+            Some(("已有繁体", MANUAL_SOURCE_ID))
+        );
+        assert!(ws.sources.contains_key("copy_zh_to_hzh"));
+
+        // only_empty = false overwrites `kill/ground` too (and skips already-identical `kill/air`).
+        let copied_overwrite =
+            ws.copy_language_column("Chinese", "HChinese", false, "copy_zh_to_hzh");
+        assert_eq!(copied_overwrite, 1);
+        assert_eq!(
+            ws.get_override("menu.csv", "kill/ground", "HChinese")
+                .map(|e| (e.value.as_str(), e.source_id.as_str())),
+            Some(("摧毁地面", "copy_zh_to_hzh"))
+        );
     }
 }

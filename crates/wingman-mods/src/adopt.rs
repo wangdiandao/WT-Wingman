@@ -2124,6 +2124,13 @@ fn commit_sound_candidate(
         total_bytes = total_bytes.saturating_add(copied);
     }
 
+    let fmod_format_version = bank_files.iter().find_map(|name| {
+        crate::sound::inspect_fmod_bank_header(&dest_dir.join(name))
+            .and_then(|info| info.format_version)
+    });
+    let locales = crate::sound::classify_bank_locales(bank_files);
+    let has_masterbank = crate::sound::has_masterbank(bank_files);
+
     let rec = SoundModRecord {
         id,
         display_name: cand.display_name.clone(),
@@ -2133,6 +2140,9 @@ fn commit_sound_candidate(
         bank_files: bank_files.to_vec(),
         domain_tags: domain_tags.to_vec(),
         verified_game_version: options.current_game_version.clone(),
+        fmod_format_version,
+        locales,
+        has_masterbank,
         preview_image: None,
         preview_dimensions: None,
         favorite: false,

@@ -8,21 +8,22 @@ use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render, Role,
-    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+    App, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement,
+    PathPromptOptions, Render, Role, ScrollHandle, SharedString, StatefulInteractiveElement,
+    Styled, Window, div, px,
 };
 use gpui_material::foundation::set_material_theme;
 use gpui_material::theme::ColorRole;
 use gpui_material::{
-    Button, ChoiceOption, ChoiceTile, ControlSize, DialogState, IconButton, ListItem,
-    ListItemColors, ListItemStateColors, ListSection, Scrollbar, Text, Tooltip,
+    Button, Chip, ChoiceOption, ChoiceTile, ControlSize, Dialog, DialogState, IconButton, ListItem,
+    ListItemColors, ListItemStateColors, ListSection, Scrollbar, SemanticTone, Text, Tooltip,
 };
 use gpui_material_symbols::Symbol;
 use wingman_core::{DeployStrategy, ThemeMode, UiDensity};
 
 use crate::i18n::{AppLocale, apply_locale};
 use crate::icons::symbol_icon;
-use crate::store::{AppStore, format_core_error};
+use crate::store::{AppStore, format_core_error, lock_and_run_for_manage};
 use crate::theme::{ACCENT_COLOR_PRESETS, argb_hsla, build_theme_with, role_color};
 
 type ToastFn = Rc<dyn Fn(SharedString, &mut Window, &mut App)>;
@@ -51,6 +52,9 @@ pub struct SettingsView {
     density_menu: Entity<DialogState>,
     deploy_menu: Entity<DialogState>,
     language_menu: Entity<DialogState>,
+    import_backup_dialog: Entity<DialogState>,
+    pending_import_backup_zip: Option<PathBuf>,
+    maintenance_busy: bool,
     callbacks: SettingsCallbacks,
 }
 
@@ -70,8 +74,251 @@ impl SettingsView {
             density_menu: cx.new(DialogState::new),
             deploy_menu: cx.new(DialogState::new),
             language_menu: cx.new(DialogState::new),
+            import_backup_dialog: cx.new(DialogState::new),
+            pending_import_backup_zip: None,
+            maintenance_busy: false,
             callbacks,
         }
+    }
+
+    fn toggle_extra_user_sights_dir(
+        &mut self,
+        target_dir: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (core, manage_playset_id, mut next_dirs) = {
+            let s = self.store.read(cx);
+            (
+                s.core_handle(),
+                s.manage_playset_id().map(str::to_owned),
+                s.snapshot()
+                    .settings
+                    .settings
+                    .extra_user_sights_dirs
+                    .clone(),
+            )
+        };
+        let target_key = target_dir.to_string_lossy().to_ascii_lowercase();
+        if let Some(pos) = next_dirs
+            .iter()
+            .position(|p| p.to_string_lossy().to_ascii_lowercase() == target_key)
+        {
+            next_dirs.remove(pos);
+        } else {
+            next_dirs.push(target_dir);
+        }
+
+        let store = self.store.clone();
+        let on_toast = Rc::clone(&self.callbacks.on_toast);
+
+        cx.spawn_in(window, async move |_weak, cx| {
+            let (res, active_snap, manage_snap) = cx
+                .background_executor()
+                .spawn(async move {
+                    lock_and_run_for_manage(&core, manage_playset_id, |c| {
+                        c.set_extra_user_sights_dirs(next_dirs).map_err(Box::new)
+                    })
+                })
+                .await;
+
+            let _ = cx.update(|window, cx| {
+                store.update(cx, |s, cx| s.apply_snapshots(active_snap, manage_snap, cx));
+                let msg = match res {
+                    Ok(()) => rust_i18n::t!("settings.user_sights_extra_changed").into_owned(),
+                    Err(err) => format_core_error(&err),
+                };
+                on_toast(msg.into(), window, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn run_export_backup_zip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.maintenance_busy {
+            return;
+        }
+        let (core, default_dir) = {
+            let s = self.store.read(cx);
+            (
+                s.core_handle(),
+                s.snapshot().settings.settings.backup_dir.clone(),
+            )
+        };
+        let rx = cx.prompt_for_new_path(&default_dir, Some("wt-wingman-backup.zip"));
+        let on_toast = Rc::clone(&self.callbacks.on_toast);
+
+        cx.spawn_in(window, async move |weak, cx| {
+            let Ok(Ok(Some(out_path))) = rx.await else {
+                return;
+            };
+            let _ = weak.update(cx, |view, cx| {
+                view.maintenance_busy = true;
+                cx.notify();
+            });
+            let out_for_bg = out_path.clone();
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let guard = core.lock().expect("WingmanCore mutex poisoned");
+                    guard
+                        .export_config_backup_zip(&out_for_bg, true)
+                        .map_err(Box::new)
+                })
+                .await;
+
+            let _ = cx.update(|window, cx| {
+                let _ = weak.update(cx, |view, cx| {
+                    view.maintenance_busy = false;
+                    cx.notify();
+                });
+                let msg = match res {
+                    Ok(report) => rust_i18n::t!(
+                        "settings.export_backup_done",
+                        count = report.exported_files.len()
+                    )
+                    .into_owned(),
+                    Err(err) => format_core_error(&err),
+                };
+                on_toast(msg.into(), window, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn prompt_import_backup_zip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.maintenance_busy {
+            return;
+        }
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(
+                rust_i18n::t!("settings.import_backup_pick_prompt")
+                    .into_owned()
+                    .into(),
+            ),
+        });
+
+        cx.spawn_in(window, async move |weak, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(zip_path) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = weak.update_in(cx, |view, window, cx| {
+                view.pending_import_backup_zip = Some(zip_path);
+                view.import_backup_dialog
+                    .update(cx, |d, cx| d.open(window, cx));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn confirm_import_backup_zip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(zip_path) = self.pending_import_backup_zip.take() else {
+            return;
+        };
+        if self.maintenance_busy {
+            return;
+        }
+        let (core, manage_playset_id) = {
+            let s = self.store.read(cx);
+            (s.core_handle(), s.manage_playset_id().map(str::to_owned))
+        };
+        let store = self.store.clone();
+        let on_toast = Rc::clone(&self.callbacks.on_toast);
+        self.maintenance_busy = true;
+        cx.notify();
+
+        cx.spawn_in(window, async move |weak, cx| {
+            let (res, active_snap, manage_snap) = cx
+                .background_executor()
+                .spawn(async move {
+                    lock_and_run_for_manage(&core, manage_playset_id, |c| {
+                        c.import_config_backup_zip(&zip_path).map_err(Box::new)
+                    })
+                })
+                .await;
+
+            let _ = cx.update(|window, cx| {
+                store.update(cx, |s, cx| s.apply_snapshots(active_snap, manage_snap, cx));
+                let _ = weak.update(cx, |view, cx| {
+                    view.maintenance_busy = false;
+                    cx.notify();
+                });
+                let msg = match res {
+                    Ok(report) => {
+                        let s = store.read(cx);
+                        let next_locale = s.locale();
+                        let (mode, seed, density) =
+                            (s.theme_mode(), s.theme_seed(), s.ui_density());
+                        apply_locale(next_locale, cx);
+                        set_material_theme(
+                            build_theme_with(mode, window.appearance(), seed, density),
+                            cx,
+                        );
+                        rust_i18n::t!(
+                            "settings.import_backup_done",
+                            count = report.restored_files.len()
+                        )
+                        .into_owned()
+                    }
+                    Err(err) => format_core_error(&err),
+                };
+                on_toast(msg.into(), window, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn run_export_diagnostics_zip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.maintenance_busy {
+            return;
+        }
+        let (core, default_dir) = {
+            let s = self.store.read(cx);
+            (
+                s.core_handle(),
+                s.snapshot().settings.settings.backup_dir.clone(),
+            )
+        };
+        let rx = cx.prompt_for_new_path(&default_dir, Some("wt-wingman-diagnostics.zip"));
+        let on_toast = Rc::clone(&self.callbacks.on_toast);
+
+        cx.spawn_in(window, async move |weak, cx| {
+            let Ok(Ok(Some(out_path))) = rx.await else {
+                return;
+            };
+            let _ = weak.update(cx, |view, cx| {
+                view.maintenance_busy = true;
+                cx.notify();
+            });
+            let out_for_bg = out_path.clone();
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let guard = core.lock().expect("WingmanCore mutex poisoned");
+                    guard.export_diagnostics_zip(&out_for_bg).map_err(Box::new)
+                })
+                .await;
+
+            let _ = cx.update(|window, cx| {
+                let _ = weak.update(cx, |view, cx| {
+                    view.maintenance_busy = false;
+                    cx.notify();
+                });
+                let msg = match res {
+                    Ok(_) => rust_i18n::t!("settings.export_diagnostics_done").into_owned(),
+                    Err(err) => format_core_error(&err),
+                };
+                on_toast(msg.into(), window, cx);
+            });
+        })
+        .detach();
     }
 }
 
@@ -259,6 +506,64 @@ impl Render for SettingsView {
                     );
                 }),
             );
+
+            // Multi-account extra UserSights sync targets (only shown when >1 dir is discovered)
+            if snap.overview.discovered_user_sights.len() > 1 {
+                let primary_key = snap
+                    .overview
+                    .active_user_sights_dir
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().to_ascii_lowercase());
+                let extra_keys: Vec<String> = settings
+                    .extra_user_sights_dirs
+                    .iter()
+                    .map(|p| p.to_string_lossy().to_ascii_lowercase())
+                    .collect();
+                let mut chips_row = div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(6.));
+                for (idx, loc) in snap.overview.discovered_user_sights.iter().enumerate() {
+                    let loc_key = loc.path.to_string_lossy().to_ascii_lowercase();
+                    if primary_key.as_deref() == Some(loc_key.as_str()) {
+                        continue;
+                    }
+                    let label = if let Some(uid) = &loc.account_uid {
+                        rust_i18n::t!("settings.user_sights_uid", uid = uid).into_owned()
+                    } else {
+                        rust_i18n::t!("settings.user_sights_legacy").into_owned()
+                    };
+                    let selected = extra_keys.iter().any(|k| k == &loc_key);
+                    let target_path = loc.path.clone();
+                    let weak_extra = cx.entity().downgrade();
+                    chips_row = chips_row.child(
+                        Chip::filter(
+                            SharedString::from(format!("settings-extra-sights-{idx}")),
+                            label,
+                        )
+                        .tonal(true)
+                        .selected(selected)
+                        .on_change(move |_, window, cx| {
+                            let _ = weak_extra.update(cx, |view, cx| {
+                                view.toggle_extra_user_sights_dir(target_path.clone(), window, cx);
+                            });
+                        }),
+                    );
+                }
+
+                directories_section = directories_section.item(
+                    ListItem::new(
+                        "settings-user-sights-extra-row",
+                        rust_i18n::t!("settings.user_sights_extra_label").into_owned(),
+                    )
+                    .supporting(rust_i18n::t!("settings.user_sights_extra_desc").into_owned())
+                    .leading(symbol_icon(Symbol::SYNC))
+                    .trailing(chips_row)
+                    .colors(tile_colors),
+                );
+            }
         }
 
         // Library / Backup directory row (merged inside Directories section)
@@ -595,9 +900,68 @@ impl Render for SettingsView {
             }
         });
 
+        let weak_export_backup = cx.entity().downgrade();
+        let weak_import_backup = cx.entity().downgrade();
+        let weak_export_diag = cx.entity().downgrade();
+        let maintenance_trailing = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_end()
+            .gap(px(6.))
+            .flex_shrink_0()
+            .child(
+                Button::tonal(
+                    "settings-export-backup-btn",
+                    rust_i18n::t!("settings.export_backup_btn").into_owned(),
+                )
+                .size(ControlSize::ExtraSmall)
+                .disabled(self.maintenance_busy)
+                .on_activate(move |window, cx| {
+                    let _ = weak_export_backup.update(cx, |view, cx| {
+                        view.run_export_backup_zip(window, cx);
+                    });
+                }),
+            )
+            .child(
+                Button::outlined(
+                    "settings-import-backup-btn",
+                    rust_i18n::t!("settings.import_backup_btn").into_owned(),
+                )
+                .size(ControlSize::ExtraSmall)
+                .disabled(self.maintenance_busy || snap.overview.game_running)
+                .on_activate(move |window, cx| {
+                    let _ = weak_import_backup.update(cx, |view, cx| {
+                        view.prompt_import_backup_zip(window, cx);
+                    });
+                }),
+            )
+            .child(
+                Button::outlined(
+                    "settings-export-diagnostics-btn",
+                    rust_i18n::t!("settings.export_diagnostics_btn").into_owned(),
+                )
+                .size(ControlSize::ExtraSmall)
+                .disabled(self.maintenance_busy)
+                .on_activate(move |window, cx| {
+                    let _ = weak_export_diag.update(cx, |view, cx| {
+                        view.run_export_diagnostics_zip(window, cx);
+                    });
+                }),
+            );
+
+        let maintenance_tile = ListItem::new(
+            "settings-maintenance-row",
+            rust_i18n::t!("settings.maintenance_label").into_owned(),
+        )
+        .leading(symbol_icon(Symbol::BACKUP))
+        .trailing(maintenance_trailing)
+        .colors(tile_colors);
+
         let general_section = ListSection::segmented("settings-general-section")
             .item(deploy_tile)
-            .item(language_tile);
+            .item(language_tile)
+            .item(maintenance_tile);
 
         let content = div()
             .id("settings-scroll")
@@ -628,11 +992,39 @@ impl Render for SettingsView {
                     )),
             );
 
+        let pending_zip_name = self
+            .pending_import_backup_zip
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let weak_confirm_import = cx.entity().downgrade();
+        let import_backup_dialog = Dialog::new(
+            "settings-import-backup-dialog",
+            &self.import_backup_dialog,
+            rust_i18n::t!("settings.import_backup_title").into_owned(),
+        )
+        .width(px(440.))
+        .icon(symbol_icon(Symbol::RESTORE).size(px(24.)))
+        .description(
+            rust_i18n::t!("settings.import_backup_desc", file = pending_zip_name).into_owned(),
+        )
+        .confirm_tone(SemanticTone::Warning)
+        .on_confirm(
+            rust_i18n::t!("settings.import_backup_confirm").into_owned(),
+            move |window, cx| {
+                let _ = weak_confirm_import.update(cx, |view, cx| {
+                    view.confirm_import_backup_zip(window, cx);
+                });
+            },
+        );
+
         div()
             .relative()
             .size_full()
             .child(content)
             .child(Scrollbar::vertical("settings-scrollbar", &self.scroll))
+            .child(import_backup_dialog)
     }
 }
 

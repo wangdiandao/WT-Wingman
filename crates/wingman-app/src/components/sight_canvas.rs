@@ -29,7 +29,7 @@ use gpui_material::foundation::{ZLayer, monospace_font_family};
 use gpui_material::theme::TypeRole;
 use gpui_material::{LinearProgress, Text, Tooltip};
 use gpui_material_symbols::Symbol;
-use wingman_blk::{SightColor, SightGeometry};
+use wingman_blk::{SightBallisticBullet, SightColor, SightDistanceMark, SightGeometry};
 
 use crate::icons::symbol_icon;
 use crate::theme::argb_hsla;
@@ -66,6 +66,60 @@ const DEFAULT_NIGHT_RETICLE_ARGB: u32 = 0xFFC8_D3DC;
 /// Classic War Thunder warm red/amber illuminated reticle fallback color.
 const DEFAULT_ILLUMINATED_ARGB: u32 = 0xFFFF_4A2B;
 
+/// Optical magnification preset for [`SightCanvasState`] (used in the fullscreen Reticle Lightbox).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SightZoomPreset {
+    /// Standard `1x` wide optics view (`±45` mils).
+    #[default]
+    X1,
+    /// Medium `4x` optical magnification.
+    X4,
+    /// High `8x` optical magnification for fine stadia & ballistic inspection.
+    X8,
+}
+
+impl SightZoomPreset {
+    /// All supported zoom presets in ascending magnification order.
+    pub const ALL: [Self; 3] = [Self::X1, Self::X4, Self::X8];
+
+    /// Optical magnification scale factor applied to thousandth/mil coordinates.
+    #[must_use]
+    pub const fn factor(self) -> f32 {
+        match self {
+            Self::X1 => 1.0,
+            Self::X4 => 4.0,
+            Self::X8 => 8.0,
+        }
+    }
+
+    /// Concise display label (`"1x"`, `"4x"`, `"8x"`).
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::X1 => "1x",
+            Self::X4 => "4x",
+            Self::X8 => "8x",
+        }
+    }
+
+    /// Stable element ID suffix for this zoom preset.
+    #[must_use]
+    pub const fn id_suffix(self) -> &'static str {
+        match self {
+            Self::X1 => "1x",
+            Self::X4 => "4x",
+            Self::X8 => "8x",
+        }
+    }
+}
+
+/// Minimum gun-elevation zeroing offset in mils supported by the lightbox control.
+pub const SIGHT_ELEVATION_MIN_MILS: i32 = -20;
+/// Maximum gun-elevation zeroing offset in mils supported by the lightbox control.
+pub const SIGHT_ELEVATION_MAX_MILS: i32 = 40;
+/// Step increment in mils for the lightbox gun-elevation zeroing buttons.
+pub const SIGHT_ELEVATION_STEP_MILS: i32 = 2;
+
 /// Caller-owned UI state for [`render_sight_canvas`] and [`render_sight_lightbox`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SightCanvasState {
@@ -75,6 +129,10 @@ pub struct SightCanvasState {
     pub illuminated: bool,
     /// Index of the currently previewed `.blk` file in `blk_files`.
     pub selected_blk_idx: usize,
+    /// Optical magnification preset (`1x` / `4x` / `8x`) active in the fullscreen lightbox.
+    pub zoom_preset: SightZoomPreset,
+    /// Gun-elevation zeroing offset in mils driving `move_with_gun` and `move_radial` elements.
+    pub elevation_offset_mils: i32,
 }
 
 impl SightCanvasState {
@@ -92,6 +150,38 @@ impl SightCanvasState {
     pub const fn toggled_illuminated(self) -> Self {
         Self {
             illuminated: !self.illuminated,
+            ..self
+        }
+    }
+
+    /// Returns a copy with `zoom_preset` updated.
+    #[must_use]
+    pub const fn with_zoom_preset(self, zoom_preset: SightZoomPreset) -> Self {
+        Self {
+            zoom_preset,
+            ..self
+        }
+    }
+
+    /// Returns a copy stepping `elevation_offset_mils` by `delta_mils` (clamped to
+    /// `[SIGHT_ELEVATION_MIN_MILS, SIGHT_ELEVATION_MAX_MILS]`).
+    #[must_use]
+    pub fn stepped_elevation(self, delta_mils: i32) -> Self {
+        let next = self
+            .elevation_offset_mils
+            .saturating_add(delta_mils)
+            .clamp(SIGHT_ELEVATION_MIN_MILS, SIGHT_ELEVATION_MAX_MILS);
+        Self {
+            elevation_offset_mils: next,
+            ..self
+        }
+    }
+
+    /// Returns a copy with `elevation_offset_mils` reset to `0`.
+    #[must_use]
+    pub const fn reset_elevation(self) -> Self {
+        Self {
+            elevation_offset_mils: 0,
             ..self
         }
     }
@@ -190,6 +280,9 @@ pub struct SightCanvasProps<'a> {
     pub on_open_lightbox: Option<SightCanvasActionFn>,
     /// UI labels for floating controls.
     pub labels: SightCanvasLabels,
+    /// When `true` (used by [`render_sight_lightbox`]), renders compact optical zoom presets
+    /// (`1x` / `4x` / `8x`) and gun-elevation zeroing offset controls.
+    pub show_optics_tuning: bool,
 }
 
 impl<'a> SightCanvasProps<'a> {
@@ -223,6 +316,7 @@ impl<'a> SightCanvasProps<'a> {
             height_px: SIGHT_CANVAS_HEIGHT_PX,
             on_open_lightbox: None,
             labels: SightCanvasLabels::default(),
+            show_optics_tuning: false,
         }
     }
 }
@@ -302,6 +396,19 @@ impl SightViewport {
         }
     }
 
+    /// Applies optical magnification (`1x` / `4x` / `8x`) to mil coordinates and sets the
+    /// gun-elevation zeroing offset in mils for `move_with_gun` / `move_radial` elements.
+    #[must_use]
+    pub fn with_zoom_and_elevation(
+        mut self,
+        zoom: SightZoomPreset,
+        elevation_offset_mils: f32,
+    ) -> Self {
+        self.px_per_mil *= zoom.factor();
+        self.elevation_offset_mils = elevation_offset_mils;
+        self
+    }
+
     /// Maps a War Thunder sight coordinate `[x, y]` into window logical pixels.
     #[must_use]
     pub fn map_point(&self, pos: [f32; 2], thousandth: bool, move_with_gun: bool) -> Point<Pixels> {
@@ -315,6 +422,41 @@ impl SightViewport {
             self.center.x + px(pos[0] * scale),
             self.center.y + px(pos[1] * scale + elev_px),
         )
+    }
+
+    /// Maps a potentially radially-rotated War Thunder sight coordinate into window logical pixels.
+    ///
+    /// When `radial` is `true`, rotates `pos` around `center.unwrap_or([0.0, 0.0])` by
+    /// `radial_angle.unwrap_or(0.0)` degrees (plus `elevation_offset_mils` degrees when
+    /// `move_radial` is `true`), then applies [`Self::map_point`].
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn map_radial_point(
+        &self,
+        pos: [f32; 2],
+        thousandth: bool,
+        move_with_gun: bool,
+        radial: bool,
+        move_radial: bool,
+        center: Option<[f32; 2]>,
+        radial_angle: Option<f32>,
+    ) -> Point<Pixels> {
+        let transformed = if radial {
+            let base_deg = radial_angle.unwrap_or(0.0);
+            let total_deg = if move_radial {
+                base_deg + self.elevation_offset_mils
+            } else {
+                base_deg
+            };
+            if total_deg.is_finite() && total_deg.abs() > 1e-4 {
+                rotate_sight_point(pos, center.unwrap_or([0.0, 0.0]), total_deg)
+            } else {
+                pos
+            }
+        } else {
+            pos
+        };
+        self.map_point(transformed, thousandth, move_with_gun)
     }
 
     /// Returns pixels per coordinate unit for `thousandth` mode vs normalized mode.
@@ -370,6 +512,19 @@ pub fn thousandth_mode_scale(mode: Option<&str>) -> f32 {
     }
 }
 
+/// Rotates a 2D sight coordinate `pos` clockwise around `pivot` by `angle_deg` degrees.
+#[must_use]
+pub fn rotate_sight_point(pos: [f32; 2], pivot: [f32; 2], angle_deg: f32) -> [f32; 2] {
+    let rad = angle_deg.to_radians();
+    let (sin_a, cos_a) = rad.sin_cos();
+    let dx = pos[0] - pivot[0];
+    let dy = pos[1] - pivot[1];
+    [
+        pivot[0] + dx * cos_a - dy * sin_a,
+        pivot[1] + dx * sin_a + dy * cos_a,
+    ]
+}
+
 /// Representative static ballistic drop in mils for a target distance in meters so
 /// `crosshair_distances` ticks display with natural progressive spacing in preview mode.
 #[must_use]
@@ -377,6 +532,23 @@ pub fn ballistic_drop_mils(distance_meters: f32) -> f32 {
     let d = distance_meters.max(0.0);
     let km = d / 1000.0;
     (d / 200.0) * 1.15 + km * km * 2.2
+}
+
+/// Computes ballistic drop in mils for a `ballistics { bullet { ... } }` mark, using physical
+/// muzzle velocity (`speed` in m/s) when available and falling back to [`ballistic_drop_mils`].
+#[must_use]
+pub fn ballistic_drop_mils_for_speed(distance_meters: f32, speed_mps: Option<f32>) -> f32 {
+    let d = distance_meters.max(0.0);
+    if let Some(speed) = speed_mps
+        && speed.is_finite()
+        && speed > 50.0
+    {
+        let time_s = d / speed;
+        let drop_m = 0.5 * 9.81 * time_s * time_s;
+        let rad = if d > 1e-3 { drop_m / d } else { 0.0 };
+        return (rad * 1000.0).min(120.0);
+    }
+    ballistic_drop_mils(d)
 }
 
 /// Converts a [`SightColor`] into GPUI [`Hsla`].
@@ -695,6 +867,125 @@ pub fn render_sight_canvas(
             .test_support()
     });
 
+    // Floating top-left optical tuning controls (zoom presets 1x/4x/8x + gun elevation zeroing)
+    // shown inside the fullscreen Reticle Lightbox.
+    let top_left_tuning = props.show_optics_tuning.then(|| {
+        let mut zoom_pill = div()
+            .id(SharedString::from(format!("{prefix}-zoom-presets")))
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .px(px(4.))
+            .py(px(3.))
+            .rounded_full()
+            .bg(black().opacity(0.64))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+
+        for preset in SightZoomPreset::ALL {
+            let active = state.zoom_preset == preset;
+            let on_zoom = on_state_change.clone();
+            let btn_id = SharedString::from(format!("{prefix}-zoom-{}", preset.id_suffix()));
+            let tip = rust_i18n::t!(
+                "detail_ux.sight_canvas_zoom_preset",
+                preset = preset.label()
+            )
+            .into_owned();
+            zoom_pill = zoom_pill.child(optics_text_pill_button(
+                btn_id,
+                preset.label().into(),
+                tip.into(),
+                active,
+                argb_hsla(0xFF90_CAF9),
+                move |window, cx| {
+                    if let Some(cb) = &on_zoom {
+                        cb(state.with_zoom_preset(preset), window, cx);
+                    }
+                },
+            ));
+        }
+
+        let elev_label: SharedString = if state.elevation_offset_mils > 0 {
+            format!("+{} mil", state.elevation_offset_mils).into()
+        } else {
+            format!("{} mil", state.elevation_offset_mils).into()
+        };
+        let on_dec = on_state_change.clone();
+        let on_reset = on_state_change.clone();
+        let on_inc = on_state_change.clone();
+
+        let elev_pill = div()
+            .id(SharedString::from(format!("{prefix}-elev-controls")))
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .px(px(4.))
+            .py(px(3.))
+            .rounded_full()
+            .bg(black().opacity(0.64))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(optics_toggle_button(
+                SharedString::from(format!("{prefix}-elev-dec")),
+                Symbol::REMOVE,
+                rust_i18n::t!("detail_ux.sight_canvas_elev_dec")
+                    .into_owned()
+                    .into(),
+                false,
+                white(),
+                move |window, cx| {
+                    if let Some(cb) = &on_dec {
+                        cb(
+                            state.stepped_elevation(-SIGHT_ELEVATION_STEP_MILS),
+                            window,
+                            cx,
+                        );
+                    }
+                },
+            ))
+            .child(optics_text_pill_button(
+                SharedString::from(format!("{prefix}-elev-reset")),
+                elev_label,
+                rust_i18n::t!("detail_ux.sight_canvas_elev_reset")
+                    .into_owned()
+                    .into(),
+                state.elevation_offset_mils != 0,
+                argb_hsla(DEFAULT_ILLUMINATED_ARGB),
+                move |window, cx| {
+                    if let Some(cb) = &on_reset {
+                        cb(state.reset_elevation(), window, cx);
+                    }
+                },
+            ))
+            .child(optics_toggle_button(
+                SharedString::from(format!("{prefix}-elev-inc")),
+                Symbol::ADD,
+                rust_i18n::t!("detail_ux.sight_canvas_elev_inc")
+                    .into_owned()
+                    .into(),
+                false,
+                white(),
+                move |window, cx| {
+                    if let Some(cb) = &on_inc {
+                        cb(
+                            state.stepped_elevation(SIGHT_ELEVATION_STEP_MILS),
+                            window,
+                            cx,
+                        );
+                    }
+                },
+            ))
+            .test_support();
+
+        div()
+            .absolute()
+            .top(px(8.))
+            .left(px(8.))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .child(zoom_pill)
+            .child(elev_pill)
+    });
+
     div()
         .id(SharedString::from(format!("{prefix}-canvas-frame")))
         .relative()
@@ -703,6 +994,7 @@ pub fn render_sight_canvas(
         .rounded(px(SIGHT_CANVAS_CORNER_RADIUS_PX))
         .overflow_hidden()
         .child(main_stage)
+        .when_some(top_left_tuning, |frame, tuning| frame.child(tuning))
         .when_some(top_right_zoom, |frame, zoom| frame.child(zoom))
         .child(
             div()
@@ -751,6 +1043,7 @@ pub fn render_sight_lightbox(
     );
     canvas_props.height_px = f32::from(stage_h);
     canvas_props.labels = props.labels.clone();
+    canvas_props.show_optics_tuning = true;
 
     let close_button =
         gpui_base::Button::new(SharedString::from(format!("{prefix}-lightbox-close")))
@@ -877,6 +1170,47 @@ fn optics_toggle_button(
     Tooltip::plain(tip_id, btn, tooltip)
 }
 
+fn optics_text_pill_button(
+    id: SharedString,
+    label: SharedString,
+    tooltip: SharedString,
+    active: bool,
+    active_tint: Hsla,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let tip_id = SharedString::from(format!("{id}-tip"));
+    let text_color = if active {
+        active_tint
+    } else {
+        white().opacity(0.88)
+    };
+    let active_bg = active_tint.opacity(0.22);
+
+    let btn = gpui_base::Button::new(id)
+        .role(Role::Button)
+        .accessibility_label(tooltip.clone())
+        .h(px(26.))
+        .px(px(8.))
+        .rounded_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .when(active, |el| el.bg(active_bg))
+        .hover(|s| s.bg(white().opacity(0.18)))
+        .active(|s| s.bg(white().opacity(0.28)))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |_, window, cx| on_click(window, cx))
+        .child(
+            Text::new(label)
+                .role(TypeRole::LabelSmall)
+                .monospace(true)
+                .color_override(text_color),
+        );
+
+    Tooltip::plain(tip_id, btn, tooltip)
+}
+
 fn paint_sight_scene(
     bounds: Bounds<Pixels>,
     geometry: &SightGeometry,
@@ -885,7 +1219,8 @@ fn paint_sight_scene(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let vp = SightViewport::from_bounds(bounds, geometry.thousandth_mode.as_deref());
+    let vp = SightViewport::from_bounds(bounds, geometry.thousandth_mode.as_deref())
+        .with_zoom_and_elevation(state.zoom_preset, state.elevation_offset_mils as f32);
     paint_backdrop(&vp, state.night_bg, window);
 
     let (base_color, highlight_color) = resolve_reticle_colors(geometry, state);
@@ -900,7 +1235,7 @@ fn paint_sight_scene(
     // Crisp reticle geometry (batched into minimal GPU path calls)
     paint_geometry_primitives(&vp, geometry, base_color, stroke_px, true, window);
 
-    // Distance & horizontal range tick labels + drawTexts (strictly culled & bounded)
+    // Distance, ballistic bullet & horizontal range tick labels + drawTexts + rangefinder bar
     let mut text_budget = MAX_SHAPED_TEXTS_PER_FRAME;
     paint_tick_labels(
         &vp,
@@ -917,6 +1252,16 @@ fn paint_sight_scene(
         base_color,
         highlight_color,
         state.illuminated,
+        mono_family,
+        &mut text_budget,
+        window,
+        cx,
+    );
+    paint_rangefinder(
+        &vp,
+        geometry,
+        base_color,
+        highlight_color,
         mono_family,
         &mut text_budget,
         window,
@@ -950,6 +1295,95 @@ fn paint_backdrop(vp: &SightViewport, night_bg: bool, window: &mut Window) {
     }
 }
 
+/// Resolves `(left_half_px, right_half_px)` for a ballistic distance tick using
+/// `crosshair_dist_hor_size_main` / `crosshair_dist_hor_size_additional` when present.
+fn resolve_dist_tick_half_widths(
+    vp: &SightViewport,
+    geometry: &SightGeometry,
+    fallback_dist_tick_px: f32,
+    is_additional: bool,
+    mark: &SightDistanceMark,
+) -> (f32, f32) {
+    if let Some(w) = mark.width_override {
+        let right = (w.abs() * vp.px_per_mil).clamp(4.0, 64.0);
+        return (right * 0.35, right);
+    }
+
+    let scale_hor_size = |val: f32| -> f32 {
+        let v = val.abs();
+        if !v.is_finite() || v <= 0.0 {
+            return 0.0;
+        }
+        let px_val = if v < 1.0 {
+            v * vp.px_per_norm
+        } else {
+            v * vp.px_per_mil
+        };
+        px_val.clamp(3.0, 64.0)
+    };
+
+    let size_pair = if is_additional {
+        geometry
+            .crosshair_dist_hor_size_additional
+            .or(geometry.crosshair_dist_hor_size_main)
+    } else {
+        geometry.crosshair_dist_hor_size_main
+    };
+
+    if let Some([main_w, sub_w]) = size_pair {
+        let raw = if mark.label.is_some() { main_w } else { sub_w };
+        let right = scale_hor_size(raw);
+        let right = if right > 0.0 {
+            right
+        } else if mark.label.is_some() {
+            fallback_dist_tick_px
+        } else {
+            fallback_dist_tick_px * 0.55
+        };
+        let left = if !is_additional
+            && let Some([add_main, add_sub]) = geometry.crosshair_dist_hor_size_additional
+        {
+            let add_raw = if mark.label.is_some() {
+                add_main
+            } else {
+                add_sub
+            };
+            let scaled = scale_hor_size(add_raw);
+            if scaled > 0.0 { scaled } else { right * 0.35 }
+        } else {
+            right * 0.35
+        };
+        return (left, right);
+    }
+
+    let right = if mark.label.is_some() {
+        fallback_dist_tick_px
+    } else {
+        fallback_dist_tick_px * 0.55
+    };
+    (right * 0.35, right)
+}
+
+/// Horizontal pixel lane offset for multi-bullet `ballistics` distance ladders so secondary
+/// shell ladders stay visually distinct from the primary center ladder.
+fn ballistic_lane_offset_px(
+    vp: &SightViewport,
+    bullet_idx: usize,
+    has_root_distances: bool,
+) -> f32 {
+    if !has_root_distances && bullet_idx == 0 {
+        return 0.0;
+    }
+    let lane = if has_root_distances {
+        bullet_idx + 1
+    } else {
+        bullet_idx
+    };
+    let sign = if lane % 2 == 1 { -1.0 } else { 1.0 };
+    let tier = lane.div_ceil(2) as f32;
+    sign * tier * (vp.px_per_mil * 4.5).clamp(16.0, 52.0)
+}
+
 fn paint_geometry_primitives(
     vp: &SightViewport,
     geometry: &SightGeometry,
@@ -958,16 +1392,48 @@ fn paint_geometry_primitives(
     draw_filled_quads: bool,
     window: &mut Window,
 ) {
-    // 1. Batch ALL visible filled quads (drawQuads) into a SINGLE GPU fill path
+    // 1. Batch ALL visible filled quads (drawQuads, including radial quads) into a SINGLE GPU fill path
     if draw_filled_quads && !geometry.quads.is_empty() {
         let mut quads_builder = PathBuilder::fill();
         let mut has_quads = false;
         for quad in &geometry.quads {
             let pts = [
-                vp.map_point(quad.tl, quad.thousandth, quad.move_with_gun),
-                vp.map_point(quad.tr, quad.thousandth, quad.move_with_gun),
-                vp.map_point(quad.br, quad.thousandth, quad.move_with_gun),
-                vp.map_point(quad.bl, quad.thousandth, quad.move_with_gun),
+                vp.map_radial_point(
+                    quad.tl,
+                    quad.thousandth,
+                    quad.move_with_gun,
+                    quad.radial,
+                    quad.move_radial,
+                    quad.center,
+                    quad.radial_angle,
+                ),
+                vp.map_radial_point(
+                    quad.tr,
+                    quad.thousandth,
+                    quad.move_with_gun,
+                    quad.radial,
+                    quad.move_radial,
+                    quad.center,
+                    quad.radial_angle,
+                ),
+                vp.map_radial_point(
+                    quad.br,
+                    quad.thousandth,
+                    quad.move_with_gun,
+                    quad.radial,
+                    quad.move_radial,
+                    quad.center,
+                    quad.radial_angle,
+                ),
+                vp.map_radial_point(
+                    quad.bl,
+                    quad.thousandth,
+                    quad.move_with_gun,
+                    quad.radial,
+                    quad.move_radial,
+                    quad.center,
+                    quad.radial_angle,
+                ),
             ];
             if pts.iter().any(|p| vp.contains_with_margin(*p, 24.0)) {
                 quads_builder.add_polygon(&pts, true);
@@ -979,8 +1445,8 @@ fn paint_geometry_primitives(
         }
     }
 
-    // 2. Batch central crosshairs, ballistic distance ticks, horizontal lead ticks, drawLines,
-    //    and standard-thickness circles into minimal stroke PathBuilders.
+    // 2. Batch central crosshairs, ballistic distance ticks, horizontal lead ticks, drawLines
+    //    (including radial lines), and standard-thickness circles into minimal stroke PathBuilders.
     let mut lines_builder = PathBuilder::stroke(px(stroke_px));
     let mut segment_count = 0usize;
 
@@ -1003,6 +1469,11 @@ fn paint_geometry_primitives(
     let [hor_tick_scale, vert_tick_scale] = geometry.crosshair_hor_vert_size.unwrap_or([3.0, 2.0]);
     let hor_tick_half_px = (vert_tick_scale * 2.2).clamp(3.0, 9.0);
     let dist_tick_half_px = (hor_tick_scale * 3.5).clamp(5.0, 18.0);
+    let dist_elev_px = if geometry.apply_correction_to_gun {
+        vp.elevation_offset_mils * vp.px_per_mil
+    } else {
+        0.0
+    };
 
     for mark in &geometry.hor_ranges {
         let x = vp.center.x + px(mark.offset * vp.px_per_mil);
@@ -1022,19 +1493,11 @@ fn paint_geometry_primitives(
 
     for mark in &geometry.distances {
         let drop_mils = ballistic_drop_mils(mark.distance);
-        let y = vp.center.y + px(drop_mils * vp.px_per_mil);
-        let half_w = match mark.width_override {
-            Some(w) => (w.abs() * vp.px_per_mil).clamp(4.0, 60.0),
-            None => {
-                if mark.label.is_some() {
-                    dist_tick_half_px
-                } else {
-                    dist_tick_half_px * 0.55
-                }
-            }
-        };
-        let p1 = point(vp.center.x - px(half_w * 0.35), y);
-        let p2 = point(vp.center.x + px(half_w), y);
+        let y = vp.center.y + px(drop_mils * vp.px_per_mil + dist_elev_px);
+        let (left_w, right_w) =
+            resolve_dist_tick_half_widths(vp, geometry, dist_tick_half_px, false, mark);
+        let p1 = point(vp.center.x - px(left_w), y);
+        let p2 = point(vp.center.x + px(right_w), y);
         if vp.segment_intersects(p1, p2, 8.0) {
             lines_builder.move_to(p1);
             lines_builder.line_to(p2);
@@ -1042,12 +1505,54 @@ fn paint_geometry_primitives(
         }
     }
 
+    // Ballistics bullet distance ladders (`ballistics { bullet { ... } }`)
+    let has_root_distances = !geometry.distances.is_empty();
+    for (bullet_idx, bullet) in geometry.ballistics.iter().enumerate() {
+        if bullet.distances.is_empty() || segment_count >= MAX_LINE_SEGMENTS_PER_PASS {
+            continue;
+        }
+        let lane_x = vp.center.x + px(ballistic_lane_offset_px(vp, bullet_idx, has_root_distances));
+        let is_additional = has_root_distances || bullet_idx > 0;
+        for mark in &bullet.distances {
+            if segment_count >= MAX_LINE_SEGMENTS_PER_PASS {
+                break;
+            }
+            let drop_mils = ballistic_drop_mils_for_speed(mark.distance, bullet.speed);
+            let y = vp.center.y + px(drop_mils * vp.px_per_mil + dist_elev_px);
+            let (left_w, right_w) =
+                resolve_dist_tick_half_widths(vp, geometry, dist_tick_half_px, is_additional, mark);
+            let p1 = point(lane_x - px(left_w), y);
+            let p2 = point(lane_x + px(right_w), y);
+            if vp.segment_intersects(p1, p2, 8.0) {
+                lines_builder.move_to(p1);
+                lines_builder.line_to(p2);
+                segment_count += 1;
+            }
+        }
+    }
+
     for line in &geometry.lines {
         if segment_count >= MAX_LINE_SEGMENTS_PER_PASS {
             break;
         }
-        let p1 = vp.map_point(line.start, line.thousandth, line.move_with_gun);
-        let p2 = vp.map_point(line.end, line.thousandth, line.move_with_gun);
+        let p1 = vp.map_radial_point(
+            line.start,
+            line.thousandth,
+            line.move_with_gun,
+            line.radial,
+            line.move_radial,
+            line.center,
+            line.radial_angle,
+        );
+        let p2 = vp.map_radial_point(
+            line.end,
+            line.thousandth,
+            line.move_with_gun,
+            line.radial,
+            line.move_radial,
+            line.center,
+            line.radial_angle,
+        );
         if vp.segment_intersects(p1, p2, 16.0) {
             lines_builder.move_to(p1);
             lines_builder.line_to(p2);
@@ -1206,6 +1711,12 @@ fn paint_tick_labels(
         }
     }
 
+    let dist_elev_px = if geometry.apply_correction_to_gun {
+        vp.elevation_offset_mils * vp.px_per_mil
+    } else {
+        0.0
+    };
+
     for mark in &geometry.distances {
         if *budget == 0 {
             return;
@@ -1214,13 +1725,11 @@ fn paint_tick_labels(
             continue;
         };
         let drop_mils = ballistic_drop_mils(mark.distance);
-        let half_w = match mark.width_override {
-            Some(w) => (w.abs() * vp.px_per_mil).clamp(4.0, 60.0),
-            None => dist_tick_half_px,
-        };
+        let (_, right_w) =
+            resolve_dist_tick_half_widths(vp, geometry, dist_tick_half_px, false, mark);
         let anchor = point(
-            vp.center.x + px(half_w + 4.0),
-            vp.center.y + px(drop_mils * vp.px_per_mil),
+            vp.center.x + px(right_w + 4.0),
+            vp.center.y + px(drop_mils * vp.px_per_mil + dist_elev_px),
         );
         if !vp.contains_with_margin(anchor, 2.0) {
             continue;
@@ -1241,6 +1750,198 @@ fn paint_tick_labels(
             cx,
         ) {
             *budget = budget.saturating_sub(1);
+        }
+    }
+
+    let has_root_distances = !geometry.distances.is_empty();
+    for (bullet_idx, bullet) in geometry.ballistics.iter().enumerate() {
+        if *budget == 0 {
+            return;
+        }
+        if bullet.distances.is_empty() {
+            continue;
+        }
+        let lane_offset = ballistic_lane_offset_px(vp, bullet_idx, has_root_distances);
+        let lane_x = vp.center.x + px(lane_offset);
+        let is_additional = has_root_distances || bullet_idx > 0;
+
+        // Optional compact shell header label above secondary ballistic ladders
+        if let Some(tag) = ballistic_bullet_tag(bullet)
+            && let Some(first_mark) = bullet.distances.first()
+        {
+            let first_drop = ballistic_drop_mils_for_speed(first_mark.distance, bullet.speed);
+            let header_anchor = point(
+                lane_x,
+                vp.center.y + px(first_drop * vp.px_per_mil + dist_elev_px - font_size_px * 1.1),
+            );
+            if vp.contains_with_margin(header_anchor, 4.0)
+                && paint_canvas_text(
+                    vp,
+                    &tag,
+                    header_anchor,
+                    0,
+                    (font_size_px * 0.85).max(7.0),
+                    color.opacity(0.82),
+                    mono_family,
+                    window,
+                    cx,
+                )
+            {
+                *budget = budget.saturating_sub(1);
+            }
+        }
+
+        for mark in &bullet.distances {
+            if *budget == 0 {
+                return;
+            }
+            let Some(label_val) = mark.label else {
+                continue;
+            };
+            let drop_mils = ballistic_drop_mils_for_speed(mark.distance, bullet.speed);
+            let (left_w, right_w) =
+                resolve_dist_tick_half_widths(vp, geometry, dist_tick_half_px, is_additional, mark);
+            let (anchor_x, align) = if lane_offset < 0.0 {
+                (lane_x - px(left_w + 4.0), -1)
+            } else {
+                (lane_x + px(right_w + 4.0), 1)
+            };
+            let anchor = point(
+                anchor_x,
+                vp.center.y + px(drop_mils * vp.px_per_mil + dist_elev_px),
+            );
+            if !vp.contains_with_margin(anchor, 2.0) {
+                continue;
+            }
+            let text = format_sight_number(label_val);
+            if text.is_empty() {
+                continue;
+            }
+            if paint_canvas_text(
+                vp,
+                &text,
+                anchor,
+                align,
+                font_size_px,
+                color,
+                mono_family,
+                window,
+                cx,
+            ) {
+                *budget = budget.saturating_sub(1);
+            }
+        }
+    }
+}
+
+fn ballistic_bullet_tag(bullet: &SightBallisticBullet) -> Option<String> {
+    if let Some(first_type) = bullet.bullet_types.first() {
+        let short = first_type
+            .trim()
+            .trim_end_matches("_tank")
+            .to_ascii_uppercase();
+        if !short.is_empty() {
+            return Some(truncate_chars(&short, 10));
+        }
+    }
+    bullet
+        .speed
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .map(|s| format!("{}m/s", s.round() as i32))
+}
+
+/// Paints the rangefinder progress bar and optional ally detection marker when `rangefinder*`
+/// properties are configured in the sight `.blk`.
+#[allow(clippy::too_many_arguments)]
+fn paint_rangefinder(
+    vp: &SightViewport,
+    geometry: &SightGeometry,
+    base_color: Hsla,
+    highlight_color: Hsla,
+    mono_family: &SharedString,
+    budget: &mut usize,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let Some(rf) = geometry.rangefinder.as_ref() else {
+        return;
+    };
+    let use_thousandth = rf.use_thousandth.unwrap_or(false);
+    let anchor = vp.map_point(
+        [
+            rf.horizontal_offset.unwrap_or(0.0),
+            rf.vertical_offset.unwrap_or(0.12),
+        ],
+        use_thousandth,
+        false,
+    );
+
+    if vp.contains_with_margin(anchor, 48.0) {
+        let bar_w = (f32::from(vp.bounds.size.width) * 0.16).clamp(52.0, 120.0);
+        let bar_h = 4.0;
+        let fill_color = rf
+            .progress_bar_color1
+            .filter(|c| c.a > 0)
+            .map(sight_color_to_hsla)
+            .unwrap_or_else(|| highlight_color.opacity(0.88));
+        let track_color = rf
+            .progress_bar_color2
+            .filter(|c| c.a > 0)
+            .map(sight_color_to_hsla)
+            .unwrap_or_else(|| base_color.opacity(0.28));
+
+        let bar_left = anchor.x - px(bar_w * 0.5);
+        let bar_top = anchor.y - px(bar_h * 0.5);
+        let track_bounds = Bounds::new(point(bar_left, bar_top), gpui::size(px(bar_w), px(bar_h)));
+        let fill_bounds = Bounds::new(
+            point(bar_left, bar_top),
+            gpui::size(px(bar_w * 0.65), px(bar_h)),
+        );
+        window.paint_quad(fill(track_bounds, track_color));
+        window.paint_quad(fill(fill_bounds, fill_color));
+
+        if *budget > 0 {
+            let rf_scale = rf.text_scale.unwrap_or(0.8).clamp(0.5, 2.0);
+            let font_size_px =
+                (9.0 * geometry.font_size_mult.clamp(0.6, 2.0) * rf_scale).clamp(7.0, 15.0);
+            let label_anchor = point(anchor.x, bar_top - px(font_size_px * 0.75));
+            if paint_canvas_text(
+                vp,
+                "RF",
+                label_anchor,
+                0,
+                font_size_px,
+                fill_color,
+                mono_family,
+                window,
+                cx,
+            ) {
+                *budget = budget.saturating_sub(1);
+            }
+        }
+    }
+
+    if let Some(ally_offset) = rf.detect_ally_offset
+        && *budget > 0
+    {
+        let ally_anchor = vp.map_point(ally_offset, use_thousandth, false);
+        if vp.contains_with_margin(ally_anchor, 16.0) {
+            let ally_scale = rf.detect_ally_scale.unwrap_or(0.75).clamp(0.5, 2.0);
+            let font_size_px =
+                (8.5 * geometry.font_size_mult.clamp(0.6, 2.0) * ally_scale).clamp(7.0, 14.0);
+            if paint_canvas_text(
+                vp,
+                "IFF",
+                ally_anchor,
+                0,
+                font_size_px,
+                base_color.opacity(0.75),
+                mono_family,
+                window,
+                cx,
+            ) {
+                *budget = budget.saturating_sub(1);
+            }
         }
     }
 }
@@ -1396,8 +2097,8 @@ mod tests {
     };
     use gpui_material::test::{TestAppContextExt as _, TestWindowExt as _};
     use wingman_blk::{
-        SightCircle, SightDistanceMark, SightHorRangeMark, SightLine, SightQuad, SightText,
-        parse_sight_geometry_from_bytes,
+        SightBallisticBullet, SightCircle, SightDistanceMark, SightHorRangeMark, SightLine,
+        SightQuad, SightRangefinderConfig, SightText, parse_sight_geometry_from_bytes,
     };
 
     use super::*;
@@ -1429,6 +2130,22 @@ mod tests {
         let moving_pt = elevated.map_point([0.0, 0.0], true, true);
         assert_eq!(static_pt, vp.center);
         assert!(f32::from(moving_pt.y) > f32::from(static_pt.y));
+
+        // Optical zoom 4x multiplies px_per_mil by 4 while preserving px_per_norm
+        let zoomed = vp.with_zoom_and_elevation(SightZoomPreset::X4, 6.0);
+        assert!((zoomed.px_per_mil - vp.px_per_mil * 4.0).abs() < 1e-3);
+        assert!((zoomed.px_per_norm - vp.px_per_norm).abs() < 1e-3);
+        assert!((zoomed.elevation_offset_mils - 6.0).abs() < 1e-3);
+
+        // Radial rotation around pivot rotates coordinates accurately
+        let rot = rotate_sight_point([10.0, 0.0], [0.0, 0.0], 90.0);
+        assert!(rot[0].abs() < 1e-4);
+        assert!((rot[1] - 10.0).abs() < 1e-4);
+
+        // Ballistic drop with faster muzzle velocity is smaller than slower muzzle velocity
+        let drop_fast = ballistic_drop_mils_for_speed(1000.0, Some(1700.0));
+        let drop_slow = ballistic_drop_mils_for_speed(1000.0, Some(800.0));
+        assert!(drop_fast > 0.0 && drop_fast < drop_slow);
     }
 
     #[test]
@@ -1456,8 +2173,7 @@ mod tests {
             &geom,
             SightCanvasState {
                 night_bg: true,
-                illuminated: false,
-                selected_blk_idx: 0,
+                ..SightCanvasState::default()
             },
         );
         assert!(
@@ -1470,7 +2186,7 @@ mod tests {
             SightCanvasState {
                 night_bg: true,
                 illuminated: true,
-                selected_blk_idx: 0,
+                ..SightCanvasState::default()
             },
         );
         assert_eq!(illum_base, illum_hi);
@@ -1519,6 +2235,48 @@ mod tests {
                 a: 255,
             }),
             crosshair_hor_vert_size: Some([3.0, 2.0]),
+            crosshair_dist_hor_size_main: Some([0.03, 0.015]),
+            crosshair_dist_hor_size_additional: Some([0.012, 0.008]),
+            rangefinder: Some(SightRangefinderConfig {
+                horizontal_offset: Some(0.0),
+                vertical_offset: Some(0.18),
+                progress_bar_color1: Some(SightColor {
+                    r: 40,
+                    g: 220,
+                    b: 120,
+                    a: 255,
+                }),
+                progress_bar_color2: Some(SightColor {
+                    r: 40,
+                    g: 40,
+                    b: 40,
+                    a: 180,
+                }),
+                text_scale: Some(0.8),
+                use_thousandth: Some(false),
+                ignore_zero_distance: None,
+                detect_ally_offset: Some([0.1, 0.18]),
+                detect_ally_scale: Some(0.7),
+            }),
+            ballistics: vec![SightBallisticBullet {
+                bullet_types: vec!["apds_fs_tank".to_owned()],
+                speed: Some(1700.0),
+                mass: Some(4.5),
+                caliber: Some(0.12),
+                trigger_group: Some("primary".to_owned()),
+                distances: vec![
+                    SightDistanceMark {
+                        distance: 1000.0,
+                        label: Some(10.0),
+                        width_override: None,
+                    },
+                    SightDistanceMark {
+                        distance: 2000.0,
+                        label: Some(20.0),
+                        width_override: None,
+                    },
+                ],
+            }],
             distances: vec![
                 SightDistanceMark {
                     distance: 400.0,
@@ -1541,12 +2299,25 @@ mod tests {
                     label: Some(8.0),
                 },
             ],
-            lines: vec![SightLine {
-                start: [-12.0, -4.0],
-                end: [12.0, -4.0],
-                thousandth: true,
-                move_with_gun: false,
-            }],
+            lines: vec![
+                SightLine {
+                    start: [-12.0, -4.0],
+                    end: [12.0, -4.0],
+                    thousandth: true,
+                    move_with_gun: false,
+                    ..SightLine::default()
+                },
+                SightLine {
+                    start: [0.0, -6.0],
+                    end: [0.0, -10.0],
+                    thousandth: true,
+                    move_with_gun: true,
+                    radial: true,
+                    move_radial: true,
+                    center: Some([0.0, 0.0]),
+                    radial_angle: Some(30.0),
+                },
+            ],
             circles: vec![SightCircle {
                 center: [0.0, 0.0],
                 diameter: 10.0,
@@ -1562,6 +2333,10 @@ mod tests {
                 bl: [-1.0, 1.0],
                 thousandth: true,
                 move_with_gun: false,
+                radial: true,
+                move_radial: false,
+                center: Some([0.0, 0.0]),
+                radial_angle: Some(45.0),
             }],
             texts: vec![SightText {
                 text: "APFSDS".to_owned(),
@@ -1710,8 +2485,7 @@ mod tests {
                 *last_change.borrow(),
                 Some(SightCanvasState {
                     night_bg: true,
-                    illuminated: false,
-                    selected_blk_idx: 0,
+                    ..SightCanvasState::default()
                 })
             );
 
@@ -1722,7 +2496,7 @@ mod tests {
                 Some(SightCanvasState {
                     night_bg: true,
                     illuminated: true,
-                    selected_blk_idx: 0,
+                    ..SightCanvasState::default()
                 })
             );
 
@@ -1734,16 +2508,40 @@ mod tests {
                     night_bg: true,
                     illuminated: true,
                     selected_blk_idx: 1,
+                    ..SightCanvasState::default()
                 })
             );
 
-            // Open and close Reticle Lightbox via zoom button
+            // Open Reticle Lightbox via zoom button and exercise 1x/4x/8x zoom + elevation controls
             window.click("sight-test-zoom", cx);
             window.render_frame(cx);
             assert!(
                 window.try_find("sight-test-lb-lightbox-backdrop").is_some(),
                 "clicking zoom must open full-window Reticle Lightbox"
             );
+            assert!(
+                window.try_find("sight-test-lb-canvas-zoom-4x").is_some(),
+                "lightbox must render zoom preset controls"
+            );
+            window.click("sight-test-lb-canvas-zoom-4x", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                last_change.borrow().map(|s| s.zoom_preset),
+                Some(SightZoomPreset::X4)
+            );
+            window.click("sight-test-lb-canvas-elev-inc", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                last_change.borrow().map(|s| s.elevation_offset_mils),
+                Some(SIGHT_ELEVATION_STEP_MILS)
+            );
+            window.click("sight-test-lb-canvas-elev-reset", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                last_change.borrow().map(|s| s.elevation_offset_mils),
+                Some(0)
+            );
+
             window.click("sight-test-lb-lightbox-close", cx);
             window.render_frame(cx);
             assert!(
@@ -1797,7 +2595,7 @@ mod tests {
                 state: SightCanvasState {
                     night_bg: true,
                     illuminated: true,
-                    selected_blk_idx: 0,
+                    ..SightCanvasState::default()
                 },
                 blk_files: vec!["only.blk".to_owned()],
                 lightbox_open: false,

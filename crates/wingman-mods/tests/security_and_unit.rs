@@ -351,6 +351,9 @@ fn sound_domain_classification_and_conflict_resolution_and_process_guard() {
         favorite: false,
         tags: vec![],
         source_url: None,
+        fmod_format_version: None,
+        locales: vec![],
+        has_masterbank: false,
     });
     lib.upsert_sound(SoundModRecord {
         id: "snd-b".into(),
@@ -369,6 +372,9 @@ fn sound_domain_classification_and_conflict_resolution_and_process_guard() {
         favorite: false,
         tags: vec![],
         source_url: None,
+        fmod_format_version: None,
+        locales: vec![],
+        has_masterbank: false,
     });
 
     let graph = compute_sound_conflicts(&["snd-a".into(), "snd-b".into()], &lib, &BTreeMap::new());
@@ -550,6 +556,9 @@ fn diff_reconcile_keeps_unchanged_mods_and_skips_unchanged_config_and_loc() {
         favorite: false,
         tags: vec![],
         source_url: None,
+        fmod_format_version: None,
+        locales: vec![],
+        has_masterbank: false,
     });
     library.upsert_sight(SightRecord {
         id: "sight1".into(),
@@ -783,11 +792,15 @@ fn skin_resolution_summary_and_duplicate_match_detection() {
             height: 8192,
             format: "BC7".into(),
             byte_size: 64_000_000,
+            mipmap_count: 14,
         }],
         tga_texture_count: 0,
         missing_textures: vec![],
         extension_mismatches: vec![],
         total_replacements: 1,
+        missing_mipmap_textures: vec![],
+        orphan_textures: vec![],
+        orphan_bytes: 0,
     };
     assert_eq!(
         details.resolution_format_summary().as_deref(),
@@ -820,6 +833,9 @@ fn skin_resolution_summary_and_duplicate_match_detection() {
         favorite: false,
         tags: vec![],
         source_url: None,
+        fmod_format_version: None,
+        locales: vec![],
+        has_masterbank: false,
     });
     let snd_matches = detect_existing_matches(&sniffed_snd, &lib);
     assert_eq!(snd_matches.len(), 1);
@@ -1010,6 +1026,9 @@ fn surface_mask_partial_reconcile_skips_untouched_surfaces_and_preserves_config(
         favorite: false,
         tags: vec![],
         source_url: None,
+        fmod_format_version: None,
+        locales: vec![],
+        has_masterbank: false,
     });
     library.upsert_hangar(HangarRecord {
         id: "hangar1".into(),
@@ -1610,6 +1629,9 @@ fn content_free_mission_uses_junction_and_parallel_bulk_deletion_cleans_up() {
         favorite: false,
         tags: vec![],
         source_url: None,
+        fmod_format_version: None,
+        locales: vec![],
+        has_masterbank: false,
     });
 
     let mut ps = Playset::new("p1", "Missions+Banks");
@@ -1959,6 +1981,9 @@ fn ledger_stays_intact_on_mid_reconcile_error_and_config_blk_skips_none_false_re
         bank_files: vec!["crew.bank".into()],
         domain_tags: vec![SoundDomainTag::Crew],
         verified_game_version: None,
+        fmod_format_version: None,
+        has_masterbank: false,
+        locales: vec![],
         preview_image: None,
         preview_dimensions: None,
         favorite: false,
@@ -2081,6 +2106,9 @@ fn cross_game_dir_switch_never_deletes_unmanaged_files_in_new_game_dir() {
         bank_files: vec!["crew.bank".into()],
         domain_tags: vec![SoundDomainTag::Crew],
         verified_game_version: None,
+        fmod_format_version: None,
+        has_masterbank: false,
+        locales: vec![],
         preview_image: None,
         preview_dimensions: None,
         favorite: false,
@@ -2215,6 +2243,9 @@ fn unmanaged_collision_guards_protect_player_sights_and_sounds() {
         bank_files: vec!["crew.bank".into(), "music.bank".into()],
         domain_tags: vec![SoundDomainTag::Crew, SoundDomainTag::Music],
         verified_game_version: None,
+        fmod_format_version: None,
+        has_masterbank: false,
+        locales: vec![],
         preview_image: None,
         preview_dimensions: None,
         favorite: false,

@@ -34,8 +34,8 @@ pub use error::{ModsError, SecurityViolation};
 pub use importer::{
     ExtractedLocPackForDiff, ImportOptions, ImportReport, ImportedMod, extract_loc_pack_for_diff,
     extract_loc_pack_for_diff_from_extracted, import_from_extracted, import_from_path,
-    import_from_path_with_budget, scan_and_adopt_sound_mods, scan_and_adopt_user_missions,
-    scan_and_adopt_user_sights, scan_and_adopt_user_skins,
+    import_from_path_with_budget, scan_and_adopt_hangar, scan_and_adopt_sound_mods,
+    scan_and_adopt_user_missions, scan_and_adopt_user_sights, scan_and_adopt_user_skins,
 };
 pub use inspect::{
     ContentOverlap, HangarDetails, MissionDetails, inspect_hangar_record, inspect_mission_record,
@@ -47,11 +47,12 @@ pub use preview::{
     save_preview_from_bytes, save_preview_from_path, thumb_rel_path,
 };
 pub use sight::{
-    SightDetails, SightPatchReport, inspect_sight_record, load_sight_geometry,
-    normalize_sight_scope, patch_sight_dir_match_exp_class,
+    SightConflict, SightDetails, SightPatchReport, compute_sight_conflicts, inspect_sight_record,
+    load_sight_geometry, normalize_sight_scope, patch_sight_dir_match_exp_class,
 };
 pub use skin::{
-    DdsTextureInfo, SkinDetails, SkinExtensionMismatch, SkinFixReport, compute_skin_dds_summary,
+    DdsTextureInfo, SkinDetails, SkinExtensionMismatch, SkinFixReport, SkinOrphanCleanReport,
+    clean_skin_orphan_textures, clone_skin_blk_for_vehicle, compute_skin_dds_summary,
     fix_skin_extension_mismatches, inspect_skin_record, read_dds_header,
     sanitize_deploy_folder_name, unique_skin_deploy_folder_name,
 };
@@ -63,6 +64,10 @@ pub use sniff::{
     sniff_path_staged, sniff_path_with_budget,
 };
 pub use sound::{
-    BankConflict, EffectiveBankEntry, SoundConflictGraph, classify_bank_domain,
-    classify_bank_domains, compute_sound_conflicts, is_valid_fmod_bank_header,
+    BankConflict, BankPairMismatch, BankPairMismatchKind, EffectiveBankEntry, FmodBankContainer,
+    FmodBankHeaderInfo, SoundConflictGraph, SoundLocaleTag, classify_bank_domain,
+    classify_bank_domains, classify_bank_locale, classify_bank_locales, compute_sound_conflicts,
+    expand_paired_bank_names, has_masterbank, inspect_fmod_bank_header,
+    inspect_fmod_bank_header_bytes, inspect_game_fmod_version, is_fmod_version_compatible,
+    is_masterbank_file, is_valid_fmod_bank_header, paired_bank_name,
 };
