@@ -646,12 +646,67 @@ impl<P: ProcessChecker> WingmanCore<P> {
         Ok(())
     }
 
-    /// Updates the file deployment strategy (`AutoHardlink` vs `AlwaysCopy`).
-    pub fn set_deploy_strategy(&mut self, strategy: DeployStrategy) -> Result<(), CoreError> {
-        self.store.syncable.deploy_strategy = strategy;
+    /// Updates the file deployment strategy (`AutoHardlink` vs `AlwaysCopy`) and immediately
+    /// reconciles the active playset's non-localization surfaces so existing deployments adopt
+    /// the new strategy without requiring a manual toggle or playset switch.
+    ///
+    /// Returns `Ok(None)` when the strategy is unchanged, no game directory is configured,
+    /// Vanilla Mode is active, or there are no deployed/enabled non-localization mods to update.
+    /// If the strategy is persisted but immediate reconciliation fails (e.g. War Thunder is
+    /// running), the updated setting remains saved and the snapshot's settings domain is refreshed
+    /// before returning the error.
+    pub fn set_deploy_strategy(
+        &mut self,
+        strategy: DeployStrategy,
+    ) -> Result<Option<ReconcileReport>, CoreError> {
+        let effective_strategy = if self.cached_library_same_volume == Some(false) {
+            DeployStrategy::AlwaysCopy
+        } else {
+            strategy
+        };
+        if self.store.syncable.deploy_strategy == effective_strategy {
+            return Ok(None);
+        }
+        self.store.syncable.deploy_strategy = effective_strategy;
         self.store.save_settings()?;
-        self.rebuild_snapshot_domains(DomainMask::SETTINGS);
-        Ok(())
+
+        let non_lang_surfaces = SurfaceMask::USER_SKINS
+            | SurfaceMask::SOUND_MOD
+            | SurfaceMask::USER_SIGHTS
+            | SurfaceMask::HANGAR
+            | SurfaceMask::USER_MISSIONS;
+        let has_active_non_lang = self.store.syncable.active_playset().is_some_and(|ps| {
+            !ps.enabled_skins.is_empty()
+                || !ps.enabled_sounds.is_empty()
+                || !ps.enabled_sights.is_empty()
+                || ps.enabled_hangar.is_some()
+                || !ps.enabled_missions.is_empty()
+        }) || self
+            .store
+            .ledger
+            .entries
+            .iter()
+            .any(|e| e.surface != ManagedSurface::Lang);
+
+        if self.store.local.game_dir.is_some()
+            && !self.store.syncable.is_vanilla()
+            && has_active_non_lang
+        {
+            match self.reconcile_active_playset_scoped_with_domains(
+                non_lang_surfaces,
+                None,
+                DomainMask::SETTINGS,
+            ) {
+                Ok(report) => Ok(Some(report)),
+                Err(err) => {
+                    self.rebuild_snapshot_domains(DomainMask::SETTINGS);
+                    Err(err)
+                }
+            }
+        } else {
+            self.rebuild_snapshot_domains(DomainMask::SETTINGS);
+            Ok(None)
+        }
     }
 
     /// Updates the UI language preference (`ZhCn` / `EnUs`).

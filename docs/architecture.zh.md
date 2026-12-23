@@ -244,7 +244,7 @@ crates/wingman-app/src/
 - **播放集（Playset）事务化部署、账本与 6 类资源规则**：
   - 托管资源默认按类型存入游戏目录外的受管库；内置虚拟态 **`Vanilla / 纯净模式`**（`active_playset_id = None`）与多个命名 **播放集（Playset）**（支持新建、**复制播放集**完整克隆全部资源启停/音效顺序/禁用 `.bank`/激活机库及文本工作区、以及删除）统一驱动部署对账（`reconcile_playset`）；
   - 切换播放集或进入纯净模式时，**仅清理部署账本登记的路径**（并安全卸载 WT-Wingman 写入的 `localization.blk` 条目及移除 `config.blk` 顶层 `hangarBlk`），绝不误删游戏本体或玩家未纳管的私有文件；
-  - 同卷默认优先使用 NTFS 硬链接/目录联接实现零空间冗余与毫秒级启停，跨卷或配置为始终复制时回退至 SHA-256 校验复制；
+  - 游戏目录内始终创建真实物理目录（禁止使用带 `FILE_ATTRIBUTE_REPARSE_POINT` 的目录联接或文件符号链接，确保 Dagor 引擎稳定扫描）；同卷默认使用文件级 NTFS 硬链接实现零空间冗余与毫秒级启停，跨卷或配置为始终复制时自动回退至快速复制，并在设置页按同盘状态限定可选项；
   - **涂装（`UserSkins/`）**：除缺失纹理校验与 `.tga`↔`.dds` 修复外，支持 `set_tex.param` 与 `from` 载具名回退解析、DDS 缺失 Mipmap 诊断、未引用孤儿纹理清理，以及通用语法校验后的原始 `.blk` 读写；
   - **音效（`sound/mod/`）**：解析 `.bank` 头部 FMOD 格式版本并与游戏本体 `masterbank.bank` 比对兼容性；已启用音效包在当前播放集内按优先级队列解析，同名 `.bank` 由高优先级包胜出部署至 `sound/mod/`，所有冲突输出为结构化 `BankConflict` 并检测跨包 `.bank`/`.assets.bank` 配对错配；标注 `masterbank` 高风险覆写与语言/国家后缀标签，每个 `.bank` 具备真实 `SoundDomainTag` 音频域归属，单条开关自动联动同包内成对 `.bank`/`.assets.bank`，支持按音频域一键批量启停并在单次对账中落盘；
   - **炮镜（`UserSights/`）**：支持常用参数无损修补（`fontSizeMult`、`lineSizeMult`、`crosshairColor`、`crosshairLightColor`、中心线、遮罩）与原始 `.blk` 编辑、多炮镜同名目标冲突检测及多 UID `UserSights` 同步部署；按需异步加载扩展 `wingman-blk::SightGeometry`（含 `ballistics`、`rangefinder*`、`radial`，单调请求代次防乱序），供原生 GPUI Canvas 以批处理 GPU 路径与视口裁剪渲染 `384×260px` 准星预览及支持缩放与归零预览的全窗口交互式准星灯箱；
