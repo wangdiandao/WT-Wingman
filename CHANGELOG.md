@@ -4,6 +4,8 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 ## Unreleased
 
+## 0.1.2 - 2026-12-23
+
 ### Changed
 
 - Removed NTFS directory junctions and file symlinks (`FILE_ATTRIBUTE_REPARSE_POINT`) from War Thunder game directory deployment across `UserSkins/`, `UserSights/`, `UserMissions/`, and single-file surfaces (which War Thunder's Dagor Engine ignores); all surfaces now deploy as real physical directories using same-volume file-level NTFS hardlinks or cross-volume copies, automatically migrating legacy junction/symlink ledger entries on reconcile.
@@ -15,6 +17,8 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 - Fixed vertical UI layout shift when triggering `Scan & Adopt` or import operations by rendering the global indeterminate `LinearProgress` bar as an absolute top overlay below the title bar instead of inserting it into the main flex column.
 - Filtered out local adoption candidates whose content is already byte-for-byte present in the managed library during `Scan & Adopt` (recording them under skipped items as `AlreadyInLibrary`), so re-scanning after adopting no longer resurfaces already-adopted mods.
+
+**Full Changelog**: https://github.com/wangdiandao/WT-Wingman/compare/v0.1.1...v0.1.2
 
 ## 0.1.1 - 2026-12-22
 
