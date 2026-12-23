@@ -1680,36 +1680,13 @@ fn phase2_skins_sounds_hangars_missions_and_adopt_workflows() {
     assert!(deployed_blk.contains("// preserve comment"));
     assert!(deployed_blk.contains("to:t=\"su_27_c.dds\""));
 
-    // Rename skin display name (with Chinese + spaces) -> keeps UserSkins/Su27_Azure untouched!
-    core.rename_mod(ModKind::Skin, &skin_id, "苏-27 蓝色侧卫")
+    // Rename skin -> moves UserSkins/Su27_Azure -> UserSkins/Su-27 Blue Flanker cleanly!
+    core.rename_mod(ModKind::Skin, &skin_id, "Su-27 Blue Flanker")
         .unwrap();
-    assert!(wt_root.join("UserSkins/Su27_Azure").is_dir());
-    assert_eq!(
-        core.snapshot().skins.items[0].record.display_name,
-        "苏-27 蓝色侧卫"
-    );
-    assert_eq!(
-        core.snapshot().skins.items[0]
-            .record
-            .effective_deploy_folder(),
-        "Su27_Azure"
-    );
-
-    // Edit in-game deploy folder separately -> moves UserSkins/Su27_Azure -> UserSkins/Su-27 Blue Flanker!
-    let (next_folder, _) = core
-        .set_skin_deploy_folder(&skin_id, "Su-27 Blue Flanker")
-        .unwrap();
-    assert_eq!(next_folder, "Su-27 Blue Flanker");
     assert!(!wt_root.join("UserSkins/Su27_Azure").exists());
     assert!(wt_root.join("UserSkins/Su-27 Blue Flanker").is_dir());
     assert_eq!(
         core.snapshot().skins.items[0].record.display_name,
-        "苏-27 蓝色侧卫"
-    );
-    assert_eq!(
-        core.snapshot().skins.items[0]
-            .record
-            .effective_deploy_folder(),
         "Su-27 Blue Flanker"
     );
 

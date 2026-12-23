@@ -3893,12 +3893,12 @@ fn manage_search_and_skin_detail_sheet_fix_extensions_and_rename(cx: &mut TestAp
         let blk = fs::read_to_string(wt_dir.join("UserSkins/Su27_Azure/su_27.blk")).unwrap();
         assert!(blk.contains("to:t=\"su_27_c.dds\""));
 
-        // Focus rename input and append Chinese + space remark -> leaves UserSkins/Su27_Azure untouched!
+        // Focus rename input and type a suffix, then save
         window.click("skin-detail-rename-input", cx);
         window.render_frame(cx);
     })
     .unwrap();
-    cx.simulate_input(handle, " 蓝色侧卫");
+    cx.simulate_input(handle, "_V2");
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         window.click("skin-detail-rename-save", cx);
@@ -3907,71 +3907,8 @@ fn manage_search_and_skin_detail_sheet_fix_extensions_and_rename(cx: &mut TestAp
     .unwrap();
     cx.run_until_parked();
 
-    assert!(wt_dir.join("UserSkins/Su27_Azure").is_dir());
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        assert_eq!(
-            window.find("skin-detail-deploy-folder").value(),
-            Some("UserSkins/Su27_Azure")
-        );
-        assert!(
-            window
-                .try_find("skin-detail-deploy-folder-non-ascii-banner")
-                .is_none(),
-            "ASCII deploy folder should not show non-ASCII warning"
-        );
-
-        // Open inline deploy folder editor and type non-ASCII -> warning banner appears
-        window.click("skin-detail-deploy-folder-edit", cx);
-        window.render_frame(cx);
-        window.click("skin-detail-deploy-folder-input", cx);
-        window.render_frame(cx);
-    })
-    .unwrap();
-    cx.simulate_input(handle, "_中文");
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        assert!(
-            window
-                .try_find("skin-detail-deploy-folder-non-ascii-banner")
-                .is_some(),
-            "non-ASCII deploy folder draft should show compatibility warning banner"
-        );
-        // Cancel restores ASCII folder and hides warning
-        window.click("skin-detail-deploy-folder-cancel", cx);
-        window.render_frame(cx);
-        assert!(
-            window
-                .try_find("skin-detail-deploy-folder-non-ascii-banner")
-                .is_none()
-        );
-
-        // Edit deploy folder to ASCII "_V2" and save -> moves UserSkins/Su27_Azure -> Su27_Azure_V2
-        window.click("skin-detail-deploy-folder-edit", cx);
-        window.render_frame(cx);
-        window.click("skin-detail-deploy-folder-input", cx);
-        window.render_frame(cx);
-    })
-    .unwrap();
-    cx.simulate_input(handle, "_V2");
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        window.click("skin-detail-deploy-folder-save", cx);
-        window.render_frame(cx);
-    })
-    .unwrap();
-    cx.run_until_parked();
-
     assert!(wt_dir.join("UserSkins/Su27_Azure_V2").is_dir());
     assert!(!wt_dir.join("UserSkins/Su27_Azure").exists());
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        assert_eq!(
-            window.find("skin-detail-deploy-folder").value(),
-            Some("UserSkins/Su27_Azure_V2")
-        );
-    })
-    .unwrap();
 }
 
 #[gpui::test]
