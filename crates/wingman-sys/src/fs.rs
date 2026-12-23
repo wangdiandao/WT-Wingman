@@ -614,8 +614,8 @@ pub fn deploy_directory_with_junction_hint(
 /// War Thunder's Dagor Engine) always discover it.
 ///
 /// Under [`LinkStrategy::AutoHardlink`] with `same_volume == true`, creates real subdirectories
-/// and NTFS hardlinks for every file inside (falling back per-file to [`fast_copy_known_len`] if
-/// hardlinking fails). Otherwise recursively copies files via [`fast_copy_known_len`].
+/// and NTFS hardlinks for every file inside (falling back per-file to [`fast_copy`] if
+/// hardlinking fails). Otherwise recursively copies files via [`fast_copy`].
 pub fn deploy_directory_files(
     src: &Path,
     dst: &Path,
