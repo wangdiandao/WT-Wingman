@@ -19,9 +19,8 @@ use wingman_loc::{
     deploy_workspace_modular, undeploy_modular_overlays,
 };
 use wingman_sys::{
-    DeployedLinkMethod, LinkStrategy, ProcessChecker, RunningProcess,
-    can_create_directory_junction, deploy_directory_with_junction_hint, deploy_file_with_hints,
-    is_directory_junction, is_file_symlink, is_same_volume, probe_unprivileged_file_symlink,
+    DeployedLinkMethod, LinkStrategy, ProcessChecker, RunningProcess, deploy_directory_files,
+    deploy_file_with_hints, is_directory_junction, is_file_symlink, is_same_volume,
     remove_directory_junction,
 };
 
@@ -658,6 +657,40 @@ pub fn reconcile_playset<P: ProcessChecker>(
     }
 
     // 4. Diff `existing_non_lang` vs `desired_map`: keep unchanged, remove stale, deploy delta.
+    // Cache `is_same_volume` per `(mod_id, sights_root)` across both diff (for
+    // `AlwaysCopy -> AutoHardlink` upgrades) and deployment so large packs perform at most ONE
+    // Win32 volume query per `(mod_id, root)`.
+    //
+    // Note: War Thunder's Dagor Engine skips `FILE_ATTRIBUTE_REPARSE_POINT` (NTFS directory
+    // junctions and file symlinks), so game directories always use real directories + same-volume
+    // NTFS hardlinks or physical copies.
+    let mut volume_cache: HashMap<(String, Option<PathBuf>), bool> = HashMap::new();
+    let mut resolve_same_volume = |mod_id: &str,
+                                   src_path: &Path,
+                                   surface: ManagedSurface,
+                                   sights_root: Option<&Path>|
+     -> bool {
+        if link_strategy == LinkStrategy::AlwaysCopy {
+            return false;
+        }
+        let is_sights = surface == ManagedSurface::UserSights;
+        let root_key = if is_sights {
+            Some(sights_root.unwrap_or(&effective_sights_dir).to_path_buf())
+        } else {
+            None
+        };
+        let cache_key = (mod_id.to_string(), root_key.clone());
+        if let Some(&cached) = volume_cache.get(&cache_key) {
+            return cached;
+        }
+        let dst_anchor = root_key.as_deref().unwrap_or_else(|| game_paths.root());
+        let same = is_same_volume(src_path, dst_anchor).unwrap_or(false);
+        volume_cache.insert(cache_key, same);
+        same
+    };
+    let mut game_cache_same_vol: Option<bool> = None;
+    let mut sights_cache_same_vol: HashMap<PathBuf, bool> = HashMap::new();
+
     let has_desired_sound = desired_map
         .values()
         .any(|d| d.surface == ManagedSurface::SoundMod);
@@ -669,7 +702,45 @@ pub fn reconcile_playset<P: ProcessChecker>(
     let mut live_non_lang: BTreeMap<String, DeployedEntry> = existing_non_lang.clone();
 
     for (key, desired) in desired_map {
+        let can_upgrade_copy_to_link = options.strategy == DeployStrategy::AutoHardlink
+            && existing_non_lang
+                .get(&key)
+                .is_some_and(|e| e.method == DeployMethod::Copy)
+            && {
+                let same_vol = resolve_same_volume(
+                    &desired.mod_id,
+                    &desired.src_path,
+                    desired.surface,
+                    desired.sights_root.as_deref(),
+                );
+                if same_vol {
+                    true
+                } else if !desired.is_dir
+                    && let Some(cache_dir) = &options.cross_volume_cache_dir
+                {
+                    let is_sights = desired.surface == ManagedSurface::UserSights;
+                    let task_sights_root = desired
+                        .sights_root
+                        .as_deref()
+                        .unwrap_or(&effective_sights_dir);
+                    if is_sights {
+                        *sights_cache_same_vol
+                            .entry(task_sights_root.to_path_buf())
+                            .or_insert_with(|| {
+                                is_same_volume(cache_dir, task_sights_root).unwrap_or(false)
+                            })
+                    } else {
+                        *game_cache_same_vol.get_or_insert_with(|| {
+                            is_same_volume(cache_dir, game_paths.root()).unwrap_or(false)
+                        })
+                    }
+                } else {
+                    false
+                }
+            };
+
         if let Some(existing) = existing_non_lang.get(&key)
+            && !can_upgrade_copy_to_link
             && can_keep_entry(
                 existing,
                 &desired,
@@ -752,67 +823,23 @@ pub fn reconcile_playset<P: ProcessChecker>(
         }
     }
 
-    // 6. Deploy ONLY new / changed non-Lang entries.
-    // Cache `is_same_volume` and `can_create_directory_junction` per `(mod_id, sights_root)` so
-    // multi-thousand-file packs perform at most ONE Win32 volume query per mod/root.
-    let mut volume_cache: HashMap<(String, Option<PathBuf>), bool> = HashMap::new();
-    let mut resolve_same_volume = |mod_id: &str,
-                                   src_path: &Path,
-                                   surface: ManagedSurface,
-                                   sights_root: Option<&Path>|
-     -> bool {
-        if link_strategy == LinkStrategy::AlwaysCopy {
-            return false;
-        }
-        let is_sights = surface == ManagedSurface::UserSights;
-        let root_key = if is_sights {
-            Some(sights_root.unwrap_or(&effective_sights_dir).to_path_buf())
-        } else {
-            None
-        };
-        let cache_key = (mod_id.to_string(), root_key.clone());
-        if let Some(&cached) = volume_cache.get(&cache_key) {
-            return cached;
-        }
-        let dst_anchor = root_key.as_deref().unwrap_or_else(|| game_paths.root());
-        let same = is_same_volume(src_path, dst_anchor).unwrap_or(false);
-        volume_cache.insert(cache_key, same);
-        same
-    };
-
-    // 6a. Deploy directory entries (skins, exclusive sight target subdirs, content-free missions).
-    // Uses cross-volume local NTFS directory junctions whenever `can_create_directory_junction`
-    // succeeds (0-byte write!).
+    // 6. Deploy ONLY new / changed non-Lang entries (reusing volume caches populated in step 4).
+    // 6a. Deploy directory entries (skins) as real physical directories containing same-volume
+    // NTFS hardlinks or physical copies (never directory junctions / reparse points).
     if !to_deploy_dirs.is_empty() {
-        let mut junction_cache: HashMap<(String, Option<PathBuf>), bool> = HashMap::new();
         for task in to_deploy_dirs {
-            let allow_junction = if link_strategy == LinkStrategy::AlwaysCopy {
-                false
-            } else {
-                let root_key = if task.surface == ManagedSurface::UserSights {
-                    Some(
-                        task.sights_root
-                            .clone()
-                            .unwrap_or_else(|| effective_sights_dir.clone()),
-                    )
-                } else {
-                    None
-                };
-                let cache_key = (task.mod_id.clone(), root_key);
-                if let Some(&cached) = junction_cache.get(&cache_key) {
-                    cached
-                } else {
-                    let supported = can_create_directory_junction(&task.src_path, &task.dst_path);
-                    junction_cache.insert(cache_key, supported);
-                    supported
-                }
-            };
+            let same_vol = resolve_same_volume(
+                &task.mod_id,
+                &task.src_path,
+                task.surface,
+                task.sights_root.as_deref(),
+            );
 
-            let method = match deploy_directory_with_junction_hint(
+            let method = match deploy_directory_files(
                 &task.src_path,
                 &task.dst_path,
                 link_strategy,
-                allow_junction,
+                same_vol,
             ) {
                 Ok(m) => m,
                 Err(err) => {
@@ -874,11 +901,6 @@ pub fn reconcile_playset<P: ProcessChecker>(
             }
         }
 
-        let mut game_root_symlink_ok: Option<bool> = None;
-        let mut sights_root_symlink_ok: HashMap<PathBuf, bool> = HashMap::new();
-        let mut game_cache_same_vol: Option<bool> = None;
-        let mut sights_cache_same_vol: HashMap<PathBuf, bool> = HashMap::new();
-
         let mut hints: Vec<FileDeployHint> = Vec::with_capacity(to_deploy_files.len());
         let mut cache_parents: BTreeSet<PathBuf> = BTreeSet::new();
 
@@ -892,18 +914,8 @@ pub fn reconcile_playset<P: ProcessChecker>(
             let is_sights = task.surface == ManagedSurface::UserSights;
             let task_sights_root = task.sights_root.as_deref().unwrap_or(&effective_sights_dir);
 
-            let allow_file_symlink = if link_strategy == LinkStrategy::AutoHardlink && !same_vol {
-                if is_sights {
-                    *sights_root_symlink_ok
-                        .entry(task_sights_root.to_path_buf())
-                        .or_insert_with(|| probe_unprivileged_file_symlink(task_sights_root))
-                } else {
-                    *game_root_symlink_ok
-                        .get_or_insert_with(|| probe_unprivileged_file_symlink(game_paths.root()))
-                }
-            } else {
-                false
-            };
+            // Never create file symlinks (`FILE_ATTRIBUTE_REPARSE_POINT`) inside War Thunder dirs.
+            let allow_file_symlink = false;
 
             let cache_path = if link_strategy == LinkStrategy::AutoHardlink
                 && !same_vol
@@ -1483,6 +1495,14 @@ fn can_keep_entry(
         return false;
     }
     if desired.src_mtime_secs.is_none() || existing.source_mtime_secs != desired.src_mtime_secs {
+        return false;
+    }
+    // Migrate legacy directory junctions and file symlinks out of War Thunder directories
+    // automatically so Dagor Engine always discovers managed mods.
+    if matches!(
+        existing.method,
+        DeployMethod::Junction | DeployMethod::Symlink
+    ) {
         return false;
     }
     if strategy == DeployStrategy::AlwaysCopy && existing.method != DeployMethod::Copy {
@@ -2070,30 +2090,14 @@ fn plan_all_sights(
         });
     }
 
-    // Pass 2: plan exclusive structured sight target subdirs as single directory junctions;
-    // fall back cleanly to file-level planning for shared targets, unmanaged collisions, or AlwaysCopy.
-    let mut junction_support_cache: HashMap<(PathBuf, PathBuf), bool> = HashMap::new();
+    // Pass 2: plan every sight target at file level (real directories + same-volume hardlinks or
+    // physical copies; never directory junctions).
+    let _ = (link_strategy, target_claim_counts);
 
     for (sights_root, ledger_prefix) in all_sights_roots {
         for prep in &prepared {
             if prep.has_subdir_layout {
-                let allow_junction = if link_strategy == LinkStrategy::AutoHardlink {
-                    let anchor = prep
-                        .sight
-                        .stored_path
-                        .parent()
-                        .unwrap_or(&prep.sight.stored_path)
-                        .to_path_buf();
-                    *junction_support_cache
-                        .entry((anchor, sights_root.clone()))
-                        .or_insert_with(|| {
-                            can_create_directory_junction(&prep.sight.stored_path, sights_root)
-                        })
-                } else {
-                    false
-                };
-
-                for (dir_name, dir_path, dir_meta) in &prep.target_dirs {
+                for (dir_name, dir_path, _dir_meta) in &prep.target_dirs {
                     let target_lower = dir_name.to_ascii_lowercase();
                     if prep
                         .selected_filter
@@ -2103,70 +2107,42 @@ fn plan_all_sights(
                         continue;
                     }
 
-                    let is_exclusive =
-                        target_claim_counts.get(&target_lower).copied().unwrap_or(0) == 1;
-                    let ledger_dir_rel = PathBuf::from(ledger_prefix).join(dir_name);
-                    let dst_dir = sights_root.join(dir_name);
-
-                    if is_exclusive
-                        && allow_junction
-                        && is_target_dir_safe_for_junction(
-                            &dst_dir,
-                            &ledger_dir_rel,
-                            existing_non_lang,
-                        )
-                        && has_any_blk_in_dir(dir_path)
-                    {
-                        let key = normalize_ledger_key(&ledger_dir_rel);
-                        desired_map.entry(key).or_insert_with(|| DesiredEntry {
-                            relative_path: ledger_dir_rel,
-                            dst_path: dst_dir,
-                            src_path: dir_path.clone(),
-                            surface: ManagedSurface::UserSights,
-                            mod_id: prep.sight.id.clone(),
-                            is_dir: true,
-                            src_len: 0,
-                            src_mtime_secs: metadata_mtime_secs(dir_meta),
-                            sights_root: Some(sights_root.clone()),
-                        });
-                    } else {
-                        let mut blk_files = Vec::new();
-                        collect_blk_files_with_meta(dir_path, &mut blk_files)?;
-                        for (src, len, mtime) in blk_files {
-                            let Ok(sub_rel) = src.strip_prefix(&prep.sight.stored_path) else {
-                                continue;
-                            };
-                            let ledger_rel = PathBuf::from(ledger_prefix).join(sub_rel);
-                            let key = normalize_ledger_key(&ledger_rel);
-                            if desired_map.contains_key(&key) {
-                                continue;
-                            }
-                            let dst = sights_root.join(sub_rel);
-                            if !is_owned_by_existing_entry(&ledger_rel, existing_non_lang)
-                                && (dst.exists() || dst.symlink_metadata().is_ok())
-                            {
-                                warnings.push(format!(
+                    let mut blk_files = Vec::new();
+                    collect_blk_files_with_meta(dir_path, &mut blk_files)?;
+                    for (src, len, mtime) in blk_files {
+                        let Ok(sub_rel) = src.strip_prefix(&prep.sight.stored_path) else {
+                            continue;
+                        };
+                        let ledger_rel = PathBuf::from(ledger_prefix).join(sub_rel);
+                        let key = normalize_ledger_key(&ledger_rel);
+                        if desired_map.contains_key(&key) {
+                            continue;
+                        }
+                        let dst = sights_root.join(sub_rel);
+                        if !is_owned_by_existing_entry(&ledger_rel, existing_non_lang)
+                            && (dst.exists() || dst.symlink_metadata().is_ok())
+                        {
+                            warnings.push(format!(
                                     "Skipped sight file {} because an unmanaged file already exists at {}",
                                     ledger_rel.display(),
                                     dst.display()
                                 ));
-                                continue;
-                            }
-                            desired_map.insert(
-                                key,
-                                DesiredEntry {
-                                    relative_path: ledger_rel,
-                                    dst_path: dst,
-                                    src_path: src,
-                                    surface: ManagedSurface::UserSights,
-                                    mod_id: prep.sight.id.clone(),
-                                    is_dir: false,
-                                    src_len: len,
-                                    src_mtime_secs: mtime,
-                                    sights_root: Some(sights_root.clone()),
-                                },
-                            );
+                            continue;
                         }
+                        desired_map.insert(
+                            key,
+                            DesiredEntry {
+                                relative_path: ledger_rel,
+                                dst_path: dst,
+                                src_path: src,
+                                surface: ManagedSurface::UserSights,
+                                mod_id: prep.sight.id.clone(),
+                                is_dir: false,
+                                src_len: len,
+                                src_mtime_secs: mtime,
+                                sights_root: Some(sights_root.clone()),
+                            },
+                        );
                     }
                 }
 
@@ -2265,65 +2241,6 @@ fn plan_all_sights(
     }
 
     Ok(())
-}
-
-/// Returns `true` when `dst` can safely be replaced with a managed directory junction without
-/// ever clobbering an unmanaged player directory or unmanaged files.
-fn is_target_dir_safe_for_junction(
-    dst: &Path,
-    ledger_dir_rel: &Path,
-    existing_non_lang: &BTreeMap<String, DeployedEntry>,
-) -> bool {
-    let dir_key = normalize_ledger_key(ledger_dir_rel);
-    if existing_non_lang.get(&dir_key).is_some_and(|e| e.is_dir) {
-        return true;
-    }
-    if dst.symlink_metadata().is_err() {
-        return true;
-    }
-    if !dst.is_dir() || is_directory_junction(dst) {
-        return false;
-    }
-    let mut managed_count = 0usize;
-    dir_all_entries_managed(dst, ledger_dir_rel, existing_non_lang, &mut managed_count)
-        && managed_count > 0
-}
-
-fn dir_all_entries_managed(
-    disk_dir: &Path,
-    ledger_rel: &Path,
-    existing_non_lang: &BTreeMap<String, DeployedEntry>,
-    managed_count: &mut usize,
-) -> bool {
-    let Ok(entries) = fs::read_dir(disk_dir) else {
-        return false;
-    };
-    for entry in entries {
-        let Ok(entry) = entry else {
-            return false;
-        };
-        let child_path = entry.path();
-        let child_rel = ledger_rel.join(entry.file_name());
-        let Ok(ft) = entry.file_type() else {
-            return false;
-        };
-        if ft.is_dir() {
-            let before = *managed_count;
-            if !dir_all_entries_managed(&child_path, &child_rel, existing_non_lang, managed_count)
-                || *managed_count == before
-            {
-                return false;
-            }
-        } else {
-            let key = normalize_ledger_key(&child_rel);
-            if existing_non_lang.contains_key(&key) {
-                *managed_count += 1;
-            } else {
-                return false;
-            }
-        }
-    }
-    true
 }
 
 fn has_any_blk_in_dir(dir: &Path) -> bool {
@@ -2466,53 +2383,7 @@ fn plan_mission_record(
         return Ok(());
     }
 
-    // Fast cross-volume junction path when the mission has NO `content/` subtree inside
-    // `stored_path` (so junctioning `stored_path` -> `UserMissions/<mission.id>` never exposes
-    // `content/` under `UserMissions/`).
-    if !mission.has_custom_content
-        && link_strategy == LinkStrategy::AutoHardlink
-        && can_create_directory_junction(&mission.stored_path, game_paths.root())
-    {
-        let mut has_any_entry = false;
-        let mut has_content_dir = false;
-        if let Ok(read_dir) = fs::read_dir(&mission.stored_path) {
-            for entry in read_dir.filter_map(Result::ok) {
-                has_any_entry = true;
-                if entry
-                    .file_name()
-                    .to_string_lossy()
-                    .eq_ignore_ascii_case("content")
-                {
-                    has_content_dir = true;
-                    break;
-                }
-            }
-        }
-
-        if has_any_entry && !has_content_dir {
-            let rel = PathBuf::from("UserMissions").join(&mission.id);
-            let dst = game_paths.root().join(&rel);
-            ensure_allowed_game_path(game_paths, &dst)?;
-            if is_target_dir_safe_for_junction(&dst, &rel, existing_non_lang) {
-                let key = normalize_ledger_key(&rel);
-                desired_map.insert(
-                    key,
-                    DesiredEntry {
-                        relative_path: rel,
-                        dst_path: dst,
-                        src_path: mission.stored_path.clone(),
-                        surface: ManagedSurface::UserMissions,
-                        mod_id: mission.id.clone(),
-                        is_dir: true,
-                        src_len: mission.byte_size,
-                        src_mtime_secs: metadata_mtime_secs(&dir_meta),
-                        sights_root: None,
-                    },
-                );
-                return Ok(());
-            }
-        }
-    }
+    let _ = link_strategy;
 
     let mut files = Vec::new();
     collect_all_files_with_meta(&mission.stored_path, &mut files)?;

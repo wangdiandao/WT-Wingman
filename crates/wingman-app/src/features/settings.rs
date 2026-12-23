@@ -63,6 +63,7 @@ pub struct SettingsView {
     language_menu: Entity<DialogState>,
     import_backup_dialog: Entity<DialogState>,
     pending_import_backup_zip: Option<PathBuf>,
+    deploy_strategy_busy: bool,
     maintenance_busy: bool,
     callbacks: SettingsCallbacks,
 }
@@ -85,9 +86,67 @@ impl SettingsView {
             language_menu: cx.new(DialogState::new),
             import_backup_dialog: cx.new(DialogState::new),
             pending_import_backup_zip: None,
+            deploy_strategy_busy: false,
             maintenance_busy: false,
             callbacks,
         }
+    }
+
+    fn change_deploy_strategy(
+        &mut self,
+        next: DeployStrategy,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.deploy_strategy_busy {
+            return;
+        }
+        let (core, manage_playset_id, current) = {
+            let s = self.store.read(cx);
+            (
+                s.core_handle(),
+                s.manage_playset_id().map(str::to_owned),
+                s.snapshot().settings.settings.deploy_strategy,
+            )
+        };
+        if next == current {
+            return;
+        }
+
+        let store = self.store.clone();
+        let on_toast = Rc::clone(&self.callbacks.on_toast);
+        self.deploy_strategy_busy = true;
+        cx.notify();
+
+        cx.spawn_in(window, async move |weak, cx| {
+            let (res, active_snap, manage_snap) = cx
+                .background_executor()
+                .spawn(async move {
+                    lock_and_run_for_manage(&core, manage_playset_id, |c| {
+                        c.set_deploy_strategy(next).map_err(Box::new)
+                    })
+                })
+                .await;
+
+            let _ = cx.update(|window, cx| {
+                store.update(cx, |s, cx| s.apply_snapshots(active_snap, manage_snap, cx));
+                let _ = weak.update(cx, |view, cx| {
+                    view.deploy_strategy_busy = false;
+                    cx.notify();
+                });
+                let msg = match res {
+                    Ok(Some(report)) if !report.deployed_paths.is_empty() => rust_i18n::t!(
+                        "settings.deploy_changed_redeployed",
+                        count = report.deployed_paths.len()
+                    )
+                    .into_owned(),
+                    Ok(_) => rust_i18n::t!("settings.deploy_changed").into_owned(),
+                    Err(err) => format_core_error(&err),
+                };
+                on_toast(msg.into(), window, cx);
+            });
+        })
+        .detach();
     }
 
     fn toggle_extra_user_sights_dir(
@@ -829,22 +888,33 @@ impl Render for SettingsView {
             .item(density_tile);
 
         // --- 3. General section (Deployment Strategy + Interface Language) ---
-        let deploy_options = [
-            ChoiceOption::new(
-                "auto_hardlink",
-                rust_i18n::t!("settings.deploy_hardlink").into_owned(),
-            ),
-            ChoiceOption::new(
+        let allow_hardlink = snap.settings.library_same_volume != Some(false);
+        let deploy_options: Vec<ChoiceOption> = if allow_hardlink {
+            vec![
+                ChoiceOption::new(
+                    "auto_hardlink",
+                    rust_i18n::t!("settings.deploy_hardlink").into_owned(),
+                ),
+                ChoiceOption::new(
+                    "always_copy",
+                    rust_i18n::t!("settings.deploy_copy").into_owned(),
+                ),
+            ]
+        } else {
+            vec![ChoiceOption::new(
                 "always_copy",
                 rust_i18n::t!("settings.deploy_copy").into_owned(),
-            ),
-        ];
-        let selected_deploy = match settings.deploy_strategy {
-            DeployStrategy::AutoHardlink => "auto_hardlink",
-            DeployStrategy::AlwaysCopy => "always_copy",
+            )]
         };
-        let store_deploy = self.store.clone();
-        let toast_deploy = Rc::clone(&self.callbacks.on_toast);
+        let selected_deploy = if allow_hardlink {
+            match settings.deploy_strategy {
+                DeployStrategy::AutoHardlink => "auto_hardlink",
+                DeployStrategy::AlwaysCopy => "always_copy",
+            }
+        } else {
+            "always_copy"
+        };
+        let weak_deploy = cx.entity().downgrade();
 
         let deploy_tile = ChoiceTile::new(
             "settings-deploy-tile",
@@ -860,14 +930,9 @@ impl Render for SettingsView {
                 "always_copy" => DeployStrategy::AlwaysCopy,
                 _ => DeployStrategy::AutoHardlink,
             };
-            match store_deploy.update(cx, |s, cx| s.set_deploy_strategy(next, cx)) {
-                Ok(()) => toast_deploy(
-                    rust_i18n::t!("settings.deploy_changed").into_owned().into(),
-                    window,
-                    cx,
-                ),
-                Err(err) => toast_deploy(format_core_error(&err).into(), window, cx),
-            }
+            let _ = weak_deploy.update(cx, |view, cx| {
+                view.change_deploy_strategy(next, window, cx);
+            });
         });
 
         let lang_options = [

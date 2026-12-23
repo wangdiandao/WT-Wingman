@@ -616,19 +616,20 @@ impl AppStore {
         self.auto_update_prompted_version = Some(version);
     }
 
-    /// Persists the file deployment strategy synchronously and notifies observers.
+    /// Persists the file deployment strategy synchronously, immediately reconciling active
+    /// non-localization surfaces when applicable, and notifies observers.
     pub fn set_deploy_strategy(
         &mut self,
         strategy: DeployStrategy,
         cx: &mut Context<Self>,
-    ) -> StoreResult<()> {
-        let snap = {
+    ) -> StoreResult<Option<ReconcileReport>> {
+        let (res, snap) = {
             let mut guard = self.core.lock().expect("WingmanCore mutex poisoned");
-            guard.set_deploy_strategy(strategy).map_err(Box::new)?;
-            guard.snapshot()
+            let res = guard.set_deploy_strategy(strategy).map_err(Box::new);
+            (res, guard.snapshot())
         };
         self.apply_snapshot(snap, cx);
-        Ok(())
+        res
     }
 
     /// Validates and sets the War Thunder installation directory synchronously.

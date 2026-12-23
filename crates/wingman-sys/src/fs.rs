@@ -609,6 +609,74 @@ pub fn deploy_directory_with_junction_hint(
     Ok(DeployedLinkMethod::VerifiedCopy)
 }
 
+/// Deploys a directory from `src` to `dst` as a real physical directory (never a junction or
+/// symlink reparse point) so game engines that ignore `FILE_ATTRIBUTE_REPARSE_POINT` (such as
+/// War Thunder's Dagor Engine) always discover it.
+///
+/// Under [`LinkStrategy::AutoHardlink`] with `same_volume == true`, creates real subdirectories
+/// and NTFS hardlinks for every file inside (falling back per-file to [`fast_copy_known_len`] if
+/// hardlinking fails). Otherwise recursively copies files via [`fast_copy_known_len`].
+pub fn deploy_directory_files(
+    src: &Path,
+    dst: &Path,
+    strategy: LinkStrategy,
+    same_volume: bool,
+) -> Result<DeployedLinkMethod, SysError> {
+    let meta = fs::metadata(src).map_err(|e| SysError::io(src, e))?;
+    if !meta.is_dir() {
+        return Err(SysError::NotADirectory(src.to_path_buf()));
+    }
+    if is_directory_junction(dst) {
+        remove_directory_junction(dst)?;
+    }
+
+    let prefer_hardlink = strategy == LinkStrategy::AutoHardlink && same_volume;
+    let mut all_hardlinked = prefer_hardlink;
+    deploy_dir_recursive_files(src, dst, prefer_hardlink, &mut all_hardlinked)?;
+
+    if all_hardlinked {
+        Ok(DeployedLinkMethod::Hardlink)
+    } else {
+        Ok(DeployedLinkMethod::VerifiedCopy)
+    }
+}
+
+fn deploy_dir_recursive_files(
+    src: &Path,
+    dst: &Path,
+    prefer_hardlink: bool,
+    all_hardlinked: &mut bool,
+) -> Result<(), SysError> {
+    fs::create_dir_all(dst).map_err(|e| SysError::io(dst, e))?;
+    for entry in fs::read_dir(src).map_err(|e| SysError::io(src, e))? {
+        let entry = entry.map_err(|e| SysError::io(src, e))?;
+        let file_type = entry
+            .file_type()
+            .map_err(|e| SysError::io(entry.path(), e))?;
+        let child_src = entry.path();
+        let child_dst = dst.join(entry.file_name());
+        if file_type.is_dir() {
+            deploy_dir_recursive_files(&child_src, &child_dst, prefer_hardlink, all_hardlinked)?;
+        } else if file_type.is_file() {
+            if prefer_hardlink {
+                if child_dst.exists() || is_file_symlink(&child_dst) {
+                    fs::remove_file(&child_dst).map_err(|e| SysError::io(&child_dst, e))?;
+                }
+                if fs::hard_link(&child_src, &child_dst).is_ok() {
+                    continue;
+                }
+                *all_hardlinked = false;
+            }
+            let expected_len = entry
+                .metadata()
+                .map_err(|e| SysError::io(&child_src, e))?
+                .len();
+            fast_copy_known_len(&child_src, &child_dst, expected_len)?;
+        }
+    }
+    Ok(())
+}
+
 fn copy_dir_recursive_fast(src: &Path, dst: &Path) -> Result<(), SysError> {
     fs::create_dir_all(dst).map_err(|e| SysError::io(dst, e))?;
     for entry in fs::read_dir(src).map_err(|e| SysError::io(src, e))? {

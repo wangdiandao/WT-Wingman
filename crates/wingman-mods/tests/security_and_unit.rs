@@ -1286,35 +1286,35 @@ fn exclusive_sight_target_uses_junction_and_shared_or_unmanaged_falls_back_to_fi
 
     reconcile_playset(Some(&ps), &game_paths, &library, &mut ledger, &idle, &opts).unwrap();
 
-    // 1. Exclusive target `germ_leopard_2a7v` -> single directory junction!
+    // 1. Exclusive target `germ_leopard_2a7v` -> real physical directory + file-level hardlinks (never a junction).
     let leo_dst = wt_root.join("UserSights/germ_leopard_2a7v");
     assert!(
-        is_directory_junction(&leo_dst),
-        "exclusive structured sight target must deploy as a directory junction"
+        !is_directory_junction(&leo_dst),
+        "UserSights target must deploy as a real directory rather than a junction"
     );
     assert!(leo_dst.join("leo_1.blk").is_file());
     assert!(leo_dst.join("leo_2.blk").is_file());
     let leo_entry = ledger
         .entries
         .iter()
-        .find(|e| e.relative_path == std::path::Path::new("UserSights/germ_leopard_2a7v"))
-        .expect("ledger entry for exclusive junction");
-    assert!(leo_entry.is_dir);
-    assert_eq!(leo_entry.method, DeployMethod::Junction);
+        .find(|e| e.relative_path == std::path::Path::new("UserSights/germ_leopard_2a7v/leo_1.blk"))
+        .expect("ledger entry for exclusive sight file");
+    assert!(!leo_entry.is_dir);
+    assert_eq!(leo_entry.method, DeployMethod::Hardlink);
 
-    // 2. Shared target `all_tanks` -> file-level fallback containing both sights' BLKs!
+    // 2. Shared target `all_tanks` -> file-level containing both sights' BLKs!
     let all_dst = wt_root.join("UserSights/all_tanks");
     assert!(!is_directory_junction(&all_dst));
     assert!(all_dst.join("a_shared.blk").is_file());
     assert!(all_dst.join("b_shared.blk").is_file());
 
-    // 3. Target with unmanaged file `ussr_t_80bvm` -> file-level fallback, player file intact!
+    // 3. Target with unmanaged file `ussr_t_80bvm` -> file-level, player file intact!
     let t80_dst = wt_root.join("UserSights/ussr_t_80bvm");
     assert!(!is_directory_junction(&t80_dst));
     assert!(player_sight.is_file());
     assert!(t80_dst.join("t80_managed.blk").is_file());
 
-    // 4. scan_and_adopt_user_sights must skip the managed directory junction & adopt ONLY player_custom.blk!
+    // 4. scan_and_adopt_user_sights must skip managed files & adopt ONLY player_custom.blk!
     let data_paths = DataPaths::from_root(tmp.path().join("data"));
     let adopted = scan_and_adopt_user_sights(
         &wt_root.join("UserSights"),
@@ -1326,13 +1326,10 @@ fn exclusive_sight_target_uses_junction_and_shared_or_unmanaged_falls_back_to_fi
     assert_eq!(adopted.len(), 1);
     assert_eq!(adopted[0].display_name, "ussr_t_80bvm - player_custom");
 
-    // 5. Disable Sight B -> `all_tanks` becomes exclusive and upgrades cleanly to a directory junction!
+    // 5. Disable Sight B -> removes b_shared.blk while keeping a_shared.blk in a real directory!
     ps.set_sight_enabled("sight_b", false);
     reconcile_playset(Some(&ps), &game_paths, &library, &mut ledger, &idle, &opts).unwrap();
-    assert!(
-        is_directory_junction(&all_dst),
-        "all_tanks should upgrade cleanly to a directory junction once exclusive"
-    );
+    assert!(!is_directory_junction(&all_dst));
     assert!(all_dst.join("a_shared.blk").is_file());
     assert!(!all_dst.join("b_shared.blk").exists());
 }
@@ -1649,9 +1646,9 @@ fn content_free_mission_uses_junction_and_parallel_bulk_deletion_cleans_up() {
 
     reconcile_playset(Some(&ps), &game_paths, &library, &mut ledger, &idle, &opts).unwrap();
 
-    // Content-free mission -> directory junction at UserMissions/m_pure!
+    // Content-free mission -> real directory + file-level deployment (never a junction)!
     let pure_dst = wt_root.join("UserMissions/m_pure");
-    assert!(is_directory_junction(&pure_dst));
+    assert!(!is_directory_junction(&pure_dst));
     assert!(pure_dst.join("polygon.blk").is_file());
 
     // Mission with content/ -> file-level deployment splitting UserMissions/ and content/!

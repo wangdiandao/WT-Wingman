@@ -2245,3 +2245,97 @@ fn coordinator_two_stage_scan_commit_and_empty_legacy_adopt_skips_save() {
     assert_eq!(snap.missions.items.len(), 1);
     assert!(snap.missions.items[0].enabled);
 }
+
+#[test]
+fn set_deploy_strategy_reconciles_immediately_and_handles_running_game() {
+    let tmp = TempDir::new().unwrap();
+    let wt_root = tmp.path().join("War Thunder");
+    let data_root = tmp.path().join("data");
+    setup_simulated_wt_dir(&wt_root);
+
+    let checker = ToggleProcessChecker::default();
+    let mut core =
+        WingmanCore::open_with_process_checker(DataPaths::from_root(data_root), checker.clone())
+            .unwrap();
+    core.set_game_dir(wt_root.clone()).unwrap();
+    core.set_user_sights_dir(Some(wt_root.join("UserSights")));
+    let ps = core.create_playset("Default").unwrap();
+    core.switch_playset(Some(ps.id.clone())).unwrap();
+
+    // Import & enable a skin under default AutoHardlink strategy.
+    let skin_zip = tmp.path().join("t90m_skin.zip");
+    {
+        let f = File::create(&skin_zip).unwrap();
+        let mut zw = zip::ZipWriter::new(f);
+        let opt = SimpleFileOptions::default();
+        zw.start_file("Aemeath/ussr_t_90m_2020.blk", opt).unwrap();
+        zw.write_all(b"name:t=\"user\"\nreplace_tex{\n  from:t=\"t_90m_body_c*\"\n  to:t=\"Body_c.dds\"\n}\n")
+            .unwrap();
+        zw.start_file("Aemeath/Body_c.dds", opt).unwrap();
+        zw.write_all(b"DDS_BYTES").unwrap();
+        zw.finish().unwrap();
+    }
+
+    let sniff = core.sniff_path(&skin_zip).unwrap();
+    let commit = core
+        .commit_import(
+            &sniff,
+            vec![],
+            CommitImportOptions {
+                enable_in_active_playset: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let initial_reconcile = commit
+        .reconcile_report
+        .expect("enabling skin in active playset should reconcile immediately");
+    assert_eq!(initial_reconcile.deployed_paths.len(), 1);
+    let deployed_dir = wt_root.join(&initial_reconcile.deployed_paths[0]);
+    assert!(deployed_dir.is_dir());
+    assert!(
+        !wingman_sys::is_directory_junction(&deployed_dir),
+        "AutoHardlink must deploy skin as a real physical directory (never a junction)"
+    );
+    assert!(deployed_dir.join("ussr_t_90m_2020.blk").is_file());
+
+    // 1. Switch AutoHardlink -> AlwaysCopy: immediately converts hardlinked files to physical copy.
+    let copy_report = core
+        .set_deploy_strategy(DeployStrategy::AlwaysCopy)
+        .unwrap()
+        .expect("switching to AlwaysCopy should reconcile immediately");
+    assert!(!copy_report.deployed_paths.is_empty());
+    assert!(deployed_dir.is_dir());
+    assert!(!wingman_sys::is_directory_junction(&deployed_dir));
+    assert!(deployed_dir.join("ussr_t_90m_2020.blk").is_file());
+
+    // 2. No-op when selecting the already-active strategy.
+    assert!(
+        core.set_deploy_strategy(DeployStrategy::AlwaysCopy)
+            .unwrap()
+            .is_none()
+    );
+
+    // 3. Switch AlwaysCopy -> AutoHardlink: immediately upgrades same-volume copy back to file hardlinks.
+    let link_report = core
+        .set_deploy_strategy(DeployStrategy::AutoHardlink)
+        .unwrap()
+        .expect("switching back to AutoHardlink should reconcile immediately");
+    assert!(!link_report.deployed_paths.is_empty());
+    assert!(!wingman_sys::is_directory_junction(&deployed_dir));
+    assert!(deployed_dir.join("ussr_t_90m_2020.blk").is_file());
+
+    // 4. While War Thunder is running: strategy is still persisted, reconcile returns GameRunning.
+    checker.set_running(&["aces.exe"]);
+    let err = core
+        .set_deploy_strategy(DeployStrategy::AlwaysCopy)
+        .unwrap_err();
+    assert!(
+        matches!(err, CoreError::Mods(ModsError::GameRunning { .. })),
+        "expected GameRunning error, got {err:?}"
+    );
+    assert_eq!(
+        core.snapshot().settings.settings.deploy_strategy,
+        DeployStrategy::AlwaysCopy
+    );
+}
